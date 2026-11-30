@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"net"
 	"net/http"
 	"strings"
@@ -21,6 +22,10 @@ type evidenceHealth struct {
 	UACompliantExchanges int        `json:"ua_compliant_exchanges_1h"`
 	UAMissingExchanges   int        `json:"ua_missing_exchanges_1h"`
 	ActiveIntents        int        `json:"active_intents"`
+	RecordingFailures    int64      `json:"recording_failures"`
+	RecordingLastError   string     `json:"recording_last_error,omitempty"`
+	RecordingLastErrorAt *time.Time `json:"recording_last_error_at,omitempty"`
+	RecordingDegraded    bool       `json:"recording_degraded"`
 	Status               string     `json:"status"`
 	Reason               string     `json:"reason,omitempty"`
 }
@@ -38,6 +43,18 @@ func (s *Server) taskEvidenceHealth(w http.ResponseWriter, r *http.Request) {
 	}
 	h := evidenceHealth{CaptureEnabled: s.m.TrafficEnabled()}
 	h.UASuffix = resolveTaskUASuffix(s.m.pg, t.Description)
+	if tr := s.m.Traffic(); tr != nil {
+		rh := tr.RecordingHealth()
+		h.RecordingFailures = rh.Failures
+		h.RecordingLastError = rh.LastError
+		if rh.LastErrorAt > 0 {
+			at := time.Unix(rh.LastErrorAt, 0)
+			h.RecordingLastErrorAt = &at
+			// A failure after the last successful capture is an active incident; an old
+			// failure followed by newer successful records is degraded-but-recovered.
+			h.RecordingDegraded = rh.Failures > 0 && rh.LastErrorAt >= rh.LastRecordAt
+		}
+	}
 	if s.m.pg != nil {
 		if err := s.m.pg.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE kind='intent' AND state='running' AND exploration_id=(SELECT exploration_id FROM tasks WHERE id=$1)`, taskID).Scan(&h.ActiveIntents); err != nil {
 			writeErr(w, 500, err.Error())
@@ -84,6 +101,9 @@ func (s *Server) taskEvidenceHealth(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case !h.CaptureEnabled:
 		h.Status, h.Reason = "capture_off", "traffic capture is disabled; HTTP evidence is not being recorded"
+	case h.RecordingDegraded:
+		h.Status = "recording_degraded"
+		h.Reason = fmt.Sprintf("traffic recorder dropped at least one exchange (%d failure(s)); recent evidence may be missing: %s", h.RecordingFailures, h.RecordingLastError)
 	case h.ActiveIntents > 0 && h.InScopeExchanges == 0:
 		h.Status, h.Reason = "no_evidence", "in-scope intents run but no in-scope exchange was captured in the last hour"
 	case h.UAMissingExchanges > 0:

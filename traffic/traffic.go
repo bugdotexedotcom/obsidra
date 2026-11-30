@@ -142,8 +142,14 @@ type Traffic struct {
 	addr  string
 	db    *sql.DB
 	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	seq   atomic.Int64
 	proxy *mproxy.Proxy
+	// Capture integrity observability. Recording must never fail silently: the
+	// health endpoint surfaces these and agents can warn before trusting empty
+	// traffic, instead of only finding a log line after the evidence is gone.
+	recordFailures    atomic.Int64
+	lastRecordError   atomic.Value // string
+	lastRecordErrorAt atomic.Int64
+	lastRecordAt      atomic.Int64
 	// fts reports whether the full-text index is available. False on a driver
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
@@ -690,6 +696,186 @@ func proxyCausedErr(err error) bool {
 	return false
 }
 
+// exchangeIDSeq makes ids unique within a process even when many exchanges land
+// in the same nanosecond tick. The old second+counter id wrapped at 10,000 writes
+// per second and reset on restart, which could overwrite earlier evidence.
+var exchangeIDSeq atomic.Uint64
+
+func nextExchangeID(now time.Time) string {
+	return strconv.FormatInt(now.UnixNano(), 10) + "-" + strconv.FormatUint(exchangeIDSeq.Add(1), 10)
+}
+
+// RecordingHealth is the recorder's observable state. Failures are counted, not
+// just logged, so evidence health can tell an operator/agent that capture is
+// degraded while it is happening.
+type RecordingHealth struct {
+	Failures     int64
+	LastError    string
+	LastErrorAt  int64
+	LastRecordAt int64
+	Degraded     bool
+}
+
+func (t *Traffic) RecordingHealth() RecordingHealth {
+	h := RecordingHealth{
+		Failures:     t.recordFailures.Load(),
+		LastErrorAt:  t.lastRecordErrorAt.Load(),
+		LastRecordAt: t.lastRecordAt.Load(),
+	}
+	if v := t.lastRecordError.Load(); v != nil {
+		if s, ok := v.(string); ok {
+			h.LastError = s
+		}
+	}
+	h.Degraded = h.Failures > 0 && h.LastErrorAt >= h.LastRecordAt
+	return h
+}
+
+func (t *Traffic) noteRecordFailure(err error) {
+	if err == nil {
+		return
+	}
+	t.recordFailures.Add(1)
+	msg := err.Error()
+	if len(msg) > 500 {
+		msg = msg[:500]
+	}
+	t.lastRecordError.Store(msg)
+	t.lastRecordErrorAt.Store(time.Now().Unix())
+}
+
+func (t *Traffic) noteRecordSuccess() {
+	t.lastRecordAt.Store(time.Now().Unix())
+}
+
+// CapturedEndpoint is one deduplicated request surface mined from recorded
+// traffic. Query values are deliberately not stored: the parameter name and
+// location are the surface; values may be credentials or PII.
+type CapturedEndpoint struct {
+	URL      string           `json:"url"`
+	Method   string           `json:"method"`
+	Host     string           `json:"host"`
+	Params   []map[string]any `json:"params,omitempty"`
+	LastSeen time.Time        `json:"last_seen"`
+}
+
+// CapturedEndpoints returns deduplicated, parameterized HTTP endpoints observed
+// in captured traffic. It is the bridge that turns the proxy's evidence into
+// asset-graph surface; traffic alone was previously never promoted to assets.
+func (t *Traffic) CapturedEndpoints(ctx context.Context, since time.Time, limit int) ([]CapturedEndpoint, error) {
+	if t == nil || t.db == nil {
+		return nil, errors.New("traffic store is not open")
+	}
+	if limit <= 0 || limit > 50000 {
+		limit = 5000
+	}
+	rows, err := t.db.QueryContext(ctx, `SELECT url, method, ts, COALESCE(content_type,'')
+FROM exchanges WHERE ts >= ? AND instr(url,'?') > 0 ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	byKey := map[string]*CapturedEndpoint{}
+	paramSeen := map[string]map[string]bool{}
+	for rows.Next() {
+		var rawURL, method, contentType string
+		var ts int64
+		if err := rows.Scan(&rawURL, &method, &ts, &contentType); err != nil {
+			return nil, err
+		}
+		method = strings.ToUpper(strings.TrimSpace(method))
+		if method == "" {
+			continue
+		}
+		u, err := url.Parse(rawURL)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			continue
+		}
+		if isStaticCapture(u.Path, contentType) {
+			continue
+		}
+		host := strings.ToLower(u.Hostname())
+		keys := make([]string, 0, 16)
+		for k := range u.Query() {
+			if strings.TrimSpace(k) != "" {
+				keys = append(keys, k)
+			}
+		}
+		if len(keys) == 0 {
+			continue
+		}
+		sort.Strings(keys)
+		u.RawQuery = ""
+		u.Fragment = ""
+		base := u.String()
+		key := method + " " + base
+		e := byKey[key]
+		if e == nil {
+			e = &CapturedEndpoint{URL: base, Method: method, Host: host, LastSeen: time.Unix(ts, 0)}
+			byKey[key] = e
+			paramSeen[key] = map[string]bool{}
+		} else if ts > e.LastSeen.Unix() {
+			e.LastSeen = time.Unix(ts, 0)
+		}
+		for _, name := range keys {
+			pk := name + "|query"
+			if paramSeen[key][pk] {
+				continue
+			}
+			paramSeen[key][pk] = true
+			e.Params = append(e.Params, map[string]any{"name": name, "location": "query"})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make([]CapturedEndpoint, 0, len(byKey))
+	for _, e := range byKey {
+		if len(e.Params) == 0 {
+			continue
+		}
+		sort.Slice(e.Params, func(i, j int) bool {
+			return fmt.Sprint(e.Params[i]["name"]) < fmt.Sprint(e.Params[j]["name"])
+		})
+		out = append(out, *e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].LastSeen.Equal(out[j].LastSeen) {
+			return out[i].URL < out[j].URL
+		}
+		return out[i].LastSeen.After(out[j].LastSeen)
+	})
+	return out, nil
+}
+
+var staticCaptureExt = map[string]bool{
+	".png": true, ".jpg": true, ".jpeg": true, ".gif": true, ".webp": true,
+	".svg": true, ".ico": true, ".css": true, ".js": true, ".woff": true,
+	".woff2": true, ".ttf": true, ".map": true, ".mp4": true, ".webm": true,
+}
+
+func isStaticCapture(path, contentType string) bool {
+	ct := strings.ToLower(strings.TrimSpace(strings.Split(contentType, ";")[0]))
+	switch ct {
+	case "image/png", "image/jpeg", "image/gif", "image/webp", "image/svg+xml",
+		"text/css", "text/javascript", "application/javascript", "application/json+protobuf":
+		// application/json is intentionally NOT here: JSON APIs are prime surface.
+		return true
+	}
+	if ct == "application/json" || strings.HasSuffix(ct, "+json") {
+		return false
+	}
+	return staticCaptureExt[strings.ToLower(pathExt(path))]
+}
+
+func pathExt(path string) string {
+	i := strings.LastIndexByte(path, '.')
+	if i < 0 {
+		return ""
+	}
+	return path[i:]
+}
+
 // record persists one exchange entirely in SQLite: metadata, bodies and the
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
@@ -701,9 +887,8 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
-	n := t.seq.Add(1)
 	now := time.Now()
-	id := fmt.Sprintf("%d-%04d", now.Unix(), n%10000)
+	id := nextExchangeID(now)
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
@@ -717,6 +902,7 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	tx, err := t.db.Begin()
 	if err != nil {
 		log.Printf("[traffic] failed to record %s (begin transaction): %v", url, err)
+		t.noteRecordFailure(err)
 		return
 	}
 	defer tx.Rollback() //nolint:errcheck // no-op once committed
@@ -729,11 +915,13 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'',?)`,
 		len(f.Request.Body), len(f.Response.Body), f.Request.Header.Get("User-Agent"))
 	if err != nil {
 		log.Printf("[traffic] failed to record %s (write index): %v", url, err)
+		t.noteRecordFailure(err)
 		return
 	}
 	rowid, err := res.LastInsertId()
 	if err != nil {
 		log.Printf("[traffic] failed to record %s (fetch rowid): %v", url, err)
+		t.noteRecordFailure(err)
 		return
 	}
 
@@ -741,6 +929,7 @@ VALUES(?,?,?,?,?,?,?,?,?,?,'',?)`,
 VALUES(?,?,?,?,?,?,?)`,
 		id, reqHead, reqB.inline, nullIfEmpty(reqB.hash), respHead, respB.inline, nullIfEmpty(respB.hash)); err != nil {
 		log.Printf("[traffic] failed to record %s (write body): %v", url, err)
+		t.noteRecordFailure(err)
 		return
 	}
 
@@ -750,6 +939,7 @@ VALUES(?,?,?,?,?,?,?)`,
 		}
 		if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, h, id); err != nil {
 			log.Printf("[traffic] failed to record %s (register blob reference): %v", url, err)
+			t.noteRecordFailure(err)
 			return
 		}
 	}
@@ -763,12 +953,16 @@ VALUES(?,?,?,?,?,?,?)`,
 		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
 		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
 			log.Printf("[traffic] full-text index write failed; recording the exchange without it: %v", err)
+			t.noteRecordFailure(err)
 		}
 	}
 
 	if err := tx.Commit(); err != nil {
 		log.Printf("[traffic] failed to record %s (commit): %v", url, err)
+		t.noteRecordFailure(err)
+		return
 	}
+	t.noteRecordSuccess()
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in

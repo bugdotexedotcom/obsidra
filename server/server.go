@@ -313,12 +313,13 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			log.Printf("[retester] seed: %v", err)
 		}
 		go s.evidenceStore().RunGC(s.ctx)
-		go s.reconcileProviderCosts()  // one-shot: fill any missing OpenRouter charge from the provider's generation record
-		go s.runHuntMemoryGC(s.ctx)    // hunt memory is a prior, not a record: pruned by age and volume
-		go s.captureHealthLoop()       // warn if capture is off while intents run (evidence unverifiable)
-		go s.runEvPriorLearning(s.ctx) // EV priors from observed outcomes, plus the class-compliance number
-		s.seedPythonInterpreter()      // custom script tool: detect the python interpreter at startup and store it (only when empty)
-		go newScheduler(s).Run(s.ctx)  // P3 trigger scheduler (time/finding/target events), custom agents only
+		go s.reconcileProviderCosts()         // one-shot: fill any missing OpenRouter charge from the provider's generation record
+		go s.runHuntMemoryGC(s.ctx)           // hunt memory is a prior, not a record: pruned by age and volume
+		go s.captureHealthLoop()              // warn if capture is off while intents run (evidence unverifiable)
+		go s.startTrafficDiscoveryLoop(s.ctx) // promote captured parameterized traffic into endpoint assets
+		go s.runEvPriorLearning(s.ctx)        // EV priors from observed outcomes, plus the class-compliance number
+		s.seedPythonInterpreter()             // custom script tool: detect the python interpreter at startup and store it (only when empty)
+		go newScheduler(s).Run(s.ctx)         // P3 trigger scheduler (time/finding/target events), custom agents only
 		// Vulnerability IM push delivery engine. Runs alongside the Scheduler but independently: the push latency requirement (3s)
 		// differs from the trigger cadence, and their failures stay independent — a stuck push must not affect agent triggering.
 		go newNotifier(s).Run(s.ctx)
