@@ -15,6 +15,41 @@ Obsidra is a multi-agent system for autonomous black-box bug bounty hunting: a p
 
 ---
 
+## Screenshots
+
+The images are rendered from the frontend's demo mode (`NEXT_PUBLIC_MOCK=1`), so
+every name, host and finding in them is synthetic.
+
+| Dashboard (operations overview / activity stream) | Task queue |
+| :---: | :---: |
+| ![Dashboard](screenshots/dashboard.png) | ![Tasks](screenshots/tasks.png) |
+
+| Task · execution (sessions / tool calls) | Findings ledger |
+| :---: | :---: |
+| ![Execution](screenshots/sessions.png) | ![Findings](screenshots/findings.png) |
+
+| Assets | Traffic recording |
+| :---: | :---: |
+| ![Assets](screenshots/assets.png) | ![Traffic](screenshots/traffic.png) |
+
+| Human-in-the-loop chat | Hunt board |
+| :---: | :---: |
+| ![Chat](screenshots/chat.png) | ![Hunt board](screenshots/hunt-board.png) |
+
+| Agent management | LLM configuration |
+| :---: | :---: |
+| ![Agents](screenshots/agents.png) | ![LLM](screenshots/llm.png) |
+
+| Intercept approvals | Backend logs |
+| :---: | :---: |
+| ![Intercept](screenshots/intercept.png) | ![Logs](screenshots/logs.png) |
+
+| Skill library | Tool catalog |
+| :---: | :---: |
+| ![Skills](screenshots/skills.png) | ![Tools](screenshots/tools.png) |
+
+---
+
 ## Approval record details
 
 The global "approval records", the per-task "intercept approval" and the approval cards in chat all expand to show details. The layout follows a compact approval-detail pattern, reusing Obsidra components and theme:
