@@ -769,7 +769,7 @@ func (t *Traffic) CapturedEndpoints(ctx context.Context, since time.Time, limit 
 	if limit <= 0 || limit > 50000 {
 		limit = 5000
 	}
-	rows, err := t.db.QueryContext(ctx, `SELECT url, method, ts, COALESCE(content_type,'')
+	rows, err := t.db.QueryContext(ctx, `SELECT url, method, ts, COALESCE(content_type,''), COALESCE(url_template,'')
 FROM exchanges WHERE ts >= ? AND instr(url,'?') > 0 ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
 	if err != nil {
 		return nil, err
@@ -778,9 +778,9 @@ FROM exchanges WHERE ts >= ? AND instr(url,'?') > 0 ORDER BY ts DESC LIMIT ?`, s
 	byKey := map[string]*CapturedEndpoint{}
 	paramSeen := map[string]map[string]bool{}
 	for rows.Next() {
-		var rawURL, method, contentType string
+		var rawURL, method, contentType, urlTemplate string
 		var ts int64
-		if err := rows.Scan(&rawURL, &method, &ts, &contentType); err != nil {
+		if err := rows.Scan(&rawURL, &method, &ts, &contentType, &urlTemplate); err != nil {
 			return nil, err
 		}
 		method = strings.ToUpper(strings.TrimSpace(method))
@@ -794,11 +794,11 @@ FROM exchanges WHERE ts >= ? AND instr(url,'?') > 0 ORDER BY ts DESC LIMIT ?`, s
 		if isStaticCapture(u.Path, contentType) {
 			continue
 		}
-		host := strings.ToLower(u.Hostname())
+		host := sanitizeCapturedText(strings.ToLower(u.Hostname()))
 		keys := make([]string, 0, 16)
 		for k := range u.Query() {
-			if strings.TrimSpace(k) != "" {
-				keys = append(keys, k)
+			if name := sanitizeCapturedText(strings.TrimSpace(k)); name != "" {
+				keys = append(keys, name)
 			}
 		}
 		if len(keys) == 0 {
@@ -807,7 +807,14 @@ FROM exchanges WHERE ts >= ? AND instr(url,'?') > 0 ORDER BY ts DESC LIMIT ?`, s
 		sort.Strings(keys)
 		u.RawQuery = ""
 		u.Fragment = ""
-		base := u.String()
+		// Prefer the traffic layer's route template: without it, per-session paths
+		// like /EBK/<token> create one asset per request and drown the surface we
+		// are trying to expose. TemplatePath normalises numeric/uuid/hex/token
+		// segments; concrete query values never become part of the URL.
+		base := u.Scheme + "://" + u.Host + sanitizeCapturedText(urlTemplate)
+		if strings.TrimSpace(urlTemplate) == "" {
+			base = sanitizeCapturedText(u.String())
+		}
 		key := method + " " + base
 		e := byKey[key]
 		if e == nil {
@@ -866,6 +873,13 @@ func isStaticCapture(path, contentType string) bool {
 		return false
 	}
 	return staticCaptureExt[strings.ToLower(pathExt(path))]
+}
+
+// sanitizeCapturedText removes NUL and invalid UTF-8 before a value reaches
+// jsonb/postgres (PostgreSQL rejects \u0000 in jsonb values).
+func sanitizeCapturedText(s string) string {
+	s = strings.ToValidUTF8(s, "")
+	return strings.ReplaceAll(s, "\x00", "")
 }
 
 func pathExt(path string) string {

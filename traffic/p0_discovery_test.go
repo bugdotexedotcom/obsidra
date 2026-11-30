@@ -2,6 +2,7 @@ package traffic
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -57,6 +58,23 @@ func TestCapturedEndpointsExtractsQueryParams(t *testing.T) {
 		if p["location"] != "query" {
 			t.Fatalf("param %+v location != query", p)
 		}
+	}
+	tr.record(newFlow("api.example.com", "GET", "/v1/orders/12345?user_id=3", nil, []byte(`{}`)))
+	got2, err := tr.CapturedEndpoints(context.Background(), time.Now().Add(-time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundTemplate := false
+	for _, e := range got2 {
+		if e.URL == "http://api.example.com/v1/orders/{id}" {
+			foundTemplate = true
+		}
+		if strings.Contains(e.URL, "12345") {
+			t.Fatalf("dynamic path segment leaked into endpoint: %+v", e)
+		}
+	}
+	if !foundTemplate {
+		t.Fatalf("dynamic route was not normalized to /v1/orders/{id}: %+v", got2)
 	}
 	post := byMethodPath["POST http://api.example.com/v1/login"]
 	if post.URL == "" || len(post.Params) != 1 {
