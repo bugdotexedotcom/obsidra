@@ -39,7 +39,7 @@ On startup the service marks leftover `running` requests as `interrupted`, keepi
 
 A clear increments the cleanup version and deletes the request; conditional updates stop a late callback from writing back. Physical parent-resource deletion relies on foreign-key cascades; Worker soft deletion removes side data in the same transaction and rejects later late snapshots. Task archiving first blocks new requests, waits for the main flow to stop, cancels and waits for side data to persist; the archive format is v3 and stays compatible with v1/v2, which have no side tables.
 
-History is stored in full and returned at most 20 entries per page by ordinal cursor. A model request replays at most the last 20 successful exchanges verbatim, further limited by the token budget; older exchanges are kept in a separate rolling summary. When the main context is over budget, only the older part of the side copy is summarized, keeping recent structured tool calls and results. Summary, preparation progress and usage all fall under the side question's concurrency, cancellation and 120-second limits. See [context budget and open-source references](CONTEXT_BUDGET.md).
+History is stored in full and returned at most 20 entries per page by ordinal cursor. A model request replays at most the last 20 successful exchanges verbatim, further limited by the token budget; older exchanges are kept in a separate rolling summary. When the main context is over budget, only the older part of the side copy is summarized, keeping recent structured tool calls and results. Summary, preparation progress and usage all fall under the side question's concurrency, cancellation and 120-second limits. See the service implementation for the enforced budget.
 
 ## HTTP contract
 
@@ -61,6 +61,6 @@ Questions are capped at 4000 characters. A missing snapshot, a changed model con
 
 ## Validation and references
 
-Automated checks, actual model usage and known limitations are in [VALIDATION.md](VALIDATION.md).
+
 
 Standalone-request reference [Grok CLI side-question.ts (pinned commit)](https://github.com/superagent-ai/grok-cli/blob/fb97af83f06dca873281d60168430f06c8de6324/src/utils/side-question.ts); isolation reference [OpenCode (pinned commit)](https://github.com/anomalyco/opencode/tree/b3f1a96c6dd7adeb28b36dd11add1998fc84d67b). Obsidra uses the SDK's structured messages for context rather than stitching text together from frontend logs.
