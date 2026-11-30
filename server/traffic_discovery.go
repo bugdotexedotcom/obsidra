@@ -56,7 +56,7 @@ func (s *Server) promoteCapturedEndpoints(ctx context.Context, since time.Time) 
 	if tr == nil || as == nil || s.m.pg == nil {
 		return 0, 0
 	}
-	candidates, err := tr.CapturedEndpoints(ctx, since, 20000)
+	candidates, err := tr.CapturedEndpoints(ctx, since, 50000)
 	if err != nil {
 		log.Printf("[discovery] captured endpoint read: %v", err)
 		return 0, 0

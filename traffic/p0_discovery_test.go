@@ -105,3 +105,34 @@ func TestRecordingHealthSurfacesFailures(t *testing.T) {
 		t.Fatalf("degraded recorder = %+v, want failures/last error/time", h)
 	}
 }
+
+// TestCapturedEndpointsIncludesPathOnlyRoutes covers the second half of surface
+// discovery: parameter-free REST/API routes observed in traffic are still surface,
+// not only URLs carrying a query string.
+func TestCapturedEndpointsIncludesPathOnlyRoutes(t *testing.T) {
+	tr, _ := openTraffic(t)
+	tr.record(newFlow("api.example.com", "GET", "/v1/health", nil, []byte(`{}`)))
+	tr.record(newFlow("api.example.com", "GET", "/v1/users/999", nil, []byte(`{}`)))
+	tr.record(newFlow("cdn.example.com", "GET", "/static/logo.png", nil, []byte("png"), withRespType("image/png")))
+
+	got, err := tr.CapturedEndpoints(context.Background(), time.Now().Add(-time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := map[string]bool{}
+	for _, e := range got {
+		found[e.URL] = true
+		if len(e.Params) != 0 {
+			t.Fatalf("path-only route %q got params %+v", e.URL, e.Params)
+		}
+	}
+	if !found["http://api.example.com/v1/health"] {
+		t.Fatalf("path-only route missing: %+v", got)
+	}
+	if !found["http://api.example.com/v1/users/{id}"] {
+		t.Fatalf("templated path-only route missing: %+v", got)
+	}
+	if found["http://cdn.example.com/static/logo.png"] {
+		t.Fatalf("static path-only asset was promoted: %+v", got)
+	}
+}

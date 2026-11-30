@@ -770,7 +770,7 @@ func (t *Traffic) CapturedEndpoints(ctx context.Context, since time.Time, limit 
 		limit = 5000
 	}
 	rows, err := t.db.QueryContext(ctx, `SELECT url, method, ts, COALESCE(content_type,''), COALESCE(url_template,'')
-FROM exchanges WHERE ts >= ? AND instr(url,'?') > 0 ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
+FROM exchanges WHERE ts >= ? ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
 	if err != nil {
 		return nil, err
 	}
@@ -800,9 +800,6 @@ FROM exchanges WHERE ts >= ? AND instr(url,'?') > 0 ORDER BY ts DESC LIMIT ?`, s
 			if name := sanitizeCapturedText(strings.TrimSpace(k)); name != "" {
 				keys = append(keys, name)
 			}
-		}
-		if len(keys) == 0 {
-			continue
 		}
 		sort.Strings(keys)
 		u.RawQuery = ""
@@ -838,9 +835,6 @@ FROM exchanges WHERE ts >= ? AND instr(url,'?') > 0 ORDER BY ts DESC LIMIT ?`, s
 	}
 	out := make([]CapturedEndpoint, 0, len(byKey))
 	for _, e := range byKey {
-		if len(e.Params) == 0 {
-			continue
-		}
 		sort.Slice(e.Params, func(i, j int) bool {
 			return fmt.Sprint(e.Params[i]["name"]) < fmt.Sprint(e.Params[j]["name"])
 		})
