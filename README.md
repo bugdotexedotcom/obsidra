@@ -73,7 +73,7 @@ Sync asset data from an external asset-sync service instead of collecting it aga
 
 ```bash
 git clone https://github.com/obsidra/obsidra
-cd Obsidra
+cd obsidra
 ./install.sh
 ```
 
@@ -88,7 +88,7 @@ Once installed, open **http://localhost:8787** (the first visit goes to `/setup`
 
 ```bash
 git clone https://github.com/obsidra/obsidra
-cd Obsidra
+cd obsidra
 cp .env.example .env          # set POSTGRES_PASSWORD and optionally ANTHROPIC_API_KEY
 docker compose up -d          # pull the obsidra image + postgres
 # → http://localhost:8787
@@ -138,7 +138,7 @@ OBSIDRA_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 ### Option 1: one-command update script
 
 ```bash
-cd Obsidra
+cd obsidra
 ./update.sh
 ```
 
@@ -150,7 +150,7 @@ The script first offers an optional `git pull` of the latest code, then lets you
 ### Option 2: Docker Compose (manual)
 
 ```bash
-cd Obsidra
+cd obsidra
 # pin a version: set OBSIDRA_TAG=v0.2.0 in .env; otherwise latest is used
 docker compose pull obsidra
 docker compose up -d obsidra     # restart on the new image -> schema migrates automatically
