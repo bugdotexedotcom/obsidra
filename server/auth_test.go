@@ -1,0 +1,324 @@
+package server
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/crypto/bcrypt"
+)
+
+// GetSetting's return values for "key does not exist" and "read failed" differ only by an error: in both cases value is the
+// empty string. Once a password-related handler treats the error as "no password set yet", it opens the initialization
+// entry point during a database blip -- authInit would let an unauthenticated request overwrite the existing admin password,
+// and authStatus would send the frontend straight to /setup to do exactly that.
+//
+// snapshotAuthSettings captures the admin password hash and the session epoch so a
+// test that rewrites them (login, change-password, uninitialized-setup scenarios)
+// restores the shared database's real state. Call it right after NewManager and run
+// the returned func in the same cleanup as Close.
+func snapshotAuthSettings(t *testing.T, m *Manager) func() {
+	t.Helper()
+	type saved struct {
+		key, value string
+		ok         bool
+	}
+	var snaps []saved
+	for _, key := range []string{authPassKey, authSessionEpochKey} {
+		v, ok, err := m.pg.GetSetting(key)
+		if err != nil {
+			t.Fatalf("snapshot %s: %v", key, err)
+		}
+		snaps = append(snaps, saved{key: key, value: v, ok: ok})
+	}
+	return func() {
+		for _, snap := range snaps {
+			if snap.ok {
+				_ = m.pg.SetSetting(snap.key, snap.value)
+				continue
+			}
+			_, _ = m.pg.Exec(`DELETE FROM settings WHERE key=$1`, snap.key)
+		}
+	}
+}
+
+// These two tests shut down the handler's connection pool to force a read failure and assert both areas fail closed.
+func TestAuthStatusFailsClosedWhenDataSourceUnavailable(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	defer m.Close()
+	// Shut the pool down so subsequent GetSetting calls return an error instead of sql.ErrNoRows.
+	if err := m.pg.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{m: m}
+	w := httptest.NewRecorder()
+	s.authStatus(w, httptest.NewRequest("GET", "/api/auth/status", nil))
+
+	if w.Code != 503 {
+		t.Fatalf("status=%d want 503 (treating a read failure as uninitialized sends the user to /setup to overwrite the password); body=%s", w.Code, w.Body.String())
+	}
+	var payload struct {
+		Initialized *bool `json:"initialized"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &payload); err == nil && payload.Initialized != nil {
+		t.Fatalf("a read failure must not answer initialized, got %v", *payload.Initialized)
+	}
+}
+
+func TestAuthInitFailsClosedWhenDataSourceUnavailable(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	defer m.Close()
+	if err := m.pg.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s := &Server{m: m}
+	w := httptest.NewRecorder()
+	body := strings.NewReader(`{"password":"correct horse battery"}`)
+	s.authInit(w, httptest.NewRequest("POST", "/api/auth/init", body))
+
+	if w.Code != 503 {
+		t.Fatalf("status=%d want 503 (letting a read failure through lets an unauthenticated request overwrite the existing password); body=%s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "token") {
+		t.Fatalf("a read failure must not issue a token: %s", w.Body.String())
+	}
+}
+
+func TestValidatePassword(t *testing.T) {
+	for _, tc := range []struct {
+		name, pw string
+		wantErr  bool
+	}{
+		{"empty", "", true},
+		{"eleven characters are under the new minimum", "12345678901", true},
+		{"twelve characters meet it", "123456789012", false},
+		{"eleven Cyrillic characters count by characters, not bytes", "жжжжжжжжжжж", true},
+		{"twelve Cyrillic characters meet it", "жжжжжжжжжжжж", false},
+		{"72 bytes", strings.Repeat("a", 72), false},
+		{"73 bytes exceeds the bcrypt limit", strings.Repeat("a", 73), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := validatePassword(tc.pw); (got != "") != tc.wantErr {
+				t.Fatalf("validatePassword(%q)=%q, wantErr=%v", tc.pw, got, tc.wantErr)
+			}
+		})
+	}
+}
+
+// loginAs calls the login handler from a fixed IP.
+func loginAs(s *Server, ip, password string) *httptest.ResponseRecorder {
+	body := strings.NewReader(fmt.Sprintf(`{"username":"obsidra","password":%q}`, password))
+	req := httptest.NewRequest("POST", "/api/auth/login", body)
+	req.RemoteAddr = ip + ":40001"
+	w := httptest.NewRecorder()
+	s.authLogin(w, req)
+	return w
+}
+
+// TestLoginRateLimitPerIP: a password endpoint reachable from the internet must
+// not accept unlimited guesses. After the failure budget the IP gets 429 with a
+// Retry-After, while another IP is unaffected.
+func TestLoginRateLimitPerIP(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	restoreAuth := snapshotAuthSettings(t, m)
+	t.Cleanup(func() { restoreAuth(); m.Close() })
+	hash, err := bcrypt.GenerateFromPassword([]byte("correct horse battery staple"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.SetSetting(authPassKey, string(hash)); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: m}
+
+	for i := 0; i < maxLoginFailures; i++ {
+		if w := loginAs(s, "203.0.113.9", "wrong-password"); w.Code != 401 {
+			t.Fatalf("failure %d = %d, want 401 (body %s)", i+1, w.Code, w.Body.String())
+		}
+	}
+	w := loginAs(s, "203.0.113.9", "correct horse battery staple")
+	if w.Code != http.StatusTooManyRequests {
+		t.Fatalf("after the failure budget = %d, want 429", w.Code)
+	}
+	if w.Header().Get("Retry-After") == "" {
+		t.Fatal("429 without Retry-After")
+	}
+	if w := loginAs(s, "203.0.113.10", "correct horse battery staple"); w.Code != 200 {
+		t.Fatalf("another IP = %d, want 200; the limiter is global instead of per IP", w.Code)
+	}
+}
+
+// TestLoginSuccessResetsFailures: a legitimate session must not be locked out by
+// an earlier typo streak.
+func TestLoginSuccessResetsFailures(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	restoreAuth := snapshotAuthSettings(t, m)
+	t.Cleanup(func() { restoreAuth(); m.Close() })
+	hash, err := bcrypt.GenerateFromPassword([]byte("correct horse battery staple"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.SetSetting(authPassKey, string(hash)); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: m}
+	for i := 0; i < maxLoginFailures-1; i++ {
+		if w := loginAs(s, "198.51.100.4", "wrong-password"); w.Code != 401 {
+			t.Fatalf("failure %d = %d", i+1, w.Code)
+		}
+	}
+	if w := loginAs(s, "198.51.100.4", "correct horse battery staple"); w.Code != 200 {
+		t.Fatalf("login after typo streak = %d, want 200", w.Code)
+	}
+	for i := 0; i < maxLoginFailures-1; i++ {
+		if w := loginAs(s, "198.51.100.4", "wrong-password"); w.Code != 401 {
+			t.Fatalf("failure after success %d = %d, want 401; the counter did not reset", i+1, w.Code)
+		}
+	}
+}
+
+// protectedProbe reports the status of a protected request carrying a token.
+func protectedProbe(s *Server, token string) int {
+	h := s.requireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	req := httptest.NewRequest("GET", "/api/tasks", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, req)
+	return w.Code
+}
+
+// TestPasswordChangeRevokesExistingSessions: changing the password must end the
+// sessions that were issued under the old password, otherwise a stolen cookie
+// outlives the rotation that was meant to invalidate it.
+func TestPasswordChangeRevokesExistingSessions(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	restoreAuth := snapshotAuthSettings(t, m)
+	t.Cleanup(func() { restoreAuth(); m.Close() })
+	oldHash, err := bcrypt.GenerateFromPassword([]byte("old password is long"), bcrypt.MinCost)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.pg.SetSetting(authPassKey, string(oldHash)); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: m}
+	oldToken, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := protectedProbe(s, oldToken); code != 204 {
+		t.Fatalf("token before change = %d, want 204", code)
+	}
+
+	body := strings.NewReader(`{"old_password":"old password is long","new_password":"new password is longer"}`)
+	req := httptest.NewRequest("POST", "/api/auth/change-password", body)
+	req.Header.Set("Authorization", "Bearer "+oldToken)
+	w := httptest.NewRecorder()
+	s.authChangePassword(w, req)
+	if w.Code != 200 {
+		t.Fatalf("change password = %d, body %s", w.Code, w.Body.String())
+	}
+
+	if code := protectedProbe(s, oldToken); code != 401 {
+		t.Fatalf("token after change = %d, want 401; the old session outlived the password rotation", code)
+	}
+	// A session issued after the change works. Wait past the rotation second: iat
+	// is second-granular, so a token signed in the same second is intentionally
+	// treated as stale.
+	time.Sleep(1100 * time.Millisecond)
+	newToken, err := signJWT(s.jwtKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := protectedProbe(s, newToken); code != 204 {
+		t.Fatalf("fresh token = %d, want 204", code)
+	}
+}
+
+func callSetupInit(s *Server, ip, token, password string) *httptest.ResponseRecorder {
+	body := strings.NewReader(fmt.Sprintf(`{"password":%q}`, password))
+	req := httptest.NewRequest("POST", "/api/auth/init", body)
+	req.RemoteAddr = ip + ":33001"
+	if token != "" {
+		req.Header.Set("X-Obsidra-Setup-Token", token)
+	}
+	w := httptest.NewRecorder()
+	s.authInit(w, req)
+	return w
+}
+
+// TestSetupTokenRequiredForNonLoopback: an uninitialized instance reachable from
+// the network must not let the first caller claim the admin account.
+func TestSetupTokenRequiredForNonLoopback(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	restoreAuth := snapshotAuthSettings(t, m)
+	t.Cleanup(func() {
+		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key = ANY($1)`, []string{authPassKey, authSessionEpochKey})
+		restoreAuth()
+		m.Close()
+	})
+	_, _ = m.pg.Exec(`DELETE FROM settings WHERE key = ANY($1)`, []string{authPassKey, authSessionEpochKey})
+	s := &Server{m: m, setupToken: "setup-token-xyz"}
+
+	w := callSetupInit(s, "203.0.113.77", "", "a long enough password")
+	if w.Code != 403 {
+		t.Fatalf("init without setup token = %d, want 403; body %s", w.Code, w.Body.String())
+	}
+
+	w = callSetupInit(s, "203.0.113.77", "wrong-token", "a long enough password")
+	if w.Code != 403 {
+		t.Fatalf("init with a wrong setup token = %d, want 403", w.Code)
+	}
+
+	w = callSetupInit(s, "203.0.113.77", "setup-token-xyz", "a long enough password")
+	if w.Code != 200 {
+		t.Fatalf("init with the setup token = %d, want 200; body %s", w.Code, w.Body.String())
+	}
+}
+
+// TestSetupFromLoopbackWithoutToken: a local operator setting up over SSH/tunnel
+// does not need to copy a token.
+func TestSetupFromLoopbackWithoutToken(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	restoreAuth := snapshotAuthSettings(t, m)
+	t.Cleanup(func() {
+		_, _ = m.pg.Exec(`DELETE FROM settings WHERE key = ANY($1)`, []string{authPassKey, authSessionEpochKey})
+		restoreAuth()
+		m.Close()
+	})
+	_, _ = m.pg.Exec(`DELETE FROM settings WHERE key = ANY($1)`, []string{authPassKey, authSessionEpochKey})
+	s := &Server{m: m}
+	w := callSetupInit(s, "127.0.0.1", "", "a long enough password")
+	if w.Code != 200 {
+		t.Fatalf("loopback init = %d, want 200; body %s", w.Code, w.Body.String())
+	}
+}

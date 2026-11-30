@@ -1,0 +1,166 @@
+package db
+
+import (
+	"fmt"
+	"math"
+	"strings"
+)
+
+// Expected-value scoring for exploration intents.
+//
+// The frontier used to be ordered by a priority integer the planner picked ad hoc, so a
+// shiny direction could outrank one that was more likely to pay. Every class we hunt has a
+// very different payout ceiling, base rate and cost, and pretending otherwise makes the
+// agent spend its budget in the wrong place.
+//
+// Score = (expected payout for a hit) * (likelihood of a hit) / (relative cost).
+//
+// The priors below are deliberately explicit numbers rather than a model call: they are
+// reviewable, testable and cheap, and the planner can override any of the three inputs per
+// intent when it has better local information (a program's published bounty table, a
+// promising authenticated surface, an expensive multi-step chain).
+//
+// They are priors, not measurements. The swap promised by the original comment is now wired:
+// db.RefreshLearnedPriors derives the observed hit rate per class from settled intents and
+// the findings they yielded, smooths it toward these numbers, and installs it with
+// SetLearnedPriors. IntentValueOf uses the learned value when one exists (and says so in
+// Basis), so the hand-written table stays the prior rather than the answer.
+
+// IntentValue is the scored value of one intent.
+type IntentValue struct {
+	Class      string  `json:"class,omitempty"`
+	PayoutUSD  float64 `json:"payout_usd"`
+	Likelihood float64 `json:"likelihood"`
+	Cost       float64 `json:"cost_units"`
+	Score      float64 `json:"score"`
+	// Basis explains where each input came from, so the number is auditable in the UI and
+	// the planner can see when its own estimate was ignored.
+	Basis []string `json:"basis,omitempty"`
+}
+
+// classPrior is the default payout and hit likelihood for one vulnerability class.
+type classPrior struct {
+	payout     float64 // expected payout if the class lands, in USD
+	likelihood float64 // chance that hunting this class on a typical target yields a valid report
+}
+
+// intentClassPriors are working estimates for bounty programs, not measured rates:
+//   - info-disclosure/CSRF/open-redirect are cheap to find but pay little and are often
+//     out of scope as standalone findings.
+//   - IDOR/auth-bypass/SSRF/SQLi are the classic high-payout classes and are common enough
+//     to justify a high prior.
+//   - graphql/business-logic cost more to explore and land less often, but pay well.
+var intentClassPriors = map[string]classPrior{
+	"idor":               {3000, 0.30},
+	"ssrf":               {3500, 0.25},
+	"sqli":               {3000, 0.20},
+	"auth-bypass":        {4000, 0.22},
+	"business-logic":     {2500, 0.15},
+	"graphql":            {2000, 0.20},
+	"jwt-weakness":       {2000, 0.18},
+	"race-condition":     {1800, 0.10},
+	"path-traversal":     {1500, 0.15},
+	"subdomain-takeover": {1200, 0.12},
+	"xss":                {1200, 0.30},
+	"info-disclosure":    {600, 0.40},
+	"open-redirect":      {400, 0.25},
+	"csrf":               {400, 0.15},
+}
+
+// defaultPrior is used when the intent names no known class: a generic exploration whose
+// value cannot be estimated yet must not outrank a scored one by default.
+var defaultPrior = classPrior{1000, 0.10}
+
+// IntentValueInput is what the planner (or the store) can supply per intent.
+type IntentValueInput struct {
+	Class      string
+	PayoutUSD  float64 // >0 overrides the class prior
+	Likelihood float64 // 0 < x <= 1 overrides the class prior
+	Cost       float64 // >0 relative effort; default 1
+	// Grounded marks an intent anchored on confirmed evidence (a fact or finding) rather
+	// than a guess from the goal; grounded directions are likelier to land.
+	Grounded bool
+}
+
+// groundedLikelihoodBoost multiplies the likelihood of an intent that is anchored on
+// confirmed evidence. Keeping it modest matters: it should break ties toward evidence-backed
+// work without letting one anchored guess outrank an entire high-payout class.
+const groundedLikelihoodBoost = 1.3
+
+// maxLikelihood caps overrides so a single optimistic intent cannot dominate the frontier.
+const maxLikelihood = 0.95
+
+// IntentValueOf scores one intent. It never returns a zero score for a valid intent: a
+// direction with unknown class still lands on the default prior, so the score stays
+// comparable and the planner can see it was not special-cased.
+func IntentValueOf(in IntentValueInput) IntentValue {
+	v := IntentValue{Class: strings.ToLower(strings.TrimSpace(in.Class)), Cost: 1}
+	prior, known, learned := priorFor(v.Class)
+	switch {
+	case learned:
+		// Prior learned from this install's own settled intents; the base prior remains in
+		// the report for comparison so a drift can be audited rather than guessed at.
+		v.Basis = append(v.Basis, fmt.Sprintf("learned prior for %s (observed outcomes)", v.Class))
+	case !known || v.Class == "":
+		prior = defaultPrior
+		if v.Class == "" {
+			v.Basis = append(v.Basis, "no class named: default prior")
+		} else {
+			v.Basis = append(v.Basis, fmt.Sprintf("class %q has no prior: default prior", v.Class))
+		}
+	default:
+		v.Basis = append(v.Basis, fmt.Sprintf("class prior for %s", v.Class))
+	}
+
+	v.PayoutUSD = prior.payout
+	if in.PayoutUSD > 0 {
+		v.PayoutUSD = in.PayoutUSD
+		v.Basis = append(v.Basis, "payout supplied by the planner")
+	}
+	v.Likelihood = prior.likelihood
+	if in.Likelihood > 0 {
+		v.Likelihood = math.Min(in.Likelihood, maxLikelihood)
+		v.Basis = append(v.Basis, "likelihood supplied by the planner")
+	}
+	if in.Grounded {
+		v.Likelihood = math.Min(v.Likelihood*groundedLikelihoodBoost, maxLikelihood)
+		v.Basis = append(v.Basis, "anchored on confirmed evidence")
+	}
+	if in.Cost > 0 {
+		v.Cost = in.Cost
+		v.Basis = append(v.Basis, "cost supplied by the planner")
+	}
+	v.Score = math.Round((v.PayoutUSD*v.Likelihood/v.Cost)*100) / 100
+	return v
+}
+
+// IntentValueFromPayload extracts the optional scoring inputs a planner may put on an
+// intent payload. Unknown or malformed values are ignored (the prior applies) rather than
+// failing the write: a bad estimate must never block an exploration direction.
+func IntentValueFromPayload(payload map[string]any) IntentValueInput {
+	in := IntentValueInput{}
+	if s, ok := payload["vuln_class"].(string); ok {
+		in.Class = s
+	}
+	in.PayoutUSD = numberFromPayload(payload, "expected_payout_usd")
+	in.Likelihood = numberFromPayload(payload, "likelihood")
+	in.Cost = numberFromPayload(payload, "cost_units")
+	if b, ok := payload["grounded"].(bool); ok {
+		in.Grounded = b
+	}
+	return in
+}
+
+// numberFromPayload reads a numeric field that may arrive as float64 (decoded JSON) or an
+// int literal written by a Go caller.
+func numberFromPayload(payload map[string]any, key string) float64 {
+	switch v := payload[key].(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	case int64:
+		return float64(v)
+	}
+	return 0
+}

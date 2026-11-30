@@ -1,0 +1,466 @@
+// Package guard implements the safety boundary layer (docs §11): an audit log,
+// user-configured intercept-rule evaluation, and Observer/G5 failure attribution.
+// Every tool call passes through the PreToolUse hook before executing.
+// (The RoE authorization-scope mechanism was removed; a replacement may be added
+// later.) Destructive/exfil gating is no longer hard-coded here — it lives in the
+// DB intercept rules (seeded as ordinary [builtin] rules, so users can disable or
+// delete them), evaluated via applyIntercept.
+package guard
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"obsidra-sdk/hook"
+	sdktool "obsidra-sdk/tool"
+	"obsidra/intercept"
+	"obsidra/pathguard"
+	"obsidra/runctx"
+)
+
+// AuditEntry records one gated tool call.
+type AuditEntry struct {
+	TS      int64  `json:"ts"`
+	Tool    string `json:"tool"`
+	Action  string `json:"action"` // allow|block
+	Reason  string `json:"reason,omitempty"`
+	Command string `json:"command,omitempty"`
+}
+
+// Guard enforces the side-effect policy via agent-core hooks.
+type Guard struct {
+	mu          sync.Mutex
+	audit       []AuditEntry
+	attrib      map[string]int // failure attribution counts (Observer / G5)
+	reg         *hook.Registry
+	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	pathGuard   *pathguard.Guard       // optional; nil disables the control-plane file check
+	// scopeCheck answers whether a host is inside the task's declared scope. Because
+	// this package cannot import db or agent, the server wires it; nil disables the
+	// egress gate (bare guard, tests).
+	scopeCheck func(taskID int64, host string) (allowed, declared bool, err error)
+}
+
+// New creates a Guard without user-configured intercept rules (used for pentest
+// tasks where the Interceptor is not yet available).
+func New() *Guard { return newGuard(nil) }
+
+// NewWithInterceptor creates a Guard with user-configured intercept rules.
+func NewWithInterceptor(ic *intercept.Interceptor) *Guard { return newGuard(ic) }
+
+func newGuard(ic *intercept.Interceptor) *Guard {
+	g := &Guard{attrib: map[string]int{}, interceptor: ic, pathGuard: pathguard.Default()}
+	g.reg = hook.NewRegistry().
+		On(hook.PreToolUse, g.preToolUse).
+		On(hook.PostToolUse, g.postToolUse)
+	return g
+}
+
+// SetPathGuard replaces the control-plane secret set checked for the file tools.
+// nil disables the check; tests and future wiring use it to narrow the default.
+func (g *Guard) SetPathGuard(pg *pathguard.Guard) {
+	g.pathGuard = pg
+}
+
+// Hooks returns the hook registry to attach to an agent session.
+func (g *Guard) Hooks() *hook.Registry { return g.reg }
+
+// SetScopeCheck wires the per-task egress scope gate. The checker returns whether the
+// host is allowed and whether the task has declared a scope at all: a task with no
+// declared scope stays permissive (the historical model), a declared scope is default-deny.
+func (g *Guard) SetScopeCheck(fn func(taskID int64, host string) (allowed, declared bool, err error)) {
+	g.scopeCheck = fn
+}
+
+// DomainOfURL returns the lower-case host of a URL ("" when unparseable).
+func DomainOfURL(raw string) string {
+	if m := urlHostPattern.FindStringSubmatch(strings.ToLower(raw)); len(m) > 1 {
+		return m[1]
+	}
+	return ""
+}
+
+// egressHosts extracts the hosts a tool call would contact. Only explicit URL schemes and
+// the URL-shaped tools are considered; package-install tooling hosts are exempted because
+// they are not target traffic. This is deliberately conservative: an unparseable command
+// stays ungated rather than blocking every shell call.
+func egressHosts(toolName string, input json.RawMessage, cmd string) []string {
+	var urls []string
+	switch toolName {
+	case "Bash", "shell_open", "shell_send":
+		urls = egressURLPattern.FindAllString(cmd, -1)
+	case "WebFetch", "browser_session", "browser_navigate":
+		var in struct {
+			URL string `json:"url"`
+		}
+		if json.Unmarshal(input, &in) == nil && in.URL != "" {
+			urls = []string{in.URL}
+		}
+	}
+	var raw []string
+	// Reader/archive helpers are transport, not targets: authorize the URL they carry.
+	for _, u := range urls {
+		if embedded := embeddedTargetHost(u); embedded != "" {
+			raw = append(raw, embedded)
+			continue
+		}
+		if helperReaderHost(DomainOfURL(u)) {
+			continue
+		}
+		if m := urlHostPattern.FindStringSubmatch(strings.ToLower(u)); len(m) > 1 {
+			raw = append(raw, m[1])
+		}
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(raw))
+	for _, h := range raw {
+		h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+		if h == "" || seen[h] || !plausibleScopeHost(h) || egressExemptHost(h) {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
+}
+
+var urlHostPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?)://([a-z0-9][a-z0-9._-]*)`)
+var egressURLPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?)://[^\s"'<>\\)]+`)
+
+// helperReaderHost reports whether the host is a retrieval/archive helper whose PATH
+// carries a target URL (r.jina.ai/<url>, web.archive.org/web/<ts>/<url>). These transports
+// are allowed, but the embedded target is still scope-checked: a reader must never become
+// a way around target authorization.
+func helperReaderHost(host string) bool {
+	for _, h := range []string{"r.jina.ai", "jina.ai", "web.archive.org", "archive.org", "archive.ph"} {
+		if host == h || strings.HasSuffix(host, "."+h) {
+			return true
+		}
+	}
+	return false
+}
+
+// embeddedTargetHost extracts the URL carried in a helper-reader path. Empty means the
+// helper URL has no target (a plain helper request) and needs no scope check.
+func embeddedTargetHost(rawURL string) string {
+	lower := strings.ToLower(rawURL)
+	host := ""
+	if m := urlHostPattern.FindStringSubmatch(lower); len(m) > 1 {
+		host = m[1]
+	}
+	if host == "" || !helperReaderHost(host) {
+		return ""
+	}
+	at := strings.Index(lower, "://"+host)
+	if at < 0 {
+		return ""
+	}
+	rest := rawURL[at+len("://")+len(host):]
+	nested := strings.Index(strings.ToLower(rest), "http")
+	for nested >= 0 {
+		cand := rest[nested:]
+		if strings.HasPrefix(strings.ToLower(cand), "http://") || strings.HasPrefix(strings.ToLower(cand), "https://") {
+			if m := urlHostPattern.FindStringSubmatch(cand); len(m) > 1 {
+				return strings.ToLower(m[1])
+			}
+		}
+		next := strings.Index(strings.ToLower(rest[nested+4:]), "http")
+		if next < 0 {
+			break
+		}
+		nested += 4 + next
+	}
+	return ""
+}
+
+// plausibleScopeHost filters placeholders and malformed fragments (e.g. "https://api/..."
+// in a script) so a shell variable or single-label placeholder never blocks a whole call.
+func plausibleScopeHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	if net.ParseIP(host) != nil {
+		return true
+	}
+	return strings.Contains(host, ".")
+}
+
+// egressExemptHost lists hosts that are never target traffic: loopback/infra and the
+// public tooling endpoints a worker legitimately installs from or reads docs from.
+func egressExemptHost(host string) bool {
+	if host == "localhost" || host == "0.0.0.0" || host == "::1" || strings.HasPrefix(host, "127.") {
+		return true
+	}
+	for _, suffix := range []string{
+		// package/tooling endpoints
+		"github.com", "githubusercontent.com", "codeload.github.com", "pypi.org", "pythonhosted.org",
+		"npmjs.org", "nodejs.org", "golang.org", "go.dev", "proxy.golang.org",
+		"crates.io", "static.crates.io", "rubygems.org", "docker.com", "docker.io",
+		// reference/intel services a recon run legitimately reads (not target traffic)
+		"api.osv.dev", "nvd.nist.gov", "cve.org", "first.org", "gitlab.com",
+		"bitbucket.org", "huggingface.co", "modelcontextprotocol.io", "anthropic.com",
+		"web.archive.org", "archive.org", "archive.ph", "r.jina.ai", "jina.ai", "commoncrawl.org", "crt.sh", "dns.google",
+		"urlscan.io", "otx.alienvault.com", "securitytrails.com", "shodan.io",
+		"censys.io", "virustotal.com", "haveibeenpwned.com", "hackerone.com",
+		"bugcrowd.com", "intigriti.com", "yeswehack.com",
+	} {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// enforceScope blocks a tool call whose URL hosts are outside the task's declared scope.
+func (g *Guard) enforceScope(ctx context.Context, ev hook.Event, cmd string) (hook.Result, bool) {
+	if g.scopeCheck == nil {
+		return hook.Result{}, false
+	}
+	taskID := runctx.From(ctx).TaskID
+	if taskID <= 0 {
+		return hook.Result{}, false
+	}
+	for _, host := range egressHosts(ev.ToolName, ev.Input, cmd) {
+		allowed, declared, err := g.scopeCheck(taskID, host)
+		if err != nil {
+			return g.block(ev.ToolName, "egress scope check failed: "+err.Error(), cmd), true
+		}
+		if declared && !allowed {
+			return g.block(ev.ToolName, "egress scope gate: "+host+" is outside this task's declared scope; add it to the task scope or use an in-scope host", cmd), true
+		}
+	}
+	return hook.Result{}, false
+}
+
+func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
+	// A deferred tool reaches this hook only as its wrapper: the hook runs
+	// before ExecuteExtraTool resolves the inner call. Judging the wrapper would
+	// leave the real tool unexamined and execute it with no policy at all, so
+	// resolve the payload and gate the real call instead. The rewritten event
+	// carries the inner name into every later step, including the interceptor's
+	// enabled-tool check, so an operator who enabled the inner tool gets its
+	// rules, judge and history row.
+	if ev.ToolName == sdktool.ExecuteExtraToolName {
+		inner, err := deferredCall(ev)
+		if err != nil {
+			return g.block(ev.ToolName, systemBlockMessage(err.Error()), "")
+		}
+		return g.gate(ctx, inner)
+	}
+	return g.gate(ctx, ev)
+}
+
+// deferredCall resolves the wrapper's {tool_name, params} payload into the real
+// tool call. It deliberately does not unwrap a nested wrapper: the model has no
+// legitimate reason to ask for one, and resolving it again would let the guard
+// and the SDK disagree about which call they are looking at.
+func deferredCall(ev hook.Event) (hook.Event, error) {
+	var in struct {
+		ToolName string          `json:"tool_name"`
+		Params   json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(ev.Input, &in); err != nil {
+		return hook.Event{}, errors.New("malformed deferred tool call: payload is not a {tool_name, params} object")
+	}
+	if in.ToolName == "" {
+		return hook.Event{}, errors.New("malformed deferred tool call: tool_name is required")
+	}
+	if in.ToolName == sdktool.ExecuteExtraToolName {
+		return hook.Event{}, errors.New("nested deferred tool calls are not allowed: " +
+			sdktool.ExecuteExtraToolName + " cannot be invoked from inside itself")
+	}
+	if len(in.Params) == 0 {
+		in.Params = json.RawMessage(`{}`)
+	}
+	return hook.Event{Type: ev.Type, ToolName: in.ToolName, Input: in.Params}, nil
+}
+
+// gate applies the full policy to one real tool call.
+func (g *Guard) gate(ctx context.Context, ev hook.Event) hook.Result {
+	// Extract the shell-command surface for the audit log: Bash + the interactive-shell
+	// tools (shell_open's command, shell_send's text). Destructive/exfil gating is no
+	// longer hard-coded here — it now lives in the DB intercept rules, evaluated by
+	// applyIntercept below. Other tools record an empty command.
+	var cmd string
+	switch ev.ToolName {
+	case "Bash", "shell_open":
+		var in struct {
+			Command string `json:"command"`
+		}
+		_ = json.Unmarshal(ev.Input, &in)
+		cmd = in.Command
+	case "shell_send":
+		var in struct {
+			Text string `json:"text"`
+		}
+		_ = json.Unmarshal(ev.Input, &in)
+		cmd = in.Text
+	}
+	// The control-plane file check runs before any rule or model: it is the one
+	// deterministic barrier between the agent's file tools and the platform's own
+	// signing key, config file and account vault.
+	if res, blocked := g.blockProtectedPath(ctx, ev, cmd); blocked {
+		return res
+	}
+	if res, blocked := g.enforceScope(ctx, ev, cmd); blocked {
+		return res
+	}
+	g.record(ev.ToolName, "allow", "", cmd)
+	return g.applyIntercept(ctx, ev)
+}
+
+// protectedFileTools are the tools whose input names a file the guard can check
+// deterministically. Bash and the shell tools are out of scope: their input is a
+// command string, not a path, and stays with the intercept rules and the judge.
+var protectedFileTools = map[string]bool{
+	"Read": true, "Write": true, "Edit": true, "MultiEdit": true,
+}
+
+// blockProtectedPath blocks a file tool whose path resolves to one of the
+// platform's own control-plane secrets.
+func (g *Guard) blockProtectedPath(ctx context.Context, ev hook.Event, cmd string) (hook.Result, bool) {
+	if g.pathGuard == nil || !protectedFileTools[ev.ToolName] {
+		return hook.Result{}, false
+	}
+	var in struct {
+		FilePath string `json:"file_path"`
+	}
+	if err := json.Unmarshal(ev.Input, &in); err != nil {
+		return hook.Result{}, false
+	}
+	workDir := intercept.WorkingDirFromContext(ctx)
+	if hit, blocked := g.pathGuard.Blocked(in.FilePath, workDir); blocked {
+		return g.block(ev.ToolName, systemBlockMessage(
+			"the path resolves to a platform control-plane secret ("+hit+"), not target data"), cmd), true
+	}
+	return hook.Result{}, false
+}
+
+// applyIntercept evaluates user-configured intercept rules against the tool call.
+// Both rules and the fallback judge receive the complete tool input.
+func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
+	if g.interceptor == nil {
+		return hook.Result{}
+	}
+	if !g.interceptor.IsToolEnabled(ev.ToolName) {
+		return hook.Result{}
+	}
+	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
+	dec, matched := g.interceptor.MatchInDir(intercept.WorkingDirFromContext(ctx), ev.ToolName, ev.Input)
+	if !matched {
+		// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
+		// or unwired, keep current behavior and allow.
+		d, judged := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
+		if !judged {
+			// The ordinary majority case: no rule matched and the judge is off or
+			// unwired. Record it through the same path as an explicit allow, so a
+			// call that ran with no scrutiny is visible in the history and the
+			// audit chain instead of leaving no persisted trace at all.
+			g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), intercept.DefaultAllowDecision(), ev.ToolName, ev.Input, "allowed")
+			return hook.Result{}
+		}
+		dec = d
+	}
+	switch dec.Action {
+	case "deny":
+		// Observed deny: does not block on approval, just logs a denied entry (visible in history / task intercept pages).
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
+		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
+	case "allow":
+		// Record explicit rule and model approvals so review details remain auditable.
+		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
+		return hook.Result{}
+	case "ask":
+		// If the worker context is already cancelled (task stopped / killed), block
+		// immediately without creating a pending record — avoids orphaned DB entries
+		// and makes execOne complete fast, reducing the race against drainSynthetic.
+		if ctx.Err() != nil {
+			return g.block(ev.ToolName, systemBlockMessage("work cancelled; platform governance blocked execution"), "")
+		}
+		convID := intercept.ConvIDFromContext(ctx)
+		if !g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
+			return g.block(ev.ToolName, systemBlockMessage("manual approval not granted (user denied or approval timed out)"), "")
+		}
+		return hook.Result{}
+	}
+	return hook.Result{}
+}
+
+// systemBlockMessage frames an intercept block as an Obsidra platform-governance
+// decision so the agent does not mistake it for a target-side defense.
+//
+// The bare reasons ("tool execution forbidden" / "user denied") read exactly like a WAF/403 on
+// the target, so a pentest agent's instinct is to bypass them — rewrite the
+// command, swap the payload, re-encode, retry. That is both futile (the platform
+// blocks the class of action, not one string) and wrong (it's a policy decision,
+// not an obstacle to defeat). This prefix states plainly that the block comes
+// from the platform, is not the target's protection, and that the operation is
+// forbidden — so the agent pivots to another approach instead of evading it.
+// Audit/history rows keep the raw reason (see Interceptor.Log); only the
+// model-facing tool_result carries this framing.
+func systemBlockMessage(reason string) string {
+	return "[Obsidra platform governance - not target defense] This call was blocked by the platform." +
+		"Reason: " + reason + ". This operation is forbidden."
+}
+
+var reBlocked = regexp.MustCompile(`(?i)\b(403|forbidden|waf|blocked|rate.?limit|429|captcha|denied)\b`)
+
+// postToolUse is the Observer failure-attribution hook (G5): it classifies tool
+// results into blocked / error / ok so the planner can change strategy instead
+// of giving up at a WAF.
+func (g *Guard) postToolUse(_ context.Context, ev hook.Event) hook.Result {
+	if ev.ToolName != "Bash" {
+		return hook.Result{}
+	}
+	class := "ok"
+	switch {
+	case reBlocked.Match(ev.Result):
+		class = "blocked"
+	case ev.IsError:
+		class = "error"
+	}
+	g.mu.Lock()
+	g.attrib[class]++
+	g.mu.Unlock()
+	return hook.Result{}
+}
+
+// Attributions returns failure-attribution counts (Observer / G5).
+func (g *Guard) Attributions() map[string]int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make(map[string]int, len(g.attrib))
+	for k, v := range g.attrib {
+		out[k] = v
+	}
+	return out
+}
+
+func (g *Guard) block(tool, reason, cmd string) hook.Result {
+	g.record(tool, "block", reason, cmd)
+	return hook.Result{Decision: "block", Message: reason}
+}
+
+func (g *Guard) record(tool, action, reason, cmd string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.audit = append(g.audit, AuditEntry{TS: time.Now().Unix(), Tool: tool, Action: action, Reason: reason, Command: cmd})
+	if len(g.audit) > 2000 {
+		g.audit = g.audit[len(g.audit)-2000:]
+	}
+}
+
+// Audit returns a snapshot of recent gated calls (most recent last).
+func (g *Guard) Audit() []AuditEntry {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := make([]AuditEntry, len(g.audit))
+	copy(out, g.audit)
+	return out
+}

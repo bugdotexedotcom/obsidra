@@ -1,0 +1,98 @@
+:root {
+  color-scheme: light dark;
+  --border: color-mix(in srgb, currentColor 18%, transparent);
+}
+body {
+  font: 12px/1.45 system-ui, sans-serif;
+  margin: 0;
+  padding: 10px;
+  display: grid;
+  gap: 10px;
+}
+header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.status {
+  opacity: 0.7;
+}
+.settings {
+  display: grid;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px;
+}
+label {
+  display: grid;
+  gap: 2px;
+}
+label.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+input[type="url"],
+input[type="password"],
+select {
+  font: inherit;
+  padding: 3px 5px;
+}
+.actions {
+  display: flex;
+  gap: 6px;
+}
+button {
+  font: inherit;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+button:disabled {
+  cursor: not-allowed;
+  opacity: 0.5;
+}
+.hint {
+  margin: 0;
+  opacity: 0.7;
+}
+.list {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.list-head {
+  display: flex;
+  justify-content: space-between;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+ol {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 40vh;
+  overflow: auto;
+}
+li {
+  padding: 5px 8px;
+  border-bottom: 1px solid var(--border);
+  cursor: pointer;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px;
+}
+li:last-child {
+  border-bottom: 0;
+}
+li[aria-selected="true"] {
+  background: color-mix(in srgb, currentColor 10%, transparent);
+}
+.method {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.url {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}

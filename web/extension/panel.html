@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Obsidra capture</title>
+    <link rel="stylesheet" href="panel.css" />
+  </head>
+  <body>
+    <header>
+      <strong>Obsidra capture</strong>
+      <span id="status" class="status" role="status">not connected</span>
+    </header>
+
+    <section class="settings">
+      <label>Obsidra URL <input id="base" type="url" placeholder="https://obsidra.example" /></label>
+      <label>Access token <input id="token" type="password" placeholder="paste the token your browser uses" /></label>
+      <label class="row">
+        <span>Task</span>
+        <span class="row">
+          <select id="task"><option value="">load tasks first</option></select>
+          <button id="load" type="button">Load</button>
+        </span>
+      </label>
+      <label class="row"><input id="identity" type="checkbox" /> <span>Include cookie and authorization headers</span></label>
+      <div class="actions">
+        <button id="save" type="button">Save settings</button>
+        <button id="import" type="button" disabled>Import selected request</button>
+      </div>
+      <p id="hint" class="hint">
+        Capture stays local until you press Import. The request is never replayed: Obsidra stores it as evidence you can
+        cite and asks the task's worker to test the endpoint.
+      </p>
+    </section>
+
+    <section class="list">
+      <div class="list-head">
+        <span>Captured requests</span>
+        <span id="count">0</span>
+      </div>
+      <ol id="requests"></ol>
+    </section>
+
+    <script src="panel.js"></script>
+  </body>
+</html>

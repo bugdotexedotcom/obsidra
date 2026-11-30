@@ -1,0 +1,1207 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "shadcn/tailwind.css";
+
+/* Theme preset styles: these override CSS variables based on the selected data-theme-preset */
+@import "../styles/presets/brutalist.css";
+@import "../styles/presets/soft-pop.css";
+@import "../styles/presets/tangerine.css";
+
+@custom-variant dark (&:is(.dark *));
+
+@theme inline {
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
+  --radius-3xl: calc(var(--radius) + 12px);
+  --radius-4xl: calc(var(--radius) + 16px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+  --color-signal: var(--signal);
+  --color-signal-2: var(--signal-2);
+  --color-ion: var(--ion);
+  --color-chrome: var(--chrome);
+  --color-chrome-dim: var(--chrome-dim);
+  --color-chart-input: var(--chart-input);
+  --color-chart-output: var(--chart-output);
+  --color-chart-cache: var(--chart-cache);
+  --font-heading: var(--font-sans);
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+}
+
+/* Default theme: Obsidian glass and plasma. The palette is lifted from the
+   product mark (chrome ring, violet slash), so the shell carries the brand
+   instead of a neutral starter theme. Light mode is a first-class mirror. */
+:root {
+  --radius: 0.625rem;
+
+  --card: #ffffff;
+  --card-foreground: #16141c;
+  --popover: #ffffff;
+  --popover-foreground: #16141c;
+  --primary: #6d28d9;
+  --primary-foreground: #ffffff;
+  --secondary: #edeaf4;
+  --secondary-foreground: #2a2633;
+  --muted: #f0eef5;
+  --muted-foreground: #5f5a6d;
+  --accent: #ede9f8;
+  --accent-foreground: #2a2633;
+  --destructive: #d92d4b;
+  --border: #e2dfea;
+  --input: #d8d4e4;
+  --ring: #7c3aed;
+  --chart-1: #7c3aed;
+  --chart-2: #0e7490;
+  --chart-3: #a21caf;
+  --chart-4: #475569;
+  --chart-5: #b45309;
+  --sidebar: #fbfafd;
+  --sidebar-foreground: #16141c;
+  --sidebar-primary: #6d28d9;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: #efecf7;
+  --sidebar-accent-foreground: #2a2633;
+  --sidebar-border: #e4e1ec;
+  --sidebar-ring: #7c3aed;
+
+  /* brand signal */
+  --signal: #7c3aed;
+  --signal-2: #c026d3;
+  --ion: #0e7490;
+  --chrome: #16141c;
+  --chrome-dim: #5f5a6d;
+  --signal-soft: rgb(124 58 237 / 0.09);
+  --signal-line: rgb(124 58 237 / 0.22);
+  --chart-input: #7c3aed;
+  --chart-output: #c026d3;
+  --chart-cache: #4b7c86;
+
+  /* Plasma gradient: dark chroma on light surfaces so every stop clears AA. */
+  --gradient-plasma: linear-gradient(
+    102deg,
+    #1b1725 0%,
+    #4c1d95 8%,
+    #7c3aed 22%,
+    #a21caf 36%,
+    #0e7490 50%,
+    #4c1d95 66%,
+    #7c3aed 82%,
+    #a21caf 100%
+  );
+  --gradient-signal: linear-gradient(135deg, #6d28d9, #c026d3);
+  --gradient-plasma-strong: linear-gradient(100deg, #6d28d9 0%, #c026d3 55%, #7c3aed 100%);
+  --gradient-rule: linear-gradient(90deg, rgb(124 58 237 / 0.65), rgb(192 38 211 / 0.35), transparent);
+
+  /* fonts */
+  --background: #f7f6fa;
+  --foreground: #16141c;
+}
+
+.dark {
+  --background: #08080b;
+  --foreground: #f2f1f6;
+  --card: #0e0e13;
+  --card-foreground: #f2f1f6;
+  --popover: #121218;
+  --popover-foreground: #f2f1f6;
+  --primary: #a78bfa;
+  --primary-foreground: #0b0a0e;
+  --secondary: #1a1922;
+  --secondary-foreground: #e9e7f0;
+  --muted: #17161e;
+  --muted-foreground: #a6a2b3;
+  --accent: #201e2a;
+  --accent-foreground: #f2f1f6;
+  --destructive: #f0526a;
+  --border: rgb(255 255 255 / 0.09);
+  --input: rgb(255 255 255 / 0.13);
+  --ring: #a78bfa;
+  --chart-1: #a78bfa;
+  --chart-2: #67e8f9;
+  --chart-3: #f0abfc;
+  --chart-4: #7c8b96;
+  --chart-5: #fbbf24;
+  --sidebar: #0a0a0f;
+  --sidebar-foreground: #e9e7f0;
+  --sidebar-primary: #a78bfa;
+  --sidebar-primary-foreground: #0a0a0f;
+  --sidebar-accent: rgb(255 255 255 / 0.055);
+  --sidebar-accent-foreground: #f2f1f6;
+  --sidebar-border: rgb(255 255 255 / 0.075);
+  --sidebar-ring: #a78bfa;
+
+  /* brand signal */
+  --signal: #a78bfa;
+  --signal-2: #f0abfc;
+  --ion: #67e8f9;
+  --chrome: #f2f1f6;
+  --chrome-dim: #a6a2b3;
+  --signal-soft: rgb(167 139 250 / 0.12);
+  --signal-line: rgb(167 139 250 / 0.3);
+  --chart-input: #a78bfa;
+  --chart-output: #f0abfc;
+  --chart-cache: #6d8a94;
+
+  /* Plasma gradient: chrome into violet into magenta, like the mark. */
+  --gradient-plasma: linear-gradient(
+    102deg,
+    #f8f7ff 0%,
+    #c4b5fd 7%,
+    #a855f7 20%,
+    #f0abfc 33%,
+    #67e8f9 47%,
+    #c4b5fd 64%,
+    #a855f7 82%,
+    #f0abfc 100%
+  );
+  --gradient-signal: linear-gradient(135deg, #a855f7, #f0abfc);
+  --gradient-plasma-strong: linear-gradient(100deg, #a78bfa 0%, #f0abfc 55%, #a855f7 100%);
+  --gradient-rule: linear-gradient(90deg, rgb(168 85 247 / 0.8), rgb(240 171 252 / 0.35), transparent);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+    scrollbar-width: thin;
+    scrollbar-color: color-mix(in oklab, var(--foreground) 18%, transparent) transparent;
+  }
+
+  body {
+    @apply bg-background text-foreground;
+    /* next/font declares its CSS variables on <body>, so the default families
+       have to resolve here: a var() reference from :root cannot see them and
+       silently falls back to the inherited family. */
+    --font-sans: var(--font-geist);
+    --font-mono: var(--font-geist-mono);
+    font-family: var(--font-sans), system-ui, sans-serif;
+    font-feature-settings: "cv11", "ss01";
+    text-rendering: optimizeLegibility;
+  }
+
+  html {
+    @apply font-sans;
+    scrollbar-gutter: stable;
+  }
+
+  ::selection {
+    background: color-mix(in oklab, var(--signal) 78%, transparent);
+    color: #fff;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+
+  /* R-39: pointer affordance once, in the base layer. */
+  a[href],
+  button:not(:disabled),
+  summary,
+  select:not(:disabled),
+  label[for],
+  input[type="checkbox"]:not(:disabled),
+  input[type="radio"]:not(:disabled),
+  [role="button"]:not([aria-disabled="true"]),
+  [role="tab"]:not([aria-disabled="true"]),
+  [role="switch"]:not([aria-disabled="true"]) {
+    cursor: pointer;
+  }
+
+  button:disabled,
+  [aria-disabled="true"],
+  [data-disabled] {
+    cursor: not-allowed;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--ring);
+    outline-offset: 2px;
+  }
+
+  ::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  ::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  ::-webkit-scrollbar-thumb {
+    border: 3px solid transparent;
+    border-radius: 999px;
+    background: color-mix(in oklab, var(--foreground) 20%, transparent);
+    background-clip: content-box;
+  }
+
+  ::-webkit-scrollbar-thumb:hover {
+    background: color-mix(in oklab, var(--foreground) 34%, transparent);
+    background-clip: content-box;
+  }
+}
+
+@layer utilities {
+  [data-theme-preset]:not([data-theme-preset="default"]) .shadow-2xs {
+    box-shadow: var(--shadow-2xs);
+  }
+
+  [data-theme-preset]:not([data-theme-preset="default"]) .shadow-xs {
+    box-shadow: var(--shadow-xs);
+  }
+
+  [data-theme-preset]:not([data-theme-preset="default"]) .shadow-sm {
+    box-shadow: var(--shadow-sm);
+  }
+
+  [data-theme-preset]:not([data-theme-preset="default"]) .shadow {
+    box-shadow: var(--shadow);
+  }
+
+  [data-theme-preset]:not([data-theme-preset="default"]) .shadow-md {
+    box-shadow: var(--shadow-md);
+  }
+
+  [data-theme-preset]:not([data-theme-preset="default"]) .shadow-lg {
+    box-shadow: var(--shadow-lg);
+  }
+
+  [data-theme-preset]:not([data-theme-preset="default"]) .shadow-xl {
+    box-shadow: var(--shadow-xl);
+  }
+
+  [data-theme-preset]:not([data-theme-preset="default"]) .shadow-2xl {
+    box-shadow: var(--shadow-2xl);
+  }
+
+  html[data-font="inter"] body {
+    --font-sans: var(--font-inter);
+  }
+  html[data-font="notoSans"] body {
+    --font-sans: var(--font-noto-sans);
+  }
+  html[data-font="nunitoSans"] body {
+    --font-sans: var(--font-nunito-sans);
+  }
+  html[data-font="figtree"] body {
+    --font-sans: var(--font-figtree);
+  }
+  html[data-font="roboto"] body {
+    --font-sans: var(--font-roboto);
+  }
+  html[data-font="geist"] body {
+    --font-sans: var(--font-geist);
+  }
+  html[data-font="raleway"] body {
+    --font-sans: var(--font-raleway);
+  }
+  html[data-font="dmSans"] body {
+    --font-sans: var(--font-dm-sans);
+  }
+  html[data-font="publicSans"] body {
+    --font-sans: var(--font-public-sans);
+  }
+  html[data-font="outfit"] body {
+    --font-sans: var(--font-outfit);
+  }
+  html[data-font="geistMono"] body {
+    --font-sans: var(--font-geist-mono);
+  }
+  html[data-font="geistPixelSquare"] body {
+    --font-sans: var(--font-geist-pixel-square);
+  }
+  html[data-font="jetBrainsMono"] body {
+    --font-sans: var(--font-jetbrains-mono);
+    /* One typeface for the whole console: machine labels follow the UI font
+       instead of mixing Geist Mono into a JetBrains surface. */
+    --font-mono: var(--font-jetbrains-mono);
+  }
+  html[data-font="notoSerif"] body {
+    --font-sans: var(--font-noto-serif);
+  }
+  html[data-font="robotoSlab"] body {
+    --font-sans: var(--font-roboto-slab);
+  }
+  html[data-font="merriweather"] body {
+    --font-sans: var(--font-merriweather);
+  }
+  html[data-font="lora"] body {
+    --font-sans: var(--font-lora);
+  }
+  html[data-font="playfairDisplay"] body {
+    --font-sans: var(--font-playfair-display);
+  }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Obsidra identity utilities                                                 */
+/* ------------------------------------------------------------------------- */
+
+.plasma-text {
+  background-image: var(--gradient-plasma);
+  background-size: 240% 100%;
+  background-position: 0% 50%;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: plasma-pan 4s ease-in-out infinite alternate;
+}
+
+/* One sweep on first paint, then it settles. Repeats only on hover on
+   identity text, which is user triggered. */
+.plasma-strong {
+  background-image: var(--gradient-plasma-strong);
+  background-size: 200% 100%;
+  background-position: 0% 50%;
+  background-repeat: no-repeat;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+  animation: plasma-pan 3.2s ease-in-out infinite alternate;
+}
+
+.plasma-sweep {
+  animation: plasma-pan 4s ease-in-out infinite alternate;
+}
+
+.group:hover > .plasma-hover,
+.plasma-hover:hover {
+  animation: plasma-sweep 0.9s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.chrome-text {
+  background-image: linear-gradient(180deg, var(--foreground) 0%, var(--chrome-dim) 140%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  -webkit-text-fill-color: transparent;
+}
+
+.text-ion {
+  color: var(--ion);
+}
+
+.text-signal {
+  color: var(--signal);
+}
+
+/* Instrument-panel label. Used only for machine metadata: page context,
+   telemetry group names, and live-state captions. */
+.eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.13em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+}
+
+.eyebrow::before {
+  content: "";
+  width: 18px;
+  height: 1px;
+  flex: none;
+  background: var(--gradient-rule);
+}
+
+.eyebrow-plain::before {
+  display: none;
+}
+
+.signal-rule {
+  height: 1px;
+  width: 100%;
+  background: var(--gradient-rule);
+}
+
+/* Hero surface: obsidian depth plus a single plasma wash. This is the only
+   place a full-width atmosphere is allowed; it anchors the page hierarchy. */
+.hero-atmosphere {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background:
+    radial-gradient(70rem 26rem at 8% -30%, rgb(168 85 247 / 0.16), transparent 62%),
+    radial-gradient(46rem 22rem at 100% 130%, rgb(240 171 252 / 0.09), transparent 60%),
+    linear-gradient(180deg, color-mix(in oklab, var(--card) 92%, var(--signal) 8%), var(--card));
+}
+
+.dark .hero-atmosphere {
+  background:
+    radial-gradient(70rem 26rem at 8% -30%, rgb(168 85 247 / 0.2), transparent 62%),
+    radial-gradient(46rem 22rem at 100% 130%, rgb(240 171 252 / 0.08), transparent 60%),
+    linear-gradient(180deg, color-mix(in oklab, var(--card) 94%, var(--signal) 6%), var(--card));
+}
+
+/* A single light sweep across a hero surface on load, like a scanner passing
+   once. Disabled under reduced motion. */
+.hero-shear::after {
+  content: "";
+  position: absolute;
+  inset: -40% auto -40% -30%;
+  width: 34%;
+  z-index: -1;
+  pointer-events: none;
+  transform: rotate(12deg) translateX(-40%);
+  background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--signal) 10%, transparent), transparent);
+  animation: hero-shear 1.9s cubic-bezier(0.22, 1, 0.36, 1) 0.15s both;
+}
+
+.live-dot {
+  position: relative;
+  display: inline-flex;
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border-radius: 999px;
+  background: currentColor;
+}
+
+.live-dot::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  opacity: 0;
+  animation: live-ping 2.2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.reveal {
+  opacity: 0;
+}
+
+.reveal.is-in {
+  animation: reveal-up 0.62s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: var(--reveal-delay, 0ms);
+}
+
+.bar-fill-x {
+  width: var(--bar-w, 0%);
+  animation: bar-grow-x 0.85s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: var(--bar-delay, 0ms);
+}
+
+.bar-fill-y {
+  height: var(--bar-h, 0%);
+  animation: bar-grow-y 0.75s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: var(--bar-delay, 0ms);
+}
+
+.scan-line {
+  background: linear-gradient(90deg, transparent, var(--signal-line), transparent);
+}
+
+.glow-signal {
+  box-shadow:
+    0 0 0 1px var(--signal-line),
+    0 8px 30px -12px rgb(168 85 247 / 0.55);
+}
+
+.card-lift {
+  transition:
+    transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 220ms ease;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .card-lift:hover {
+    transform: translateY(-2px);
+    box-shadow:
+      0 18px 40px -26px rgb(0 0 0 / 0.65),
+      0 0 0 1px var(--signal-line);
+  }
+}
+
+/* Sidebar shell: the current route gets a shape marker, not only a tint. */
+[data-sidebar="menu-button"][data-active="true"] {
+  background:
+    linear-gradient(90deg, color-mix(in oklab, var(--signal) 16%, transparent), transparent 78%), var(--sidebar-accent);
+  color: var(--sidebar-accent-foreground);
+  box-shadow: inset 2px 0 0 var(--signal);
+}
+
+[data-sidebar="menu-button"][data-active="true"] svg {
+  color: var(--signal);
+}
+
+[data-sidebar="menu-button"]:not([data-active="true"]):hover svg {
+  color: var(--signal);
+}
+
+[data-sidebar="menu-button"] > span {
+  position: relative;
+}
+
+[data-sidebar="menu-button"] > span::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: -3px;
+  height: 1px;
+  width: 0;
+  background: var(--gradient-signal);
+  transition: width 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+[data-sidebar="menu-button"]:hover > span::after,
+[data-sidebar="menu-button"][data-active="true"] > span::after {
+  width: 100%;
+}
+
+[data-sidebar="group-label"] {
+  font-family: var(--font-mono), ui-monospace, monospace;
+  font-size: 9px;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  /* Full muted token, not a transparency mix: 9px uppercase text needs AA at every
+     theme, and a 66% mix measured 4.02:1 on the light surface. */
+  color: var(--muted-foreground);
+}
+
+[data-sidebar="group-label"]::after {
+  content: "";
+  display: block;
+  height: 1px;
+  margin-top: 6px;
+  background: linear-gradient(90deg, var(--signal-line), transparent);
+  opacity: 0.55;
+}
+
+/* App canvas: one very low plasma wash at the top of the workspace. */
+.app-canvas {
+  background-image: radial-gradient(
+    90rem 30rem at 50% -16rem,
+    color-mix(in oklab, var(--signal) 9%, transparent),
+    transparent 72%
+  );
+  background-repeat: no-repeat;
+  background-size: 100% 440px;
+}
+
+.terminal-caret::after {
+  content: "";
+  display: inline-block;
+  width: 0.55em;
+  height: 1.05em;
+  margin-left: 0.15em;
+  vertical-align: -0.15em;
+  background: var(--ion);
+  animation: caret-blink 1.1s steps(1) infinite;
+}
+
+/* Animated page title: each word rises out of a mask, then the gradient
+   keeps drifting. Words are inline-block so transforms stay compositor-only. */
+.title-word {
+  display: inline-block;
+  opacity: 0;
+  animation: word-rise 0.8s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: var(--word-delay, 0ms);
+}
+
+.title-word.plasma-text {
+  animation:
+    word-rise 0.8s cubic-bezier(0.22, 1, 0.36, 1) both,
+    plasma-pan 4s ease-in-out infinite alternate;
+  animation-delay: var(--word-delay, 0ms), calc(var(--word-delay, 0ms) + 320ms);
+}
+
+.title-word-mask {
+  display: inline-block;
+  overflow: hidden;
+  vertical-align: bottom;
+  padding-bottom: 0.08em;
+  margin-bottom: -0.08em;
+}
+
+/* Hero ambience: two very slow plasma clouds. They sit behind content and
+   never affect layout. */
+.aurora-blob {
+  position: absolute;
+  pointer-events: none;
+  border-radius: 999px;
+  filter: blur(70px);
+  opacity: 0.55;
+  will-change: transform;
+}
+
+.aurora-blob-a {
+  width: 34rem;
+  height: 22rem;
+  left: -8rem;
+  top: -10rem;
+  background: radial-gradient(circle, rgb(168 85 247 / 0.34), transparent 68%);
+  animation: aurora-a 16s ease-in-out infinite alternate;
+}
+
+.aurora-blob-b {
+  width: 28rem;
+  height: 20rem;
+  right: -8rem;
+  bottom: -12rem;
+  background: radial-gradient(circle, rgb(240 171 252 / 0.22), transparent 70%);
+  animation: aurora-b 19s ease-in-out infinite alternate;
+}
+
+/* A single bright scan passes across the hero every 7 seconds. */
+.hero-scan {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 22%;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgb(196 181 253 / 0.14), transparent);
+  transform: skewX(-14deg) translateX(-160%);
+  animation: hero-scan 7s cubic-bezier(0.45, 0, 0.55, 1) 1.2s infinite;
+}
+
+/* Header equalizer: a live signal, not decoration. */
+.live-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 11px;
+}
+
+.live-eq span {
+  width: 2px;
+  border-radius: 999px;
+  background: var(--ion);
+  transform-origin: bottom;
+  animation: eq-bounce 1.15s ease-in-out infinite;
+}
+
+.live-eq span:nth-child(1) {
+  height: 4px;
+  animation-delay: -0.2s;
+}
+.live-eq span:nth-child(2) {
+  height: 9px;
+  animation-delay: -0.55s;
+}
+.live-eq span:nth-child(3) {
+  height: 6px;
+  animation-delay: -0.85s;
+}
+.live-eq span:nth-child(4) {
+  height: 11px;
+  animation-delay: -0.35s;
+}
+
+/* Live telemetry ticker. Two copies of the list scroll as one track, so the
+   loop is seamless. Hovering the strip pauses it. */
+.ticker-viewport {
+  position: relative;
+  overflow: hidden;
+  mask-image: linear-gradient(90deg, transparent, black 7%, black 93%, transparent);
+  -webkit-mask-image: linear-gradient(90deg, transparent, black 7%, black 93%, transparent);
+}
+
+.ticker-track {
+  display: flex;
+  width: max-content;
+  animation: ticker-scroll 46s linear infinite;
+}
+
+.ticker-viewport:hover .ticker-track,
+.ticker-viewport:focus-within .ticker-track {
+  animation-play-state: paused;
+}
+
+/* Typewriter caret for short factual labels. */
+.type-caret {
+  display: inline-block;
+  width: 0.5em;
+  height: 1em;
+  margin-left: 0.15em;
+  vertical-align: -0.12em;
+  background: var(--ion);
+  animation: caret-blink 1.05s steps(1) infinite;
+}
+
+/* Motion toggle: pause the ambient layer without stopping spinners or live
+   status updates inside data panels. */
+html[data-motion="paused"] .plasma-text,
+html[data-motion="paused"] .plasma-strong,
+html[data-motion="paused"] .plasma-sweep,
+html[data-motion="paused"] .aurora-blob,
+html[data-motion="paused"] .hero-scan,
+html[data-motion="paused"] .live-eq span,
+html[data-motion="paused"] .ticker-track,
+html[data-motion="paused"] .title-word,
+html[data-motion="paused"] .type-caret,
+html[data-motion="paused"] .live-dot::after,
+html[data-motion="paused"] .header-beam::after,
+html[data-motion="paused"] .hero-shear::after {
+  animation-play-state: paused !important;
+}
+
+/* A light travels along the header rule on every page, so the shell itself
+   reads as live rather than only the dashboard. */
+.header-beam::after {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, var(--signal), var(--ion), transparent);
+  background-size: 220% 100%;
+  animation: header-beam 5.5s linear infinite;
+  opacity: 0.75;
+}
+
+@keyframes plasma-pan {
+  0% {
+    background-position: 0% 50%;
+  }
+  100% {
+    background-position: 100% 50%;
+  }
+}
+
+@keyframes word-rise {
+  0% {
+    opacity: 0;
+    transform: translateY(0.7em) rotateX(-40deg) scale(0.96);
+    filter: blur(9px);
+  }
+  60% {
+    opacity: 1;
+    filter: blur(0);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) rotateX(0) scale(1);
+    filter: blur(0);
+  }
+}
+
+@keyframes aurora-a {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  50% {
+    transform: translate3d(4rem, 2rem, 0) scale(1.12);
+  }
+  100% {
+    transform: translate3d(-2rem, 4rem, 0) scale(1.04);
+  }
+}
+
+@keyframes aurora-b {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1.05);
+  }
+  50% {
+    transform: translate3d(-3rem, -2rem, 0) scale(0.95);
+  }
+  100% {
+    transform: translate3d(2rem, -4rem, 0) scale(1.1);
+  }
+}
+
+@keyframes hero-scan {
+  0% {
+    transform: skewX(-14deg) translateX(-160%);
+    opacity: 0;
+  }
+  12% {
+    opacity: 1;
+  }
+  55% {
+    opacity: 0.8;
+  }
+  100% {
+    transform: skewX(-14deg) translateX(620%);
+    opacity: 0;
+  }
+}
+
+@keyframes eq-bounce {
+  0%,
+  100% {
+    transform: scaleY(0.55);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(1.35);
+    opacity: 1;
+  }
+}
+
+@keyframes header-beam {
+  from {
+    background-position: 180% 0;
+  }
+  to {
+    background-position: -180% 0;
+  }
+}
+
+@keyframes ticker-scroll {
+  from {
+    transform: translateX(0);
+  }
+  to {
+    transform: translateX(-50%);
+  }
+}
+
+@keyframes reveal-up {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+    filter: blur(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    filter: blur(0);
+  }
+}
+
+@keyframes plasma-sweep {
+  from {
+    background-position: 100% 50%;
+  }
+  to {
+    background-position: 0% 50%;
+  }
+}
+
+@keyframes live-ping {
+  0% {
+    transform: scale(0.6);
+    opacity: 0.7;
+  }
+  70% {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes hero-shear {
+  from {
+    transform: rotate(12deg) translateX(-40%);
+    opacity: 0;
+  }
+  35% {
+    opacity: 1;
+  }
+  to {
+    transform: rotate(12deg) translateX(460%);
+    opacity: 0;
+  }
+}
+
+@keyframes bar-grow-x {
+  from {
+    width: 0;
+  }
+  to {
+    width: var(--bar-w, 0%);
+  }
+}
+
+@keyframes bar-grow-y {
+  from {
+    height: 0;
+  }
+  to {
+    height: var(--bar-h, 0%);
+  }
+}
+
+@keyframes caret-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes radar-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes draw-path {
+  from {
+    stroke-dashoffset: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.spark-draw {
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  animation: draw-path 1.15s cubic-bezier(0.22, 1, 0.36, 1) 0.15s both;
+}
+
+@keyframes gauge-fill {
+  from {
+    stroke-dashoffset: var(--gauge-circumference);
+  }
+  to {
+    stroke-dashoffset: var(--gauge-offset);
+  }
+}
+
+.gauge-draw {
+  stroke-dasharray: var(--gauge-circumference);
+  animation: gauge-fill 1.15s cubic-bezier(0.22, 1, 0.36, 1) 0.15s both;
+}
+
+@keyframes drift {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(0, -14px, 0);
+  }
+}
+
+html {
+  overscroll-behavior: none;
+}
+
+.disable-transitions * {
+  transition: none !important;
+}
+
+[data-print-root] {
+  display: none;
+}
+
+/* Touch devices get the 44px target the rest of the layout cannot spare on a
+   desktop pointer. This is scoped to coarse pointers only. */
+@media (pointer: coarse) {
+  [data-slot="button"] {
+    min-height: 2.75rem;
+  }
+
+  [data-slot="button"][data-size="icon"],
+  [data-slot="button"][data-size="icon-sm"],
+  [data-slot="button"][data-size="icon-lg"],
+  [data-slot="button"][data-size="icon-xs"] {
+    min-width: 2.75rem;
+  }
+
+  [data-sidebar="menu-button"],
+  [data-sidebar="trigger"] {
+    min-height: 2.75rem;
+    min-width: 2.75rem;
+  }
+
+  [data-slot="tabs-trigger"] {
+    min-height: 2.75rem;
+  }
+
+  [data-slot="input"]:not([type="checkbox"]):not([type="radio"]),
+  [data-slot="select-trigger"] {
+    min-height: 2.5rem;
+  }
+}
+
+@media (scripting: none) {
+  .reveal {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .reveal {
+    opacity: 1;
+  }
+
+  .hero-shear::after {
+    display: none;
+  }
+
+  .live-dot::after {
+    display: none;
+  }
+
+  .plasma-text,
+  .plasma-strong {
+    animation: none;
+    background-position: 0% 50%;
+  }
+
+  .title-word,
+  .title-word.plasma-text {
+    animation: none;
+    opacity: 1;
+    transform: none;
+    filter: none;
+  }
+
+  .ticker-track {
+    animation: none;
+    transform: none;
+  }
+
+  .aurora-blob,
+  .hero-scan,
+  .live-eq span,
+  .type-caret,
+  .header-beam::after {
+    animation: none;
+  }
+
+  .hero-scan {
+    display: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .plasma-text,
+  .chrome-text {
+    background: none;
+    color: CanvasText;
+    -webkit-text-fill-color: CanvasText;
+  }
+
+  .hero-atmosphere {
+    background: Canvas;
+  }
+}
+
+@media print {
+  @page {
+    size: Letter;
+    margin: 0;
+  }
+
+  html,
+  body {
+    width: 8.5in !important;
+    height: 11in !important;
+    margin: 0 !important;
+    overflow: hidden !important;
+  }
+
+  body > *:not([data-print-root]) {
+    display: none !important;
+  }
+
+  [data-print-root] {
+    display: block !important;
+    width: 8.5in !important;
+    height: 11in !important;
+    margin: 0 !important;
+    overflow: hidden !important;
+    background: white !important;
+  }
+
+  [data-print-root] [data-print-paper] {
+    width: 8.5in !important;
+    height: 11in !important;
+    margin: 0 !important;
+    box-shadow: none !important;
+  }
+
+  [data-print-root] [data-print-paper],
+  [data-print-root] [data-print-paper] * {
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+}
+
+/* Programs poll equalizer: a tiny 4-bar live indicator for an in-flight poll.
+   It marks real state (poll running), stops when busy goes false, and is
+   disabled under reduced motion by the global rule above. */
+.poll-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 14px;
+}
+.poll-eq span {
+  width: 2px;
+  border-radius: 1px;
+  background: var(--ion);
+  animation: poll-eq-bounce 0.9s ease-in-out infinite;
+}
+.poll-eq span:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.poll-eq span:nth-child(3) {
+  animation-delay: 0.3s;
+}
+.poll-eq span:nth-child(4) {
+  animation-delay: 0.45s;
+}
+@keyframes poll-eq-bounce {
+  0%,
+  100% {
+    height: 4px;
+    opacity: 0.5;
+  }
+  50% {
+    height: 14px;
+    opacity: 1;
+  }
+}

@@ -1,0 +1,129 @@
+package server
+
+import (
+	"net"
+	"net/http"
+	"strings"
+	"time"
+
+	"obsidra/db"
+)
+
+// evidenceHealth answers the operator question the UI could not: is the current hunt
+// producing verifiable evidence? It combines the capture toggle, the newest recorded
+// exchange, in-scope exchange counts for the last hour and program UA compliance.
+type evidenceHealth struct {
+	CaptureEnabled       bool       `json:"capture_enabled"`
+	UASuffix             string     `json:"ua_suffix,omitempty"`
+	LastCaptureAt        *time.Time `json:"last_capture_at,omitempty"`
+	ZeroCaptureMinutes   int        `json:"zero_capture_minutes,omitempty"`
+	InScopeExchanges     int        `json:"in_scope_exchanges_1h"`
+	UACompliantExchanges int        `json:"ua_compliant_exchanges_1h"`
+	UAMissingExchanges   int        `json:"ua_missing_exchanges_1h"`
+	ActiveIntents        int        `json:"active_intents"`
+	Status               string     `json:"status"`
+	Reason               string     `json:"reason,omitempty"`
+}
+
+func (s *Server) taskEvidenceHealth(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	taskID, err := parseTaskID(t.ID)
+	if err != nil {
+		writeErr(w, 500, "task id: "+err.Error())
+		return
+	}
+	h := evidenceHealth{CaptureEnabled: s.m.TrafficEnabled()}
+	h.UASuffix = resolveTaskUASuffix(s.m.pg, t.Description)
+	if s.m.pg != nil {
+		if err := s.m.pg.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE kind='intent' AND state='running' AND exploration_id=(SELECT exploration_id FROM tasks WHERE id=$1)`, taskID).Scan(&h.ActiveIntents); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	var scopes []db.TaskScope
+	if as := s.m.Assets(); as != nil {
+		scopes, _ = as.ListTaskScope(taskID)
+	}
+	if tr := s.m.Traffic(); tr != nil && tr.DB() != nil {
+		rows, err := tr.DB().Query(`SELECT ts,host,COALESCE(req_ua,'') FROM exchanges WHERE ts > strftime('%s','now')-3600`)
+		if err == nil {
+			now := time.Now()
+			var newest time.Time
+			for rows.Next() {
+				var ts int64
+				var host, ua string
+				if rows.Scan(&ts, &host, &ua) != nil {
+					continue
+				}
+				if !evidenceScopeAllows(scopes, host) {
+					continue
+				}
+				h.InScopeExchanges++
+				if h.UASuffix == "" || strings.HasSuffix(ua, h.UASuffix) {
+					h.UACompliantExchanges++
+				} else {
+					h.UAMissingExchanges++
+				}
+				if ts > 0 {
+					if at := time.Unix(ts, 0); at.After(newest) {
+						newest = at
+					}
+				}
+			}
+			rows.Close()
+			if !newest.IsZero() {
+				h.LastCaptureAt = &newest
+				h.ZeroCaptureMinutes = int(now.Sub(newest).Minutes())
+			}
+		}
+	}
+	switch {
+	case !h.CaptureEnabled:
+		h.Status, h.Reason = "capture_off", "traffic capture is disabled; HTTP evidence is not being recorded"
+	case h.ActiveIntents > 0 && h.InScopeExchanges == 0:
+		h.Status, h.Reason = "no_evidence", "in-scope intents run but no in-scope exchange was captured in the last hour"
+	case h.UAMissingExchanges > 0:
+		h.Status, h.Reason = "ua_noncompliant", "some captured requests do not carry the program-required User-Agent suffix"
+	default:
+		h.Status = "ok"
+	}
+	writeJSON(w, 200, h)
+}
+
+// evidenceScopeAllows reports whether host falls inside any declared task scope row
+// (wildcards match subdomains; exact rows match exactly; ip/cidr cover literal IPs).
+func evidenceScopeAllows(scopes []db.TaskScope, host string) bool {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	ip := net.ParseIP(host)
+	for _, sc := range scopes {
+		switch sc.Kind {
+		case "root_domain", "subdomain", "domain":
+			d := strings.ToLower(strings.TrimSpace(sc.Domain))
+			if d == "" || host == "" {
+				continue
+			}
+			if host == d || strings.HasSuffix(host, "."+d) {
+				return true
+			}
+		case "dependency":
+			if strings.EqualFold(strings.TrimSpace(sc.Domain), host) {
+				return true
+			}
+		case "ip", "cidr":
+			netStr := strings.TrimSpace(sc.Net)
+			if netStr != "" {
+				if _, network, err := net.ParseCIDR(netStr); err == nil && ip != nil && network.Contains(ip) {
+					return true
+				}
+			}
+			if ip != nil && strings.EqualFold(strings.TrimSpace(sc.Value), host) {
+				return true
+			}
+		}
+	}
+	return false
+}

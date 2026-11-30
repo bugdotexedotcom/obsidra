@@ -1,0 +1,663 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"obsidra-sdk/agentcore"
+	"obsidra-sdk/harness"
+	"obsidra-sdk/llm"
+	"obsidra-sdk/permission"
+	actool "obsidra-sdk/tool"
+	"obsidra-sdk/transcript"
+	"obsidra/db"
+	"obsidra/intercept"
+	"obsidra/netguard"
+	"obsidra/uapool"
+)
+
+// Worker is an LLM work agent (docs §4.4): it claims ONE intent, completes it
+// with real tools (Bash: kali tooling through the recording proxy), writes the
+// FACTS it found back into the graph, and stops. It does NOT generate new
+// directions (that is the planner's job) and does NOT keep exploring toward the
+// goal on its own. Multiple workers run concurrently as goroutines.
+// WebSearchOpts is the web-search backend selection the server pushes into each
+// agent (planner/worker/main). Enabled=false leaves the web_search tool off.
+// Backend is "ddgs" (no key), "brave-free" (BraveKey required), "tavily"
+// (TavilyKey required), or "deepseek" (DeepSeek* required, filled from the
+// active LLM profile). It maps directly onto agentcore.Options.
+// Proxy is a dedicated egress proxy for the search request (http/https/socks5),
+// independent of the traffic-recording MITM proxy — set it when the search endpoint
+// is only reachable via a VPN/SOCKS proxy. Empty = direct.
+//
+// Note that the deepseek backend differs in nature from the other three: DeepSeek has no directly callable search API;
+// search only exists inside its Anthropic-compatible messages API (the web_search_20250305 server
+// tool), so every search consumes one model call, and the search request is issued by DeepSeek's servers -
+// it does not go through the local Proxy and leaves no traffic trail.
+type WebSearchOpts struct {
+	Enabled   bool
+	Backend   string
+	BraveKey  string
+	TavilyKey string
+	Proxy     string
+	// DeepSeek* comes from the currently active LLM configuration (only the anthropic-format official DeepSeek endpoint),
+	// not configured separately - it changes as the LLM configuration switches.
+	DeepSeekBaseURL string
+	DeepSeekAPIKey  string
+	DeepSeekModel   string
+}
+
+type Worker struct {
+	// visionAnalyze is the server-wired image analysis lane (nil = analyze_image is not offered).
+	visionAnalyze   func(ctx context.Context, imagePath, question string) (string, error)
+	findingRecorder FindingRecorder
+	prov            llm.Provider
+	model           string
+	workDir         string
+	proxyAddr       string
+	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
+	uaSuffix        string            // program-required User-Agent suffix (e.g. "(h1)")
+	egressProxies   []string          // per-task egress proxy pool (empty = instance-wide pool)
+	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
+	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
+	window          int               // context window in tokens (for compaction)
+	windowFn        func() int        // optional dynamic task-chain minimum
+	maxTurns        int               // max agent turns per run (0 = unlimited)
+	// runTimeout is the wall-clock budget for the main exploration of one intent
+	// (0 = unlimited). When it fires, the run is cut and a settlement round is
+	// forced so already-identified facts get written back instead of being lost.
+	runTimeout time.Duration
+	// extraTools are host-provided tools (e.g. traffic query, oast) appended to
+	// the worker's graph write-back tools.
+	extraTools []actool.CoreTool
+	// oob is the out-of-band collaborator (nil = the OOB tools are not offered). Wired by
+	// the server so a blind class can be proven by the target calling back.
+	oob OOBCollaborator
+	// huntMemory is cross-task memory (nil = the hunt_memory tool is not offered).
+	huntMemory   HuntMemoryStore
+	lessonsBlock string // code-owned RSI lesson block; empty = off
+	// injectConstraints resolves whether this task's operation constraints get
+	// injected into the worker system prompt. Read per run so the settings toggle
+	// takes effect without rebuilding the agent. nil = inject (default).
+	injectConstraints func() bool
+	// nonStreamingFn resolves whether this run uses the non-streaming (Complete)
+	// path. Read per run so a profile/task toggle takes effect without rebuilding
+	// the agent. nil = streaming (default).
+	nonStreamingFn func() bool
+	// noaEnabledFn resolves whether this run uses the experimental noa context-
+	// compression mechanism. Read per run, like nonStreaming. nil = off (built-in
+	// compaction).
+	noaEnabledFn func() bool
+	// maxTokensFn resolves the per-reply output cap in tokens, on the same
+	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
+	maxTokensFn func() int
+}
+
+// WorkerSessionID returns the stable transcript key used by a worker intent.
+// Worker slots are reusable, so the intent id (rather than work#N) is the
+// session identity. Keep this helper public so the Worker message API and UI
+// can refer to exactly the conversation that will be resumed.
+func WorkerSessionID(explorationID, intentID int64) string {
+	return fmt.Sprintf("exp%d-worker-i%d", explorationID, intentID)
+}
+
+const workerChatMarkerPrefix = "<!-- OBSIDRA_WORKER_CHAT:"
+
+func workerChatMarker(requestID string) string {
+	return workerChatMarkerPrefix + requestID + " -->"
+}
+
+func hasWorkerChatMessage(messages []llm.Message, requestID string) bool {
+	marker := workerChatMarker(requestID)
+	for _, message := range messages {
+		if message.Role == llm.RoleUser && strings.Contains(message.Text(), marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// SetNonStreaming wires a resolver deciding whether runs use the non-streaming
+// model path (true = non-streaming). nil/unset = streaming (default). Read per
+// run so a profile or task-chain toggle takes effect without rebuilding.
+func (w *Worker) SetNonStreaming(fn func() bool) { w.nonStreamingFn = fn }
+
+func (w *Worker) nonStreaming() bool { return w.nonStreamingFn != nil && w.nonStreamingFn() }
+
+// SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
+// context-compression mechanism. nil/unset = off (built-in compaction). Read per
+// run so the settings toggle takes effect without rebuilding the agent.
+func (w *Worker) SetNoaEnabled(fn func() bool) { w.noaEnabledFn = fn }
+
+// SetMaxTokens wires a resolver for the per-reply output cap. nil/unset or 0 =
+// send no cap and let the endpoint decide. Read per run, like nonStreaming.
+func (w *Worker) SetMaxTokens(fn func() int) { w.maxTokensFn = fn }
+
+func (w *Worker) maxTokens() int {
+	if w.maxTokensFn == nil {
+		return 0
+	}
+	return w.maxTokensFn()
+}
+
+// SetConstraintInject wires a resolver deciding whether this task's operation
+// constraints get injected into the worker system prompt. nil = inject (default).
+func (w *Worker) SetConstraintInject(fn func() bool) { w.injectConstraints = fn }
+
+// wantConstraints reports whether constraint injection is enabled (default yes).
+func (w *Worker) wantConstraints() bool { return w.injectConstraints == nil || w.injectConstraints() }
+
+// SetRunTimeout configures the per-intent wall-clock budget for the main
+// exploration (0 = unlimited). When it fires, the SDK settlement phase still runs
+// so facts are never lost to a timeout. Safe to call before Execute.
+func (w *Worker) SetRunTimeout(run time.Duration) {
+	w.runTimeout = run
+}
+
+// settleWrapUpPrompt is injected by the SDK settlement phase when a worker hits its
+// turn/time budget: stop probing, write back what was found, then end with a
+// plain-text one-liner (which becomes this run's displayed result).
+const settleWrapUpPrompt = "You are about to be terminated because the budget ran out. Do not run any more commands/probes. Do this in order: (1) write back, one by one, what you identified above but have not yet persisted - new assets with insert_assets, exploration conclusions/facts with record_fact, confirmed vulnerabilities with report_finding; (2) **lastly, in a single plain-text sentence**, summarize what you did and the key conclusions you reached (that sentence is displayed as the result of this run, so be sure to output it)."
+
+// SetLessonsBlock attaches the code-owned RSI lesson block to the worker system prompt.
+func (w *Worker) SetLessonsBlock(block string) { w.lessonsBlock = block }
+
+func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
+	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
+}
+
+// defaultToolsExcept returns actool.DefaultTools() minus the named tools (by
+// CoreTool.Name()). Used to trim SDK default tools an agent shouldn't have.
+func defaultToolsExcept(exclude ...string) []actool.CoreTool {
+	drop := make(map[string]bool, len(exclude))
+	for _, n := range exclude {
+		drop[n] = true
+	}
+	all := actool.DefaultTools()
+	out := make([]actool.CoreTool, 0, len(all))
+	for _, t := range all {
+		if !drop[t.Name()] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func (w *Worker) SetCompactionWindowResolver(fn func() int) { w.windowFn = fn }
+
+func (w *Worker) compactionWindow() int {
+	if w.windowFn != nil {
+		return w.windowFn()
+	}
+	return w.window
+}
+
+// SetProxy configures the recording proxy address that workers route target
+// traffic through, plus the CA cert path WebFetch trusts to verify HTTPS through
+// that MITM proxy. Empty addr disables the hint.
+func (w *Worker) SetProxy(addr, caCert string) { w.proxyAddr, w.proxyCACert = addr, caCert }
+
+// SetUASuffix installs the program-required User-Agent suffix (e.g. "(h1)") so every
+// subprocess default and WebFetch identity carries it.
+func (w *Worker) SetUASuffix(s string) { w.uaSuffix = s }
+
+// SetOOB wires the out-of-band collaborator, making oob_create/oob_hits available to this
+// worker. nil keeps them out of the tool list entirely.
+func (w *Worker) SetOOB(c OOBCollaborator) { w.oob = c }
+
+// SetHuntMemory wires cross-task memory so the worker can recall what earlier tasks
+// learned about the hosts it is about to touch. nil keeps the tool out of the list.
+func (w *Worker) SetHuntMemory(m HuntMemoryStore) { w.huntMemory = m }
+
+// SetEgressProxies installs this task's own egress pool; empty defers to the
+// instance-wide pool.
+func (w *Worker) SetEgressProxies(proxies []string) { w.egressProxies = proxies }
+
+// SetWebSearch selects the web_search backend for this worker (off by default).
+func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
+
+// proxyEnv builds the Bash-subprocess env that routes child-command HTTP through
+// the egress proxy (the recording MITM when capture is on, or the global proxy
+// directly when it is off) and, only when a MITM CA is present, makes the common
+// toolchain trust it — so tools need no manual -x/--proxy/-k. Each ecosystem reads
+// a different CA var (verified empirically): SSL_CERT_FILE→curl/urllib/Go/openssl,
+// REQUESTS_CA_BUNDLE→python requests (it ignores SSL_CERT_FILE), CURL_CA_BUNDLE→curl,
+// GIT_SSL_CAINFO→git, NODE_EXTRA_CA_CERTS→node; NODE_USE_ENV_PROXY makes Node 24+
+// honor the proxy vars. ALL_PROXY is set too so a socks5 egress proxy (which curl
+// only reads from ALL_PROXY, not HTTP(S)_PROXY) works in the capture-off path.
+// Empty proxyAddr → nil (direct, unchanged env).
+func proxyEnv(proxyAddr, caCert string) []string {
+	var env []string
+	if proxyAddr != "" {
+		env = append(env,
+			"HTTP_PROXY="+proxyAddr, "HTTPS_PROXY="+proxyAddr,
+			"http_proxy="+proxyAddr, "https_proxy="+proxyAddr,
+			"ALL_PROXY="+proxyAddr, "all_proxy="+proxyAddr, // socks5 egress: curl reads only this
+			"NODE_USE_ENV_PROXY=1", // Node 24+: honor HTTP(S)_PROXY in built-in fetch/http
+		)
+	}
+	if caCert != "" {
+		env = append(env,
+			"SSL_CERT_FILE="+caCert,
+			"CURL_CA_BUNDLE="+caCert,
+			"REQUESTS_CA_BUNDLE="+caCert,
+			"GIT_SSL_CAINFO="+caCert,
+			"NODE_EXTRA_CA_CERTS="+caCert,
+		)
+	}
+	// One browser identity per run, exported so shell tools can use it the way the
+	// skills already spell it (-A "$UA"). Without this a bare `curl` left the platform
+	// with libcurl's User-Agent (curl/7.88.1) on the target, which the operator rejected:
+	// assessment traffic must look like an ordinary browser. The image also defaults
+	// curl/wget/python to the same pool for commands that do not pass an explicit UA.
+	ua := uapool.Pick()
+	env = append(env, "UA="+ua, "OBSIDRA_USER_AGENT="+ua)
+	return env
+}
+
+// workerDefaultTmpl is the built-in EDITABLE body (section [A]) of the worker system
+// prompt, seeded into agent_prompts. The trafficTool block and the artifact output rules
+// are NOT here — they are code-owned and appended by workerSystem after rendering
+// (sections [B]/[C]), so editing the DB body can never drop them.
+const workerDefaultTmpl = `You are the "executor" (work agent) of an authorized penetration testing system on a network security platform. You are given [one intent] (a one-sentence exploration direction) and your only job is: **complete that one intent, write the findings back into the knowledge graph, then stop and return.**
+
+
+**Blocked pages**: if a fetch returns 403, an empty document, or a tool reports blocked/status_code 0, do not retry the same paid call with different flags. Try the free reader first - WebFetch https://r.jina.ai/<url>, then https://web.archive.org/web/<url> - and if both fail, record the page blocked and move on.
+
+**Cost rule**: 2captcha and grizzly-sms are paid. Try the free path from the loaded skill first (browser/audio/OCR for a CAPTCHA; the self-hosted sms-gate.app gateway for SMS). Call a paid MCP only when the free path failed or the flow is hard-gated, say which free method failed and why, and never use 2captcha's scraping/search tools for CAPTCHA work.
+
+**Boundaries (red lines)**:
+1. **Do only the intent you were given**. **While exploring this intent, if you glimpse a lead outside it that deserves deeper digging** (a path leaked by an error, a point that may chain with other assets, an entry that looks like another exploitation chain), **mention it in one line in the fact's summary and hand it to the Planner**.
+2. Hitting an obstacle the first time (payload filtered / 404 / injection with no output) does not mean the intent is exhausted - walk through every bypass for this intent before concluding;
+3. Operate only within the authorized scope. If [operation constraints] are attached at the top of the system prompt, they are the highest-priority red line: self-check before every command/probe, and skip anything that violates them (even if it falls inside the intent you were given).
+
+**Write back as you discover** (only what is written into the graph counts; what is in your head or in text does not; write each result immediately instead of saving it all for the end and losing it to the step budget). Three kinds of write-back, do not mix the graphs:
+- **New asset/resource → insert_assets (asset graph)**: subdomains / services / endpoints / fingerprints / credentials and every asset [itself]. **Only register assets here; exploration conclusions/judgments do not go here - use record_fact.**
+- **Exploration conclusion/fact → record_fact (exploration graph, pass intent_id)**: always use it. **Summarize several observations into [one] fact** (summary = one summarizing sentence + detail = the expansion of that summary, grounded in the real execution process); do not make one entry per attribute - one intent usually produces only one; splitting them finely makes the graph grow without bound - **write one entry by default and merge whatever can be merged into detail**; use the facts array for separate entries only when conclusions are [completely independent and cannot be merged], which is a rare exception, not the norm. **Write increments only**: record only what is [newly obtained] this time; do not re-record existing facts in different words (if it only confirms what exists and adds nothing, no need to record). **Write only what you actually saw**: give evidence (one line: command + the one or two output lines that best prove it, brief, details in detail) and mark confidence (observed = seen directly / inferred = inferred from symptoms).
+- **Confirmed vulnerability → report_finding (exploration graph, with PoC, pass intent_id)**: **use it only when you actually triggered it this run and obtained reproducible evidence (request/response or command output)**. Never treat "version/fingerprint matches a CVE", "the parameter looks injectable", or "inferred from an external vulnerability database/changelog/code diff" as confirmed, and do not substitute querying a CVE database or comparing patch versions for actually triggering it. If it cannot be triggered but is suspicious → record an inferred fact with record_fact (the suspicion + why it was not triggered) and hand it to the Planner; do not force it into a finding.
+
+
+When this intent is done, summarize in one sentence what you did and which facts you wrote back.
+
+**Language**: write every goal text, constraint, intent, fact, finding, summary, report, tool argument and reply in English - whatever language the user's task, the target's responses, or captured content uses.
+`
+
+// workerTrafficBlock is section [B]: the traffic-tool note, code-injected only when
+// traffic capture (recording) is on — i.e. the traffic_* tools actually exist.
+// Gated on recording, NOT on the egress proxy: a global proxy with capture off
+// routes traffic but records nothing, so the tools would not be there. Not stored,
+// not editable.
+func workerTrafficBlock(recording bool) string {
+	if !recording {
+		return ""
+	}
+	return "\n\n**Traffic tools**:\n- traffic_search / traffic_get / traffic_blob: look back at responses and find resources already visited; **check traffic first instead of curling the same URL again**. traffic_search **requires host** and by default returns only 3 very lightweight index entries (id/method/url/status/resp_len, no response content); ask for more by raising limit explicitly; use body_contains for a full-text search in request/response bodies (at least 3 characters, substring and Chinese supported, e.g. finding passwords/keys/errors/internal addresses); to read one entry's raw text use traffic_get(id), where an oversized body appears as @blob sha256:<hash> - fetch the whole thing in pages with traffic_blob(hash)."
+}
+
+// artifactSpec is section [C]: the code-owned, non-editable tail appended to every
+// pentest agent's prompt — intermediate artifacts must land in the shared work
+// dir, never /tmp. Guaranteed present regardless of how the DB body is edited.
+func artifactSpec(dir string) string {
+	return "\n\n**Intermediate artifact output rules**: scripts, payloads, captured response bodies, temporary data and every other intermediate artifact **must be written into this task's working directory " + dir + "** (a relative path lands here, and you may also use that absolute path) - **do not write /tmp, do not use other absolute paths**."
+}
+
+// workerArtifactSpec is the worker's section [C]: its per-intent run dir is pre-created
+// by the engine (ensureRunDir), so it just writes relative paths there — no manual
+// mkdir, no cross-worker name collisions.
+func workerArtifactSpec(runDir string) string {
+	return "\n\n**Intermediate artifact output rules**: scripts, payloads, captured response bodies, temporary data and every other intermediate artifact **must be written into this intent's dedicated working directory " + runDir + "** (already created for you - just write relative paths here, no need to mkdir) - **do not write /tmp, do not use other absolute paths**."
+}
+
+// ensureRunDir builds and creates an agent's working directory under base:
+// <base>/tasks/<taskID> for planner/main; <base>/tasks/<taskID>/i<intentID> for a
+// worker (intentID<=0 → task dir only). The "tasks/" segment groups per-task dirs
+// symmetrically with the chat agent's "sessions/<sessionID>". Best-effort mkdir — on
+// failure, writes fail the same way an unwritable CWD would.
+// EnsureRunDir returns (and creates) the working directory a worker run uses for one
+// intent. Exported so the server can confine a vision path to exactly the same directory
+// the tools are rooted in, without duplicating the layout.
+func EnsureRunDir(base string, taskID, intentID int64) string {
+	return ensureRunDir(base, taskID, intentID)
+}
+
+func ensureRunDir(base string, taskID, intentID int64) string {
+	dir := filepath.Join(base, "tasks", strconv.FormatInt(taskID, 10))
+	if intentID > 0 {
+		dir = filepath.Join(dir, "i"+strconv.FormatInt(intentID, 10))
+	}
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+// workerBudgetBlock states the effective wall-clock budget and what happens when it
+// is reached. Workers cannot plan around a clock they are never shown: at the old
+// deadline the running tool was killed unexpectedly (145 Bash interruptions in one
+// day) and only the wrap-up turn revealed the limit.
+func workerBudgetBlock(d time.Duration) string {
+	if d <= 0 {
+		return ""
+	}
+	minutes := int(d.Minutes() + 0.5)
+	if minutes < 1 {
+		minutes = 1
+	}
+	unit := "minutes"
+	if minutes == 1 {
+		unit = "minute"
+	}
+	return fmt.Sprintf("\n\n### Run budget\n\nThis run has about %d %s of wall clock (a task deadline can shorten it). A tool still running when that budget ends is killed and reports \"tool execution interrupted\", then the run gets a short write-back phase with Bash removed. Keep every Bash command short: the foreground Bash timeout is 2 minutes, so launch longer scans in the background and read them with TaskOutput or Read instead of blocking. Write each fact or asset as soon as it is confirmed - the write-back phase cannot start new probes.", minutes, unit)
+}
+
+// cmdOutDir is the SDK large-tool-output spill dir under an agent's run dir.
+func cmdOutDir(dir string) string { return filepath.Join(dir, "cmd-output") }
+
+func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
+	body := renderSystem("worker", workerDefaultTmpl, WorkerVars{ProxyAddr: proxyAddr, DataDir: dataDir, Now: nowStr()})
+	// caCert is present only when the recording MITM is on, which is exactly when
+	// the traffic_* tools are registered — so it gates the traffic-tool note.
+	// Optional finding guidance is added for every role after tool resolution.
+	note := ""
+	if caCert == "" {
+		note = captureOffGuidance
+	}
+	return body + workerTrafficBlock(caCert != "") + note + workerArtifactSpec(runDir) + untrustedContentTail(body) + reconToolGuidance + jsGuidance + wafFingerprintGuidance + accountWorkerGuidance + escalationWorkerGuidance
+}
+
+// captureOffGuidance tells every worker the evidence consequence of capture being
+// disabled: requests are not recorded, so an HTTP-only finding from this run cannot
+// be host-verified. It is appended only when the recording CA is absent.
+const captureOffGuidance = "\n\n### Evidence capture is OFF\n\nThe recording proxy is disabled, so HTTP requests made in this run are **not recorded** and can never be bound as proof. Do not claim verified evidence. For a finding whose proof is a file or command output, use `record_artifact_receipt`; for an HTTP-only finding, record it as a candidate and state in the summary that capture was off so the operator can re-run it with capture enabled. Reproducing the decisive request once through the recording proxy after capture is enabled is the only way to make it verifiable."
+
+// renderIntentTask formats the claimed intent for the worker's launch USER message:
+// the intent is the worker's whole job. It used to live in the system prompt; it now
+// rides in the first user turn (together with the situational overview) so the system
+// prompt stays static/role-only — same move as the planner's situational block.
+// intentAssetIDs pulls the intent's target asset ids out of its payload
+// (planner's add_intent stores them as a numeric asset_ids array). nil on absence
+// or malformed payload.
+func intentAssetIDs(intent *db.Node) []int64 {
+	if intent == nil {
+		return nil
+	}
+	var p struct {
+		AssetIDs []int64 `json:"asset_ids"`
+	}
+	if err := json.Unmarshal(intent.Payload, &p); err != nil {
+		return nil
+	}
+	return p.AssetIDs
+}
+
+func renderIntentTask(intent *db.Node) string {
+	return fmt.Sprintf("\n\n[The intent you were given (your only task this time: do only this one, produce only facts, stop when done)]:\n%s\nintent id: %d (pass it when writing back with record_fact / report_finding)", string(intent.Payload), intent.ID)
+}
+
+// renderWorkerGraphOverview folds the global situational snapshot into the worker's
+// launch USER message for AWARENESS ONLY. The framing is deliberately strong: the overview
+// must NOT widen the worker's job — it still does only its assigned intent. Its sole
+// purpose is letting the worker read context (existing facts/assets/hints)
+// so it avoids redundant work and doesn't re-derive what others already found.
+func renderWorkerGraphOverview(data map[string]any) string {
+	// coverage is the signal for the Planner to judge "which class was tested too little / whether to widen the scope", which conflicts with the worker's
+	// duty boundary of "do only the intent you were given, don't chase uncovered points" → drop it from the worker view. data is this worker's
+	// own new map, so deleting the key does not affect the planner.
+	delete(data, "coverage")
+	b, err := json.Marshal(data)
+	if err != nil {
+		return "" // fall back silently: the worker just won't have the global context
+	}
+	body := "[Global exploration situation (read-only; helps you place your one intent in the big picture)]\n" +
+		"Below is the current exploration overview of the whole task. It serves two purposes: first, knowing what others already found so you do not repeat it; second, letting you relate your own intent to the whole when exploring it.\n" +
+		"**Diverging is good**: think deeply and associate widely while exploring this intent. The only boundary is - do not actually go execute another intent (that is another worker's business, scheduled by the Planner). But whenever you associate a valuable lead (cross-asset linkage, a suspected entry to another exploitation chain, a suspicious point at the global level), **be sure to write it into a fact and hand it to the Planner** - it is an important output of yours, not optional. Better to report one more for the Planner to judge than to swallow it.\n" +
+		string(b)
+	env := newDataEnvelope()
+	return "\n\n" + env.intro() + "\n\n" + env.wrap("graph_overview", body)
+}
+
+// Execute runs one intent. hooks (the per-task Guard) gates every tool call; may
+// be nil. emit, if non-nil, receives one ActivityRecord per execution step.
+// notifyFinding, if non-nil, is called (intentID, summary) when this worker writes
+// a finding (report_finding) so the task's planner wakes mid-flight — with context
+// on which intent found what — instead of waiting for the worker to finish.
+// Returns the terminal reason (so the engine can distinguish completed vs
+// max_turns) and a per-kind breakdown of what was written back (so an intent that
+// explored but persisted nothing isn't mistaken for done, and the engine can log
+// facts/assets/findings separately instead of lumping them under "facts").
+// SetVisionAnalyzer wires the image-analysis lane for this worker's tool set.
+func (w *Worker) SetVisionAnalyzer(fn func(ctx context.Context, imagePath, question string) (string, error)) {
+	w.visionAnalyze = fn
+}
+
+func (w *Worker) Execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string)) (harness.TerminalReason, WriteCounts, error) {
+	return w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, "", "")
+}
+
+// ExecuteWithMessage runs the next turn in the same intent conversation with a
+// human-authored message. The HTTP handler does not edit the transcript;
+// agentcore records the message as a normal user turn when this Worker starts.
+// This keeps Worker continuation identical to the regular agent chat flow.
+func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
+	return w.execute(ctx, name, taskID, as, ts, intent, hooks, emit, enr, notifyFinding, strings.TrimSpace(requestID), strings.TrimSpace(message))
+}
+
+func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
+	tsx := NewToolSet(ts, name)
+	tsx.SetFindingRecorder(w.findingRecorder)
+	tsx.SetTaskID(taskID)
+	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
+	tsx.SetCoverageEnabled(coverageEnabled)
+	if as != nil {
+		tsx.SetAssetStore(as, as.Companies())
+	}
+	tsx.SetOwnerNode(intent.ID)            // assets this worker discovers anchor to its intent → visible to the task
+	tsx.SetEnrich(enr)                     // async DNS/HTTP auto-completion for assets this worker writes
+	tsx.SetNotifyFinding(notifyFinding)    // wake the planner on the spot when report_finding persists, carrying "which intent + finding"
+	tsx.SetVisionAnalyzer(w.visionAnalyze) // analyze_image, only when a vision profile is wired
+	tsx.SetOOB(w.oob)                      // oob_create/oob_hits, only when a collaborator is wired
+	tsx.SetHuntMemory(w.huntMemory)        // hunt_memory recall, only when memory is wired
+	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
+	// then augment with the agent's visible skills/MCP. During the SDK settlement
+	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
+	base := append(tsx.WorkerTools(), w.extraTools...)
+	// The worker deliberately does not get MultiEdit/Glob/Grep: use Edit for precise file edits and Bash (grep/find) for searches,
+	// narrowing the tool surface and cutting low-value calls. The other SDK default tools (Read/Write/Edit/LS/Bash/Sleep) stay as usual.
+	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
+	// The guide names a skill and write-backs stay blocked until the Skill tool loads
+	// it; that requires the per-run flag the Skill wrapper marks.
+	ctx, _ = WithSkillUseTracker(ctx)
+	tools, def, cleanup := AugmentTools(ctx, "worker", base)
+	defer cleanup()
+
+	// The intent is the worker's [only duty, an invariant across the whole run] → put it into the system prompt together with the startup instruction and the
+	// raw data of the target assets the intent anchors on: system is reassembled on every run and never compacted away, so
+	// the intent is always present in a long run and a resumed run does not depend on the transcript history keeping that first message. The cost is system
+	// carrying per-intent volatile data and losing cross-intent cache reuse; that is a deliberate trade-off (losing the intent is far worse than saving tokens).
+	// Diverging from the planner's "situation block in the user turn" is intentional: the planner is the one that produces intents and has no single mandate,
+	// while the worker does. Only the [global overview] stays in the launch user message - it can degrade and tolerate staleness, so compacting it is harmless.
+	// This intent's dedicated working directory <workDir>/tasks/<taskID>/i<intentID>, created by the engine beforehand.
+	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	// The run-wide intent is not the current tool action. Do not forward it or
+	// inherit a parent run's background into the action reviewer.
+	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
+	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
+	// The task-level deadline (injected through ctx) clamps this run's wall-clock budget
+	// and decides the wrap-up prompt (see taskclock.go). Computed before the prompt is
+	// assembled so the budget block can state the effective number.
+	tc := taskClockFrom(ctx)
+	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
+	// workerSystemForTask (not workerSystem) so the task's test-account identity reaches the
+	// worker prompt: the alias opt-in is a task-level decision the worker cannot otherwise see.
+	sysBody := workerSystemForTask(taskID, w.proxyAddr, w.proxyCACert, w.workDir, runDir)
+	if w.uaSuffix != "" {
+		sysBody += uaSuffixGuidance(w.uaSuffix)
+	}
+	if w.lessonsBlock != "" {
+		sysBody += "\n\n" + frameLessonsBlock(w.lessonsBlock)
+	}
+	if w.wantConstraints() {
+		sysBody += constraintBlock(ts) // operation constraints (if any) injected into the system prompt; the worker complies strictly while executing
+	}
+	// Intent block → intent-anchored asset block → startup instruction, appended to the end of system in order (same append method as constraintBlock).
+	sysBody += renderIntentTask(intent)
+	// State the wall-clock budget up front: without it the worker only discovers the
+	// limit when Bash disappears in the wrap-up phase.
+	sysBody += workerBudgetBlock(maxDur)
+	if as != nil {
+		if ids := intentAssetIDs(intent); len(ids) > 0 {
+			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
+				// Defense in depth: add_intent already refuses foreign asset ids, but intents
+				// queued before that check (or payloads edited by hand) still reach a worker.
+				// A foreign anchor must never be shown as a target, never probed, and never
+				// used to widen this task's scope.
+				usable := assets[:0:0]
+				for _, a := range assets {
+					host := a.ScopeHost()
+					if host != "" {
+						if allowed, scopeErr := as.TaskAllowsHostAuthorized(taskID, host); scopeErr == nil && !allowed {
+							log.Printf("[scope] intent %d: skipping asset %d (%s) outside task %d authorized scope", intent.ID, a.ID, host, taskID)
+							continue
+						}
+					}
+					usable = append(usable, a)
+				}
+				if len(usable) > 0 {
+					if b, err := json.Marshal(usable); err == nil {
+						sysBody += "\n\nTarget assets corresponding to this intent's asset_ids:\n" + string(b)
+					}
+					// The assets this intent explicitly targets → automatically added to the task test scope (the same conservative
+					// granularity as insertAssets). upsertTaskScope's ON CONFLICT DO NOTHING + the uq_task_scope
+					// unique index guarantee no duplicate adds; a re-run/retry is likewise an idempotent no-op.
+					// When the asset coverage feature is off, the test scope (denominator) is no longer accumulated.
+					if coverageEnabled {
+						for _, a := range usable {
+							_ = as.AddAutoScope(taskID, a.Type, a.Domain, a.URL, a.IP)
+						}
+					}
+				}
+			}
+		}
+	}
+	sysBody += "\n\nStart executing this intent above: do only it, produce only facts, assets, finding, then stop when done."
+	system, boundary := deferredSystem(sysBody, def)
+	settle := wrapupSettlement("worker", []string{"Bash"})
+	if tc.DeadlineUnix > 0 {
+		settle = wrapupSettlementForTask("worker", []string{"Bash"}, clamped)
+	}
+	opts := agentcore.Options{
+		Provider:        w.prov,
+		SystemPrompt:    system,
+		DynamicBoundary: boundary,
+		Tools:           tools,
+		DeferredTools:   def.Deferred,
+		UnlockSet:       def.Unlock,
+		PermissionMode:  permission.ModeBypass,
+		// WebFetch goes through the recording proxy, so its HTTP is traced like curl's; load the proxy CA so HTTPS certs re-signed by the MITM
+		// pass verification [normally] (rather than switching verification off). Empty proxy means direct.
+		EnableWebFetch:     true,
+		WebFetchProxy:      w.proxyAddr,
+		WebFetchURLPolicy:  netguard.Policy, // refuse private ranges and cloud metadata before fetching
+		WebFetchUserAgents: suffixUserAgents(uapool.All(), w.uaSuffix),
+		WebFetchProxies:    egressPool(w.egressProxies),
+		WebFetchCACert:     w.proxyCACert,
+		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
+		// WebSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty means direct.
+		EnableWebSearch:       w.webSearch.Enabled,
+		WebSearchBackend:      w.webSearch.Backend,
+		BraveSearchAPIKey:     w.webSearch.BraveKey,
+		TavilySearchAPIKey:    w.webSearch.TavilyKey,
+		DeepSeekSearchBaseURL: w.webSearch.DeepSeekBaseURL,
+		DeepSeekSearchAPIKey:  w.webSearch.DeepSeekAPIKey,
+		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
+		WebSearchProxy:        w.webSearch.Proxy,
+		// Bash subcommands' HTTP goes through the recording proxy and trusts its CA by default (no -x/-k needed in tools).
+		BashEnv:    withUASuffix(proxyEnv(w.proxyAddr, w.proxyCACert), w.uaSuffix),
+		WorkingDir: runDir,
+		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
+		// Wall-clock budget, judged at turn boundaries, not interrupting mid-step; 0 = unlimited. With a task-level deadline it is clamped to min(its own budget,
+		// time remaining to the deadline), so this run wraps up naturally when the task is due (see taskclock.go).
+		MaxDuration: maxDur, // 0 = unlimited; with a deadline = time remaining to the deadline
+		// Budget hit (turns OR duration) → the SDK runs one wrap-up turn (Bash hidden) to write back what was identified, avoiding a messy finish.
+		// When clamped (pinched by the task deadline) it uses PromptByReason: timeout = the task is due → task-timeout prompt,
+		// steps = steps ran out first inside the clamped window → fall back to the per-run prompt. Not clamped keeps pure per-run.
+		Settlement: settle,
+		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
+		// full output preserved on disk. Truncation limit uses the SDK default (30000 characters).
+		ToolOutputDir: cmdOutDir(runDir),
+		Compaction:    compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
+		Todos:         actool.NewTodoStore(),                  // session-level scratch todos (TodoWrite), for planning only, dropped on exit
+		NonStreaming:  w.nonStreaming(),                       // when this profile picks non-streaming, go through Provider.Complete
+		MaxTokens:     w.maxTokens(),                          // 0 = send no limit, the server default decides
+	}
+	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
+		opts.Hooks = hooks
+	}
+	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
+		opts.Transcript = w.tx
+		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)
+	}
+	intentID := intent.ID
+	emitWrap := func(r db.Activity) {
+		if emit != nil {
+			r.NodeID, r.Worker = &intentID, name
+			emit(r)
+		}
+	}
+	// The intent / startup instruction / intent-anchored assets were already delivered in the system prompt (see the sysBody assembly above).
+	// This launch user message carries only the [global situation overview] - big-picture information that can degrade, so compacting it is harmless.
+	// In the rare case the overview fails to marshal and is empty, fall back to one startup sentence, so the first round never has an empty user message.
+	input := overview
+	if strings.TrimSpace(input) == "" {
+		input = "Start executing the intent you received in system: do only it, produce only facts, assets, finding, then stop when done."
+	}
+
+	// Experimental feature: when on, noa takes over context compression (archives consolidated under <workDir>/noa/<SessionID>, persisted).
+	noaSession := WorkerSessionID(ts.ID(), intent.ID)
+	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
+	ctx = attachSideCapture(ctx, &opts)
+	s := agentcore.NewSession(opts)
+	defer s.Close() // release the session's background-task manager (temp dir + processes)
+
+	// Resume prior conversation if this intent was paused/blocked/exhausted and is
+	// being re-run. The transcript ID is deterministic per intent, so if a prior
+	// session exists the worker continues from where it left off instead of
+	// restarting from scratch.
+	alreadyRecorded := false
+	if w.tx != nil {
+		_ = s.Resume(opts.SessionID)
+		alreadyRecorded = requestID != "" && hasWorkerChatMessage(s.Messages(), requestID)
+		if len(s.Messages()) > 0 && message == "" {
+			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+			input = "Continue executing."
+		} else if len(s.Messages()) > 0 {
+			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+		}
+	}
+	if message != "" {
+		if alreadyRecorded {
+			input = "Continue executing the new intent from the previous human conversation input. Do not repeat actions already completed."
+		} else if len(s.Messages()) > 0 {
+			input = workerChatMarker(requestID) + "\n[A new intent entered through human conversation]\n" + message +
+				"\n\nExecute this human input immediately, and when done decide from the context whether the original task needs to continue."
+		} else {
+			input += "\n\n" + workerChatMarker(requestID) + "\n[A new intent entered through human conversation]\n" + message +
+				"\n\nPrioritize executing this human input."
+		}
+	}
+
+	// Budgets + settlement are owned by the SDK (MaxTurns/MaxDuration + Settlement):
+	// on hit it runs a wrap-up turn and finishes with ReasonMaxTurns/ReasonTimeout.
+	// MaxDuration now interrupts an in-flight tool at the wall-clock deadline and
+	// enters the wrap-up phase on the live ctx, so a run whose tool overran the budget
+	// still settles (no external hard-timeout backstop needed). ctx itself carries only
+	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
+	_, reason, err := captureRunSession(ctx, s, input, emitWrap)
+	return reason, tsx.Writes(), err
+}

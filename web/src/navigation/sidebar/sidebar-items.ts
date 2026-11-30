@@ -1,0 +1,117 @@
+import {
+  Activity,
+  Ban,
+  BellRing,
+  Bot,
+  Boxes,
+  Brain,
+  Bug,
+  ClipboardList,
+  Cpu,
+  Crosshair,
+  Flame,
+  FolderOpen,
+  FolderSync,
+  History,
+  KeyRound,
+  LayoutDashboard,
+  type LucideIcon,
+  MessageSquare,
+  Network,
+  Plug,
+  Radar,
+  Radio,
+  ScrollText,
+  Settings2,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Target,
+  Terminal,
+  Wrench,
+} from "lucide-react";
+
+export type NavBadge = "new" | "soon";
+
+export interface NavItem {
+  id: string;
+  title: string;
+  url: string;
+  icon?: LucideIcon;
+  badge?: NavBadge;
+  disabled?: boolean;
+  newTab?: boolean;
+}
+
+/**
+ * A disclosure group in the sidebar. The label and icon are the group's only
+ * face when the rail is collapsed to icons, so both are required.
+ */
+export interface NavGroup {
+  id: string;
+  label: string;
+  icon: LucideIcon;
+  items: NavItem[];
+}
+
+export const sidebarItems: NavGroup[] = [
+  {
+    id: "hunt",
+    label: "Hunt",
+    icon: Crosshair,
+    items: [
+      { id: "dashboard", title: "Dashboard", url: "/dashboard", icon: LayoutDashboard },
+      { id: "chat", title: "Chat", url: "/chat", icon: MessageSquare },
+      { id: "tasks", title: "Tasks", url: "/function/tasks", icon: Target },
+      { id: "findings", title: "Findings", url: "/function/findings", icon: Bug },
+      { id: "traffic", title: "Traffic", url: "/function/traffic", icon: Activity },
+    ],
+  },
+  {
+    id: "assets",
+    label: "Assets",
+    icon: Boxes,
+    items: [
+      { id: "assets", title: "Assets", url: "/function/assets", icon: Network },
+      { id: "sync", title: "Asset Sync", url: "/function/sync", icon: FolderSync },
+      { id: "workspace", title: "Workspace", url: "/function/workspace", icon: FolderOpen },
+      { id: "programs", title: "Programs", url: "/function/programs", icon: Radar },
+      { id: "accounts", title: "Test accounts", url: "/function/accounts", icon: KeyRound },
+      { id: "hunt-board", title: "Hunt board", url: "/function/hunt-board", icon: Flame },
+    ],
+  },
+  {
+    id: "records",
+    label: "Records",
+    icon: History,
+    items: [
+      { id: "commands", title: "Tool Runs", url: "/function/commands", icon: Terminal },
+      { id: "llm-records", title: "LLM Records", url: "/function/llm-records", icon: Radio },
+    ],
+  },
+  {
+    id: "system",
+    label: "System",
+    icon: Cpu,
+    items: [
+      { id: "llm", title: "LLM", url: "/system/llm", icon: Brain },
+      { id: "agents", title: "Agent", url: "/system/agents", icon: Bot },
+      { id: "mcp", title: "MCP", url: "/system/mcp", icon: Plug },
+      { id: "skills", title: "Skill", url: "/system/skills", icon: Sparkles },
+      { id: "tools", title: "Tools", url: "/system/tools", icon: Wrench },
+    ],
+  },
+  {
+    id: "admin",
+    label: "Admin",
+    icon: ShieldCheck,
+    items: [
+      { id: "notify", title: "Notifications", url: "/system/notify", icon: BellRing },
+      { id: "intercept", title: "Intercept Rules", url: "/system/intercept", icon: ShieldAlert },
+      { id: "asset-intercept", title: "Asset Interception", url: "/system/intercept/assets", icon: Ban },
+      { id: "approvals", title: "Approvals", url: "/system/intercept/approvals", icon: ClipboardList },
+      { id: "logs", title: "Logs", url: "/system/logs", icon: ScrollText },
+      { id: "settings", title: "Settings", url: "/system/settings", icon: Settings2 },
+    ],
+  },
+];

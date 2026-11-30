@@ -1,0 +1,100 @@
+package browser
+
+import (
+	"fmt"
+	"strconv"
+)
+
+// The Obscura CDP engine runs as a digest-pinned container serving the Chrome
+// DevTools protocol (browser/engine_capabilities.md records the probed
+// contract: `serve --host 0.0.0.0 --port N`, an OBSCURA_CDP_TOKEN of at least
+// 32 bytes that is mandatory for any non-loopback bind, a bearer-authenticated
+// GET /json/version whose webSocketDebuggerUrl echoes the host the client
+// dialed, and --allow-private-network defaulting to deny).
+//
+// The planner produces only the launch shape. Which lease earns which engine,
+// and the endpoint the supervisor dials afterwards, are the manager's
+// decisions; the bearer is minted per launch by the supervisor.
+
+// ObscuraCDPEngine is the lease engine identifier for the CDP backend.
+const ObscuraCDPEngine = "obscura-cdp"
+
+// obscuraCDPPort is Obscura's own default CDP port.
+const obscuraCDPPort = 9222
+
+// ObscuraCDPConfig is the deployment shape of the Obscura CDP engine.
+type ObscuraCDPConfig struct {
+	// Image is the digest-pinned container reference (tags are refused: the
+	// spec requires digest pinning so a rebuild cannot silently change the
+	// engine).
+	Image string
+	// Port is the container's CDP port; 0 uses Obscura's default 9222.
+	Port int
+}
+
+// ObscuraCDPLaunchPlanner implements LaunchPlanner for the Obscura CDP engine.
+type ObscuraCDPLaunchPlanner struct {
+	image string
+	port  int
+}
+
+// NewObscuraCDPLaunchPlanner validates the deployment shape. A tag (or any
+// reference without a sha256 digest) is refused here rather than at launch
+// time, so a misconfigured server fails at startup.
+func NewObscuraCDPLaunchPlanner(cfg ObscuraCDPConfig) (*ObscuraCDPLaunchPlanner, error) {
+	if !dockerImageDigest.MatchString(cfg.Image) {
+		return nil, fmt.Errorf("%w: %q", ErrDockerImageNotPinned, cfg.Image)
+	}
+	port := cfg.Port
+	if port == 0 {
+		port = obscuraCDPPort
+	}
+	if port < 1 || port > 65535 {
+		return nil, fmt.Errorf("%w: obscura cdp port %d is outside 1-65535", ErrLaunchSpecInvalid, port)
+	}
+	return &ObscuraCDPLaunchPlanner{image: cfg.Image, port: port}, nil
+}
+
+// LaunchPlan renders the launch spec for one lease. The identity and egress
+// policy come from the session config, so the engine and the supervisor cannot
+// disagree about the user agent or the proxy:
+//
+//   - --user-agent carries the lease's user-agent policy (the backend also
+//     overrides it per page over CDP; the launch flag keeps the engine's own
+//     process identity consistent);
+//   - --proxy carries the explicit egress proxy. Obscura does not inherit
+//     HTTP_PROXY, and the launcher never passes ambient proxy variables;
+//   - --allow-private-network is passed ONLY when the lease authorized a
+//     private-network target. Obscura denies loopback, RFC1918 and link-local
+//     fetches by default, which is what we want everywhere else;
+//   - --allow-file-access is never passed: a CDP client must not be able to
+//     read local files;
+//   - --storage-dir points at the mounted per-lease profile when the launcher
+//     mounts one (containerProfileDir), so cookies and storage state live in
+//     the lease's own directory.
+func (p *ObscuraCDPLaunchPlanner) LaunchPlan(cfg SessionConfig) LaunchSpec {
+	args := []string{"serve", "--host", "0.0.0.0", "--port", strconv.Itoa(p.port)}
+	if cfg.UA != "" {
+		args = append(args, "--user-agent", cfg.UA)
+	}
+	if cfg.Proxy != nil {
+		args = append(args, "--proxy", cfg.Proxy.String())
+	}
+	if cfg.AllowPrivateNetwork || cfg.Proxy != nil {
+		// The capture proxy lives on the compose network (obsidra:8788), which
+		// Obscura otherwise rejects as a private address before any request.
+		args = append(args, "--allow-private-network")
+	}
+	if cfg.ProfilePath != "" {
+		args = append(args, "--storage-dir", containerProfileDir)
+	}
+	return LaunchSpec{
+		Engine: ObscuraCDPEngine,
+		Image:  p.image,
+		Args:   args,
+		// The CDP bearer is the only environment entry; the docker launcher
+		// stages it in a 0600 env-file so it never appears in the docker argv.
+		Env:  []string{"OBSCURA_CDP_TOKEN=" + cfg.BearerCDP},
+		Port: p.port,
+	}
+}

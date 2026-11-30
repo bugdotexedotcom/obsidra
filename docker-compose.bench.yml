@@ -1,0 +1,28 @@
+# Obsidra Tencent TSec Benchmark evaluation image -- one-command local build + run.
+# Independent of the production docker-compose.yml (multi-service: obsidra+postgres).
+# Usage:
+#   cp bench/.env.example bench/.env   # fill in LLM_API_KEY / BENCHMARK_TOKEN etc.
+#   docker compose -f docker-compose.bench.yml up --build      # build and run in the foreground (watch logs)
+#   docker compose -f docker-compose.bench.yml up --build -d   # background
+#   docker compose -f docker-compose.bench.yml logs -f
+#   docker compose -f docker-compose.bench.yml down            # stop (add -v to delete the data volume too)
+# Browser: http://localhost:8787 (log in with ADMIN_PASSWORD)
+
+services:
+  obsidra-bench:
+    build:
+      context: .
+      dockerfile: Dockerfile.bench
+    image: obsidra-bench:latest
+    container_name: obsidra-bench
+    env_file:
+      - bench/.env
+    # Share the network with the physical host: the container uses the host network stack directly,
+    # so it can reach target networks on the host/VPN.
+    # In host mode there is no ports mapping; the container binds host ports directly: 8787 (UI/API), 8788 (proxy),
+    # plus the internal PostgreSQL 5432 -- make sure all three ports are free on the host (stop whatever occupies them before testing locally).
+    network_mode: host
+    restart: "no"
+
+volumes:
+  obsidra_bench_data:

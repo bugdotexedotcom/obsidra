@@ -1,0 +1,154 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"strings"
+
+	actool "obsidra-sdk/tool"
+	"obsidra/jsroute"
+)
+
+// SurfaceFetch fetches one URL through the engine egress path (capture proxy + CA).
+// The server wires it; without it map_surface is not usable (and says so).
+var SurfaceFetch func(ctx context.Context, rawURL string) (status int, contentType string, body []byte, err error)
+
+// surfaceRouteGroup is the routes one bundle host contributed.
+type surfaceRouteGroup struct {
+	Host   string
+	Routes []string
+}
+
+// SurfaceSummary is what map_surface returns to the agent.
+type SurfaceSummary struct {
+	Page             string   `json:"page"`
+	ScriptsScanned   int      `json:"scripts_scanned"`
+	BundlesFetched   int      `json:"bundles_fetched"`
+	RoutesFound      int      `json:"routes_found"`
+	AssetsRegistered int      `json:"assets_registered"`
+	Skipped          []string `json:"skipped,omitempty"`
+}
+
+// surfaceAllow reports whether a host may be fetched: task scope plus learned
+// dependencies, exactly like the egress gate.
+type surfaceAllow func(host string) bool
+
+// mineSurface fetches one page, follows its script tags (including dependency-host
+// bundles), and mines routes from each bundle. Pure of DB writes so it is testable.
+func mineSurface(ctx context.Context, pageURL string, maxBundles int,
+	fetch func(context.Context, string) (int, string, []byte, error), allow surfaceAllow) (*SurfaceSummary, []surfaceRouteGroup, error) {
+	base, err := url.Parse(pageURL)
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return nil, nil, fmt.Errorf("url must be an absolute http(s) URL")
+	}
+	if allow != nil && !allow(base.Hostname()) {
+		return nil, nil, fmt.Errorf("host %s is outside this task's authorized scope", base.Hostname())
+	}
+	if maxBundles <= 0 || maxBundles > 40 {
+		maxBundles = 12
+	}
+	status, ct, body, err := fetch(ctx, pageURL)
+	if err != nil {
+		return nil, nil, fmt.Errorf("fetch page: %w", err)
+	}
+	if status < 200 || status >= 300 || len(body) == 0 {
+		return nil, nil, fmt.Errorf("page returned status %d with %d bytes", status, len(body))
+	}
+	summary := &SurfaceSummary{Page: pageURL}
+	if !strings.Contains(strings.ToLower(ct), "html") {
+		return summary, nil, fmt.Errorf("page content-type %q is not HTML", ct)
+	}
+	scripts := jsroute.ExtractScriptURLs(body, pageURL)
+	summary.ScriptsScanned = len(scripts)
+	groups := map[string][]string{}
+	for _, script := range scripts {
+		if summary.BundlesFetched >= maxBundles {
+			break
+		}
+		u, perr := url.Parse(script)
+		if perr != nil || u.Host == "" {
+			continue
+		}
+		host := u.Hostname()
+		if allow != nil && !allow(host) {
+			summary.Skipped = append(summary.Skipped, host+" (out of scope)")
+			continue
+		}
+		st, sct, sbody, ferr := fetch(ctx, script)
+		if ferr != nil || st < 200 || st >= 300 || len(sbody) == 0 {
+			summary.Skipped = append(summary.Skipped, script+" (fetch failed)")
+			continue
+		}
+		if !strings.Contains(strings.ToLower(sct), "javascript") && !strings.Contains(strings.ToLower(sct), "json") &&
+			!strings.HasSuffix(strings.ToLower(u.Path), ".js") {
+			summary.Skipped = append(summary.Skipped, script+" (not javascript)")
+			continue
+		}
+		summary.BundlesFetched++
+		routes := jsroute.ExtractRoutes(sbody, u.Path)
+		if len(routes) == 0 {
+			summary.Skipped = append(summary.Skipped, script+" (no routes)")
+			continue
+		}
+		groups[host] = append(groups[host], routes...)
+	}
+	out := make([]surfaceRouteGroup, 0, len(groups))
+	for host, routes := range groups {
+		out = append(out, surfaceRouteGroup{Host: host, Routes: routes})
+		summary.RoutesFound += len(routes)
+	}
+	return summary, out, nil
+}
+
+// mapSurface is the worker tool: it turns an in-scope page into routes in the asset
+// graph so the planner can hunt surfaces the client code references, without the
+// worker having to guess them.
+func (t *ToolSet) mapSurface() actool.CoreTool {
+	return actool.Build(actool.Spec{
+		Name: "map_surface",
+		Description: "Bootstraps surface discovery from one in-scope page: fetch the page, follow its " +
+			"script tags (including bundles served by dependency hosts), mine endpoint routes out of the " +
+			"JavaScript and register them as endpoint assets for the planner. Idempotent. Returns counts " +
+			"and the hosts/routes that could not be used.\n" +
+			"Use it when a surface is only reachable through a SPA/SDK bundle instead of guessing routes.",
+		Schema: obj(map[string]any{
+			"url":         str("Absolute http(s) page URL in scope (the SPA/landing page)."),
+			"max_bundles": intp("Maximum script bundles to fetch (default 12, max 40)."),
+		}, "url"),
+		ReadOnly: func(json.RawMessage) bool { return false },
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			if SurfaceFetch == nil {
+				return actool.Errorf("map_surface is not available: no egress fetcher is configured"), nil
+			}
+			if t.as == nil || t.taskID <= 0 {
+				return actool.Errorf("map_surface is not available outside a task run"), nil
+			}
+			var args struct {
+				URL        string `json:"url"`
+				MaxBundles int    `json:"max_bundles"`
+			}
+			if err := json.Unmarshal(in, &args); err != nil {
+				return actool.Errorf("invalid arguments: " + err.Error()), nil
+			}
+			allow := func(host string) bool {
+				ok, err := t.as.TaskAllowsHostAuthorized(t.taskID, host)
+				return err == nil && ok
+			}
+			summary, groups, err := mineSurface(ctx, args.URL, args.MaxBundles, SurfaceFetch, allow)
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("%v", err)), nil
+			}
+			for _, g := range groups {
+				n, ierr := t.as.IngestRouteAssets(t.taskID, g.Host, g.Routes)
+				if ierr != nil {
+					return actool.Errorf(fmt.Sprintf("ingest routes from %s: %v", g.Host, ierr)), nil
+				}
+				summary.AssetsRegistered += n
+			}
+			out, _ := json.Marshal(summary)
+			return actool.Text(string(out)), nil
+		},
+	})
+}

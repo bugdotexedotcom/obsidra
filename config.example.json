@@ -1,0 +1,23 @@
+{
+  "_comment": "Copy to config.json (or point the OBSIDRA_CONFIG environment variable at another path). This file only contains database and skill_dir; everything else (LLM, etc.) is configured through environment variables or in-app settings, not here.",
+
+  "_comment_database": "PostgreSQL connection. Precedence: environment variable OBSIDRA_PG_DSN > database in this file. Choose one of two forms: (A) fill in the split fields below; (B) fill in only database.dsn as a complete connection string.",
+  "database": {
+    "host": "127.0.0.1",
+    "port": 5433,
+    "user": "obsidra",
+    "password": "",
+    "dbname": "obsidra",
+    "sslmode": "disable"
+  },
+
+  "_comment_database_dsn": "Form (B): delete the database block above and use a full DSN instead. When dsn is non-empty the split fields are ignored.",
+  "_example_database_dsn": {
+    "database": {
+      "dsn": "postgres://user:pass@db.example.com:5432/obsidra?sslmode=require"
+    }
+  },
+
+  "_comment_skill_dir": "Skill root directory (one skill per subdirectory, each containing SKILL.md). Precedence: environment variable OBSIDRA_SKILL_DIR > this field > default (skills/ next to the executable). Leave empty or delete this field to use the default. Relative paths resolve against the current working directory.",
+  "skill_dir": "/opt/obsidra/skills"
+}

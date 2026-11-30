@@ -1,0 +1,213 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	actool "obsidra-sdk/tool"
+
+	"obsidra/db"
+)
+
+// OOB (out-of-band) collaboration tools.
+//
+// A blind SSRF/XXE/RCE/SQLi cannot be proven from the response. The proof is that the
+// target made a request to an address we control, so a worker mints a token, embeds the
+// URL, and reads what arrived. These two tools are the model-facing side of the public
+// callback endpoint in server/oob.go.
+
+// OOBCollaborator is the callback service a ToolSet can reach. Implemented in the server;
+// nil in tests and in processes without a database, in which case the tools are not
+// offered rather than offered and broken.
+type OOBCollaborator interface {
+	NewOOBToken(ctx context.Context, taskID int64, purpose string, ttl time.Duration) (*db.OOBToken, error)
+	ListOOBHits(ctx context.Context, taskID int64, token string, afterID int64, limit int) ([]db.OOBHit, error)
+	OOBPublicURL() string
+}
+
+// SetOOB wires the collaborator. Without it the OOB tools are absent from the catalog.
+func (t *ToolSet) SetOOB(c OOBCollaborator) { t.oob = c }
+
+// oobTools returns nil when no collaborator is configured: an agent that is told to test
+// blind classes must not be handed a tool that can only fail.
+func (t *ToolSet) oobTools() []actool.CoreTool {
+	if t.oob == nil || t.ts == nil {
+		return nil
+	}
+	return []actool.CoreTool{t.oobCreate(), t.oobHits()}
+}
+
+func (t *ToolSet) oobCreate() actool.CoreTool {
+	return t.writeExpTool("oob_create",
+		"Mint an out-of-band callback URL for proving a blind vulnerability. Use it whenever the only possible proof is that the target contacts a server you control: blind SSRF, blind XXE, blind OS command injection, blind SQLi (DNS/UNC), and any payload that cannot reflect its result.\n"+
+			"Steps: (1) call this to get a unique url; (2) put that url (or its hostname, for DNS payloads) inside the payload you send to the target; (3) call oob_hits to see whether anything arrived.\n"+
+			"A callback recorded with your token is [real evidence] - quote its remote_addr, user-agent and headers in the finding instead of writing \"blind, not confirmed\". A DNS resolution of <token>.<host_hint> is recorded too (proto=dns) and counts the same: many blind payloads can resolve a name but not reach HTTP.\n"+
+			"ⓘIf this returns configured=false, the deployment has no public callback URL; report that honestly and continue with in-band evidence only - do not invent a URL.",
+		obj(map[string]any{
+			"purpose":     str("what you are testing, e.g. 'blind SSRF in the image importer' or 'OOB XXE in the SOAP endpoint' (shown back to you in oob_hits)"),
+			"ttl_minutes": map[string]any{"type": "integer", "description": "how long the token stays valid; 0 = as long as the task. Set a short TTL for a single attempt so a leaked URL does not stay live"},
+			"asset_ids":   map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "assets this probe involves (optional)"},
+		}),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Purpose    string  `json:"purpose"`
+				TTLMinutes int     `json:"ttl_minutes"`
+				AssetIDs   []int64 `json:"asset_ids"`
+			}
+			_ = json.Unmarshal(in, &a)
+			var ttl time.Duration
+			if a.TTLMinutes > 0 {
+				ttl = time.Duration(a.TTLMinutes) * time.Minute
+			}
+			tok, err := t.oob.NewOOBToken(ctx, t.taskID, strings.TrimSpace(a.Purpose), ttl)
+			if err != nil {
+				return actool.Result{}, fmt.Errorf("minting a callback token: %w", err)
+			}
+			base := t.oob.OOBPublicURL()
+			url := base + "/oob/" + tok.Token
+			out := map[string]any{
+				"token":      tok.Token,
+				"url":        url,
+				"host_hint":  oobHostHint(base),
+				"purpose":    tok.Purpose,
+				"expires_at": tok.ExpiresAt,
+				"configured": base != "",
+				"how_to_use": "Put url inside the payload. For DNS-only payloads use <token>.<host_hint> if the deployment resolves wildcard subdomains, otherwise use the url. Then call oob_hits.",
+			}
+			if base == "" {
+				out["warning"] = "no public callback URL is configured for this deployment, so this URL cannot be reached from the internet; ask the operator to set settings/oob public_url"
+			}
+			raw, _ := json.Marshal(out)
+			return actool.Text(string(raw)), nil
+		})
+}
+
+func (t *ToolSet) oobHits() actool.CoreTool {
+	return t.readExpTool("oob_hits",
+		"Read the callbacks that arrived on your out-of-band tokens: this is how a blind vulnerability becomes a proven one.\n"+
+			"Returns the hits newest first with what the target sent (method, host, path, remote_addr, user_agent, headers, body).\n"+
+			"★Pass after_id (the highest id you have already seen) and wait_seconds to wait for a new callback after triggering the payload - DNS and async workers can take a while.\n"+
+			"ⓘAn empty result is not proof the target is safe: verify the payload actually ran, then try a different protocol or a shorter URL before concluding.",
+		obj(map[string]any{
+			"token":        str("only show hits for this token (from oob_create); empty = every token of this task"),
+			"after_id":     map[string]any{"type": "integer", "description": "only hits newer than this id (use the highest id you saw last time)"},
+			"wait_seconds": map[string]any{"type": "integer", "description": "wait up to this many seconds for a new hit before returning (0 = return immediately, max 120)"},
+			"limit":        map[string]any{"type": "integer", "description": "max hits to return, default 50"},
+		}),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Token       string `json:"token"`
+				AfterID     int64  `json:"after_id"`
+				WaitSeconds int    `json:"wait_seconds"`
+				Limit       int    `json:"limit"`
+			}
+			_ = json.Unmarshal(in, &a)
+			if a.WaitSeconds > 120 {
+				a.WaitSeconds = 120
+			}
+			deadline := time.Now().Add(time.Duration(a.WaitSeconds) * time.Second)
+			for {
+				hits, err := t.oob.ListOOBHits(ctx, t.taskID, strings.TrimSpace(a.Token), a.AfterID, a.Limit)
+				if err != nil {
+					return actool.Result{}, fmt.Errorf("reading callbacks: %w", err)
+				}
+				if len(hits) > 0 || a.WaitSeconds <= 0 || time.Now().After(deadline) {
+					sort.Slice(hits, func(i, j int) bool { return hits[i].ID > hits[j].ID })
+					raw, _ := json.Marshal(map[string]any{
+						"count": len(hits),
+						"hits":  hits,
+						"note":  oobHitsNote(len(hits)),
+					})
+					return actool.Text(string(raw)), nil
+				}
+				select {
+				case <-ctx.Done():
+					return actool.Result{}, ctx.Err()
+				case <-time.After(time.Second):
+				}
+			}
+		})
+}
+
+func oobHitsNote(n int) string {
+	if n == 0 {
+		return "no callback yet; a blind vulnerability is unproven without one"
+	}
+	return "a recorded callback is proof the target contacted your collaborator: cite remote_addr and headers in the finding"
+}
+
+// oobHostHint renders the hostname a DNS payload should use, or "" when no public URL is
+// configured.
+func oobHostHint(base string) string {
+	if base == "" {
+		return ""
+	}
+	base = strings.TrimPrefix(strings.TrimPrefix(base, "https://"), "http://")
+	return strings.TrimSuffix(base, "/")
+}
+
+// oobTokenRE matches a token minted by oob_create: 16 random bytes, hex. A finding that
+// cites the collaborator URL quotes this, and matching it back to the task's hits is what
+// makes the gate about THIS finding instead of "a callback happened somewhere in the task".
+var oobTokenRE = regexp.MustCompile(`\b[0-9a-f]{32}\b`)
+
+// oobProofForBlind reports whether this task recorded a callback that can stand behind a
+// blind claim, and returns the hit that makes it proof. Citations win: if the finding quotes
+// a token, only that token's hits count. Otherwise the whole task is searched, because the
+// model may quote the URL without the token or paste the hit id instead.
+//
+// A lookup error is not proof of absence: the check fails OPEN (reported as proven, with the
+// error in the note) because losing a real finding to a transient database error is worse
+// than letting one unproven claim through to triage.
+func (t *ToolSet) oobProofForBlind(ctx context.Context, text string) (bool, string) {
+	if t.oob == nil {
+		return false, ""
+	}
+	cited := oobTokenRE.FindAllString(strings.ToLower(text), 8)
+	seen := map[string]bool{}
+	for _, tok := range cited {
+		if seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		hits, err := t.oob.ListOOBHits(ctx, t.taskID, tok, 0, 1)
+		if err != nil {
+			return true, "the callback lookup failed (" + err.Error() + "), so the gate was not applied"
+		}
+		if len(hits) > 0 {
+			return true, oobProofDetail(hits[0])
+		}
+	}
+	if len(cited) > 0 {
+		// The finding quotes tokens, and none of them has a callback. Falling back to the
+		// task's other hits would let a stale callback from a different probe vouch for
+		// this claim.
+		return false, ""
+	}
+	hits, err := t.oob.ListOOBHits(ctx, t.taskID, "", 0, 1)
+	if err != nil {
+		return true, "the callback lookup failed (" + err.Error() + "), so the gate was not applied"
+	}
+	if len(hits) > 0 {
+		return true, oobProofDetail(hits[0])
+	}
+	return false, ""
+}
+
+// oobProofDetail is the sentence a cited hit turns into: which callback, from where, on
+// which protocol. It is what the model should be quoting in the finding.
+func oobProofDetail(h db.OOBHit) string {
+	detail := fmt.Sprintf("out-of-band callback %d recorded on token %s (%s", h.ID, h.Token, h.Proto)
+	if h.RemoteAddr != "" {
+		detail += ", remote_addr " + h.RemoteAddr
+	}
+	if h.Method != "" {
+		detail += ", " + h.Method
+	}
+	return detail + ")"
+}

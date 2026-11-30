@@ -1,0 +1,11 @@
+obsidra-sdk
+===========
+
+This directory is a vendored fork of an Apache-2.0 licensed Go agent-harness
+SDK. Upstream authorship is credited in the repository README. It declares
+`module obsidra-sdk`, and the root `replace` points here so the agent loop can be
+modified without forking upstream.
+
+Upstream: Apache License, Version 2.0 (see LICENSE in this directory). Obsidra
+itself is AGPL-3.0-or-later; the Apache-2.0 terms of this vendored component are
+compatible with it, and the LICENSE here is retained as that licence requires.

@@ -1,0 +1,1503 @@
+package server
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	actool "obsidra-sdk/tool"
+	"obsidra/agent"
+	"obsidra/browser"
+	pgdb "obsidra/db"
+	"obsidra/netguard"
+	"obsidra/requestpolicy"
+)
+
+// The built-in browser_session host tool: one synchronous owner for the whole
+// browser workflow of the current RunInfo task. It acquires or derives the
+// task's browser lease (the artifact root lives under the task's protected
+// tree), launches or reattaches the supervised engine through the browser
+// session manager, performs gate-checked navigation whose cross-host
+// redirects are resolved by the flow rules BEFORE any request leaves (an
+// out-of-scope redirect target is never requested and answers a typed
+// refusal naming the host), routes sensitive requests (downloads, form
+// fills) through the non-blocking approval flow with one-use invocation
+// tokens verified and consumed at call time, captures evidence with
+// provenance, and reports lease, checkpoint and artifact pointers only —
+// never page content, secrets or raw bodies.
+
+const (
+	browserSessionToolName = "browser_session"
+	// browserSessionLeaseOwner is the single owner surface holding leases:
+	// the tool itself. Lease scoping comes from the RunInfo task, never from
+	// the owner string.
+	browserSessionLeaseOwner = "browser_session"
+	// Sensitive request actions routed through the approval flow. The form
+	// fill uses the pinned @playwright/mcp@0.0.83 vocabulary name
+	// (browser_fill_form); the download is a request kind, named
+	// browser_download, which no MCP tool shares, so it can only ever be
+	// asked through this tool.
+	browserSessionDownloadAction = "browser_download"
+	browserSessionFillAction     = "browser_fill_form"
+	// browserSessionDefaultEngine is the engine open acquires when the input
+	// names none; playwright-mcp is the fallback a caller may name instead.
+	// Only engines registered on the session stack can start — the bundled
+	// engines arrive with their deployment (the docker launcher is
+	// integration-gated), so an unregistered engine answers an honest typed
+	// error rather than a silent failure.
+	browserSessionDefaultEngine = "obscura-cdp"
+	// browserSessionMaxRedirectHops bounds the redirect chain the navigation
+	// driver will follow under the flow rules.
+	browserSessionMaxRedirectHops = 5
+	// browserSessionMaxDownloadBytes bounds one authorized download.
+	browserSessionMaxDownloadBytes = 64 << 20
+	// browserSessionAuthTTL bounds how long the tool path remembers asked
+	// and approved sensitive requests (the invocation token TTL is the
+	// flow's 300s; this sweeps registry entries no token can still back).
+	browserSessionAuthTTL = 20 * time.Minute
+)
+
+var browserSessionActionSet = map[string]bool{
+	"open": true, "navigate": true, "audit_identity": true, "checkpoint": true,
+	"screenshot": true, "har": true, "pause": true, "resume": true,
+	"close": true, "status": true,
+}
+
+// --- the browser session stack ----------------------------------------------
+//
+// One stack per Manager, built lazily on the first browser_session use: the
+// supervisor (engine processes, crash custody), the session manager
+// (reattach or restart-from-checkpoint), and the evidence recorder (captures
+// with provenance into the lease's protected root). The approval flow and
+// its signing key are installed once by wireBrowserPolicy and shared with
+// the nested-MCP hook, so a token minted on any surface verifies on every
+// other.
+
+type browserSessionStack struct {
+	sup      *browser.Supervisor
+	mgr      *browser.Manager
+	recorder *browser.EvidenceRecorder
+
+	// engines is the snapshot of the Manager's registered engines the
+	// supervisor was built over; the set is fixed once the stack starts.
+	engines map[string]browser.Backend
+
+	handlesMu sync.Mutex
+	handles   map[int64]browser.LiveSession
+
+	// The one-use authorization registry: what was asked (operation id ->
+	// request), what a human approved and is waiting for its token to be
+	// presented, and what has been performed (replay refuses). RAM-only,
+	// matching the RAM-only signing key: a restart invalidates every
+	// outstanding token, exactly like the approval flow's pending registry.
+	authMu       sync.Mutex
+	authAsks     map[string]browserSessionAuthRequest
+	authApproved map[string]browserSessionAuthRequest
+	authConsumed map[string]time.Time
+}
+
+// browserSessionAuthRequest is one sensitive request in the approval
+// protocol, binding the lease, action and the exact arguments a human
+// approved. Only the exact approved request may perform.
+type browserSessionAuthRequest struct {
+	LeaseID int64
+	Action  string
+	URL     string
+	Fill    map[string]string
+	At      time.Time
+}
+
+func (r browserSessionAuthRequest) matches(url string, fill map[string]string) bool {
+	if r.URL != url || len(r.Fill) != len(fill) {
+		return false
+	}
+	for selector, value := range r.Fill {
+		if fill[selector] != value {
+			return false
+		}
+	}
+	return true
+}
+
+// browserSessionStackOf returns the manager's browser session stack, building
+// it on first use. It returns nil when no database is wired: every action
+// then fails closed with the honest storage-unavailable error.
+func (m *Manager) browserSessionStackOf() *browserSessionStack {
+	if m == nil || m.pg == nil {
+		return nil
+	}
+	m.browserMu.Lock()
+	defer m.browserMu.Unlock()
+	if m.browser != nil {
+		return m.browser
+	}
+	leases := m.pg.BrowserLeases()
+	engines := make(map[string]browser.Backend, len(m.browserEngines))
+	for name, backend := range m.browserEngines {
+		engines[name] = backend
+	}
+	opts := browser.SuperviseOptions{
+		WatchdogInterval: time.Second,
+		MaxRestarts:      3,
+		BackoffBase:      100 * time.Millisecond,
+		// The lease's policy columns become engine behavior here: identity,
+		// egress through the capture proxy, private-network reach and a
+		// per-lease endpoint derived from each launch plan.
+		EngineEndpoint:      engineEndpoint(m.browserCfg.network),
+		AllowPrivateNetwork: leaseAllowsPrivateNetwork,
+		UAFor:               func(lease pgdb.BrowserLease) string { return browserUAForLease(m.pg, lease) },
+	}
+	if override := m.browserCfg.captureProxy; override != "" {
+		if proxyURL, err := url.Parse(override); err == nil {
+			opts.CaptureProxy = proxyURL
+		}
+	} else if trafficStore := m.Traffic(); trafficStore != nil {
+		if proxyURL, err := url.Parse(trafficStore.ProxyAddr()); err == nil {
+			opts.CaptureProxy = proxyURL
+		}
+	}
+	opts.CaptureProxyFor = func(taskID int64) *url.URL {
+		addr, _, ok := m.TaskProxy(taskID)
+		if !ok {
+			return nil
+		}
+		return taskProxyURLForBrowser(addr, m.browserCfg.captureProxy, m.browserCfg.docker)
+	}
+	sup := browser.NewSupervisor(leases, engines, opts)
+	if m.browserCfg.configured() {
+		sup.UseLauncher(m.browserLauncherFor(m.browserCfg))
+	}
+	st := &browserSessionStack{
+		sup:          sup,
+		mgr:          browser.NewManager(leases, sup),
+		recorder:     browser.NewEvidenceRecorder(browserStackImporter(m), func(artifact browser.Artifact) error { return m.browserEvidenceAnchor(artifact) }),
+		engines:      engines,
+		handles:      map[int64]browser.LiveSession{},
+		authAsks:     map[string]browserSessionAuthRequest{},
+		authApproved: map[string]browserSessionAuthRequest{},
+		authConsumed: map[string]time.Time{},
+	}
+	m.browser = st
+	return st
+}
+
+// browserStackImporter adapts the process-wide traffic store to the evidence
+// recorder's narrow importer surface; nil (capture off) keeps captures
+// working and makes HAR import fail typed.
+func browserStackImporter(m *Manager) browser.TrafficImporter {
+	if m == nil || m.Traffic() == nil {
+		return nil
+	}
+	return m.Traffic()
+}
+
+// registerBrowserEngine registers one launchable engine backend, the
+// surface an engine deployment uses at startup. No engine is registered
+// until its deployment lands, so open answers an honest typed error in the
+// meantime. Engines register before the first browser_session use; once the
+// session stack has started, the supervisor's engine set is fixed and a late
+// registration is an honest error.
+func (m *Manager) registerBrowserEngine(b browser.Backend) error {
+	if m == nil {
+		return errors.New("server: no manager to register the browser engine on")
+	}
+	if b == nil {
+		return errors.New("server: the browser engine to register is nil")
+	}
+	m.browserMu.Lock()
+	defer m.browserMu.Unlock()
+	if m.browser != nil {
+		return errors.New("server: the browser session stack already started, so browser engines can no longer register")
+	}
+	if m.browserEngines == nil {
+		m.browserEngines = map[string]browser.Backend{}
+	}
+	m.browserEngines[b.Name()] = b
+	return nil
+}
+
+// engineNames lists the engines this deployment can start, sorted for a stable
+// message. The tool description is static, but the engine set is a deployment
+// decision, so the open error is where the live truth is reported.
+func (st *browserSessionStack) engineNames() []string {
+	names := make([]string, 0, len(st.engines))
+	for name := range st.engines {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func (st *browserSessionStack) engineNamed(name string) (browser.Backend, bool) {
+	backend, ok := st.engines[name]
+	return backend, ok
+}
+
+// shutdown stops every supervised engine (the manager's Close calls it, so a
+// graceful stop leaves no engine behind; an abrupt death is the documented
+// crash path the sidecar custody sweeps on the next start).
+func (st *browserSessionStack) shutdown() {
+	if st == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_ = st.sup.Shutdown(ctx)
+}
+
+// openSession returns the lease's live session, reattaching a cached handle
+// the manager still reports live and otherwise going through OpenSession
+// (which reattaches or restarts from the newest checkpoint, sweeping crash
+// custody first).
+func (st *browserSessionStack) openSession(ctx context.Context, leaseID int64, owner string) (browser.LiveSession, error) {
+	st.handlesMu.Lock()
+	cached, held := st.handles[leaseID]
+	st.handlesMu.Unlock()
+	if held && cached != nil {
+		if status, ok := st.mgr.Status(leaseID); ok && status.Live && browserSessionHandleAlive(cached) {
+			return cached, nil
+		}
+	}
+	session, err := st.mgr.OpenSession(ctx, leaseID, owner)
+	if err != nil {
+		return nil, err
+	}
+	st.handlesMu.Lock()
+	st.handles[leaseID] = session
+	st.handlesMu.Unlock()
+	return session, nil
+}
+
+func browserSessionHandleAlive(session browser.LiveSession) bool {
+	select {
+	case <-session.Done():
+		return false
+	default:
+	}
+	return session.PID() > 0
+}
+
+// closeSession closes a cached live handle and drops it from the cache.
+func (st *browserSessionStack) closeSession(ctx context.Context, leaseID int64) error {
+	st.handlesMu.Lock()
+	handle, held := st.handles[leaseID]
+	delete(st.handles, leaseID)
+	st.handlesMu.Unlock()
+	if !held || handle == nil {
+		return nil
+	}
+	return handle.Close(ctx)
+}
+
+// closeTaskEngines stops every browser engine the task still holds. Called
+// before a task is deleted or archived: the lease row would cascade away with
+// the task, leaving the engine process (and its profile, which holds that
+// task's cookies and authenticated sessions) running with nothing left to
+// close or reap it. Best-effort by design - a teardown must not fail because
+// an engine was already gone - and it never blocks the caller past the close
+// budget.
+func (m *Manager) closeTaskEngines(ctx context.Context, taskID int64) {
+	if m == nil || m.pg == nil || taskID <= 0 {
+		return
+	}
+	stack := m.browserSessionStackOf()
+	if stack == nil {
+		return
+	}
+	rows, err := m.pg.Query(`SELECT id FROM browser_leases
+WHERE task_id=$1 AND status NOT IN ('expired','released','failed')`, taskID)
+	if err != nil {
+		log.Printf("[browser] task %d teardown: read leases: %v", taskID, err)
+		return
+	}
+	ids := []int64{}
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	for _, id := range ids {
+		// The cached handle tears down the supervised session (process group
+		// included); CloseLease covers a session this process tracks but has
+		// no cached handle for.
+		if err := stack.closeSession(ctx, id); err != nil {
+			log.Printf("[browser] task %d teardown: close lease %d: %v", taskID, id, err)
+		}
+		if err := stack.sup.CloseLease(ctx, id); err != nil {
+			log.Printf("[browser] task %d teardown: stop lease %d engine: %v", taskID, id, err)
+		}
+	}
+}
+
+// pruneAuthLocked drops registry entries no token can still back.
+func (st *browserSessionStack) pruneAuthLocked() {
+	cutoff := time.Now().Add(-browserSessionAuthTTL)
+	for operation, request := range st.authAsks {
+		if request.At.Before(cutoff) {
+			delete(st.authAsks, operation)
+		}
+	}
+	for operation, request := range st.authApproved {
+		if request.At.Before(cutoff) {
+			delete(st.authApproved, operation)
+		}
+	}
+	for operation, at := range st.authConsumed {
+		if at.Before(cutoff) {
+			delete(st.authConsumed, operation)
+		}
+	}
+}
+
+// browserEvidenceAnchor anchors one captured artifact to the intent node
+// recorded on its lease: an evidence activity row on that node in the task's
+// exploration graph, carrying the artifact pointers. Anchoring is what makes
+// the chain from browser action to intent-node provenance provable.
+func (m *Manager) browserEvidenceAnchor(artifact browser.Artifact) error {
+	if m == nil || m.pg == nil || artifact.IntentID == nil || *artifact.IntentID <= 0 {
+		return nil
+	}
+	var explorationID int64
+	if err := m.pg.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, artifact.TaskID).Scan(&explorationID); err != nil {
+		return err
+	}
+	kind := ""
+	if artifact.Source != nil {
+		if value, ok := artifact.Source["kind"].(string); ok {
+			kind = value
+		}
+	}
+	metadata, err := json.Marshal(map[string]any{
+		"sha256": artifact.SHA256, "path": artifact.Path, "mime": artifact.MIME,
+		"lease_id": artifact.LeaseID, "kind": kind,
+	})
+	if err != nil {
+		return err
+	}
+	summary := "Browser evidence captured"
+	if kind != "" {
+		summary = "Browser " + kind + " evidence captured"
+	}
+	if len(artifact.SHA256) >= 12 {
+		summary += " (sha " + artifact.SHA256[:12] + ")"
+	}
+	_, err = m.pg.Exploration(explorationID).AppendActivity(pgdb.Activity{
+		NodeID: artifact.IntentID, Worker: "browser", Kind: "evidence",
+		Tool: browserSessionToolName, Summary: summary + ".", Metadata: metadata,
+	})
+	return err
+}
+
+// --- lease rows --------------------------------------------------------------
+
+type browserLeaseRow struct {
+	id           int64
+	taskID       int64
+	intentID     *int64
+	engine       string
+	profilePath  string
+	status       string
+	awaiting     string
+	artifactRoot string
+	// lastDetail is the human-readable reason recorded with the status. It is
+	// what tells a pause apart from a lease held after an approval timeout:
+	// both are status "blocked", but only the pause may be cleared by the
+	// agent itself.
+	lastDetail string
+}
+
+func (m *Manager) browserLeaseRowWhere(where string, args ...any) (browserLeaseRow, bool, error) {
+	var row browserLeaseRow
+	var intentID sql.NullInt64
+	err := m.pg.QueryRow(`SELECT id, task_id, intent_id, engine, profile_path, status, awaiting_operation, artifact_root, COALESCE(last_detail,'')
+FROM browser_leases `+where, args...).
+		Scan(&row.id, &row.taskID, &intentID, &row.engine, &row.profilePath, &row.status, &row.awaiting, &row.artifactRoot, &row.lastDetail)
+	if errors.Is(err, sql.ErrNoRows) {
+		return row, false, nil
+	}
+	if err != nil {
+		return row, false, err
+	}
+	if intentID.Valid && intentID.Int64 > 0 {
+		value := intentID.Int64
+		row.intentID = &value
+	}
+	return row, true, nil
+}
+
+func (m *Manager) browserLeaseRowByID(leaseID int64) (browserLeaseRow, bool, error) {
+	return m.browserLeaseRowWhere(`WHERE id=$1`, leaseID)
+}
+
+// browserSessionTaskLease resolves the caller-named lease for the CURRENT
+// run. The lease is never trusted from caller metadata: it is read from the
+// store and must belong to the run's task, so one task's run can never
+// operate another task's lease however it is named.
+func (s *Server) browserSessionTaskLease(action string, runInfo agent.RunInfo, leaseID int64) (browserLeaseRow, actool.Result, bool) {
+	empty := actool.Result{}
+	if leaseID <= 0 {
+		return browserLeaseRow{}, browserSessionError(action, "browser_session requires the lease_id returned by open"), false
+	}
+	row, found, err := s.m.browserLeaseRowByID(leaseID)
+	if err != nil {
+		return browserLeaseRow{}, browserSessionError(action, "the browser lease could not be read"), false
+	}
+	if !found {
+		return browserLeaseRow{}, browserSessionError(action, "browser lease "+strconv.FormatInt(leaseID, 10)+" is unavailable"), false
+	}
+	if row.taskID != runInfo.TaskID {
+		return browserLeaseRow{}, browserSessionError(action,
+			"browser lease "+strconv.FormatInt(leaseID, 10)+" belongs to another task"), false
+	}
+	return row, empty, true
+}
+
+// browserApprovalTimeoutDetail is the lease detail the approval flow records
+// when a human never decided in time. The lease is "blocked" like a paused
+// one, but clearing it is a human decision, not the agent's.
+const browserApprovalTimeoutDetail = "browser approval timed out"
+
+// browserSessionTrafficGate refuses an action that would make the engine touch
+// the target while the lease is not active. Resolution 4 of the design requires
+// an approval-held lease to send no traffic and Resolution 7 requires a paused
+// lease to keep its backend alive while blocking new actions; without this gate
+// both were labels the tool never consulted, so a paused or approval-held lease
+// kept navigating, screenshotting and downloading.
+func browserSessionTrafficGate(action string, row browserLeaseRow, stack *browserSessionStack) (actool.Result, bool) {
+	switch row.status {
+	case pgdb.BrowserLeaseStatusActive, pgdb.BrowserLeaseStatusDegraded:
+		return actool.Result{}, true
+	case pgdb.BrowserLeaseStatusAwaitingApproval:
+		// Resolution 4's approval protocol is non-blocking: the agent polls by
+		// re-invoking the SAME request, and the approval flow refuses a
+		// different action itself ("another browser approval is pending for
+		// this lease"). Blocking here would break polling, so this status is
+		// left to the approval flow.
+		return actool.Result{}, true
+	case pgdb.BrowserLeaseStatusBlocked:
+		if strings.EqualFold(strings.TrimSpace(row.lastDetail), browserApprovalTimeoutDetail) {
+			return browserSessionError(action,
+				"the browser lease is held after an approval timed out; a human must clear it before the browser can act again"), false
+		}
+		return browserSessionError(action,
+			"the browser lease is paused; resume it before issuing further browser actions"), false
+	case pgdb.BrowserLeaseStatusExpired, pgdb.BrowserLeaseStatusReleased:
+		return browserSessionError(action, "the browser lease is "+row.status+" and cannot act"), false
+	}
+	// Active and degraded act normally. A failed lease is the designed
+	// recovery path: the next action restarts the engine from its checkpoint.
+	return actool.Result{}, true
+}
+
+// --- tool construction --------------------------------------------------------
+
+// browserSessionArgs is the tool's whole input surface.
+type browserSessionArgs struct {
+	Action   string            `json:"action"`
+	Engine   string            `json:"engine"`
+	LeaseID  int64             `json:"lease_id"`
+	URL      string            `json:"url"`
+	Download bool              `json:"download"`
+	Fill     map[string]string `json:"fill"`
+	Token    string            `json:"token"`
+	HAR      string            `json:"har"`
+}
+
+// browserTools builds the synchronous browser session host tool.
+func (s *Server) browserTools() []actool.CoreTool {
+	return []actool.CoreTool{s.toolBrowserSession()}
+}
+
+func (s *Server) toolBrowserSession() actool.CoreTool {
+	return wrTool(browserSessionToolName,
+		"Drive the current task's supervised browser session in one synchronous tool. "+
+			"open acquires (or derives) the task's browser lease, launches or reattaches the engine, and reports its identity audit and resume state; "+
+			"navigate is asset-gate checked before any request leaves, follows only redirects the flow rules allow (an out-of-scope redirect target is never requested and answers redirect_out_of_scope naming the host), and loads the page through the engine; "+
+			"audit_identity re-runs the identity audit, checkpoint snapshots the session state, screenshot captures SHA-addressed protected evidence with intent provenance, "+
+			"har imports an externally captured HAR into recorded traffic with deterministic ids, and pause/resume/close/status manage the lease honestly. "+
+			"Downloads and form fills are sensitive: the first request returns APPROVAL_REQUIRED with an operation id and never blocks a worker; after a human approves it on the approvals page, the same request returns a one-use authorization token, and re-invoking with that token performs exactly the approved request once (a replayed token is refused). "+
+			"Returns lease, checkpoint and artifact pointers only; never page content, secrets or raw bodies. "+
+			"Only engines registered on this deployment can start; omit engine for the default, and an open error names the available engines when the requested one is missing.",
+		objSchema(map[string]any{
+			"action":   map[string]any{"type": "string", "enum": []string{"open", "navigate", "audit_identity", "checkpoint", "screenshot", "har", "pause", "resume", "close", "status"}, "description": "which operation to run"},
+			"engine":   map[string]any{"type": "string", "description": "open only: engine to hold; omit for the deployment default. Only engines registered on this deployment can start, and the open error lists them when the requested one is missing."},
+			"lease_id": map[string]any{"type": "integer", "description": "the lease to operate on, as returned by open (required for every action except open); it must belong to the current task"},
+			"url":      map[string]any{"type": "string", "description": "navigate only: the http or https target"},
+			"download": map[string]any{"type": "boolean", "description": "navigate only: the request is a file download, which always requires explicit approval"},
+			"fill":     map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "navigate only: form fields to fill after the page loads (selector -> value); a sensitive action that requires explicit approval"},
+			"token":    map[string]any{"type": "string", "description": "navigate only: the one-use authorization token an approved sensitive request returned"},
+			"har":      map[string]any{"type": "string", "description": "har only: the externally captured HAR JSON to import into recorded traffic"},
+		}, "action"),
+		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
+			var args browserSessionArgs
+			if err := json.Unmarshal(input, &args); err != nil {
+				return browserSessionError("", "invalid browser_session input"), nil
+			}
+			action := strings.TrimSpace(args.Action)
+			if !browserSessionActionSet[action] {
+				return browserSessionError(action, "browser_session action must be one of open, navigate, audit_identity, checkpoint, screenshot, har, pause, resume, close or status"), nil
+			}
+			runInfo := agent.RunInfoFrom(ctx)
+			if runInfo.TaskID <= 0 {
+				return browserSessionError(action, "browser_session requires a task context, so it can only run from a task run"), nil
+			}
+			if s == nil || s.m == nil || s.m.PG() == nil {
+				return browserSessionError(action, "browser_session storage is unavailable"), nil
+			}
+			stack := s.m.browserSessionStackOf()
+			if stack == nil {
+				return browserSessionError(action, "browser_session storage is unavailable"), nil
+			}
+			switch action {
+			case "open":
+				return s.browserSessionOpen(ctx, runInfo, args.Engine, stack)
+			case "navigate":
+				return s.browserSessionNavigate(ctx, runInfo, args, stack)
+			case "audit_identity":
+				return s.browserSessionAuditIdentity(ctx, runInfo, args.LeaseID, stack)
+			case "checkpoint":
+				return s.browserSessionCheckpoint(ctx, runInfo, args.LeaseID, stack)
+			case "screenshot":
+				return s.browserSessionScreenshot(ctx, runInfo, args.LeaseID, stack)
+			case "har":
+				return s.browserSessionHAR(ctx, runInfo, args.LeaseID, args.HAR, stack)
+			case "pause":
+				return s.browserSessionPauseResume(ctx, runInfo, args.LeaseID, true)
+			case "resume":
+				return s.browserSessionPauseResume(ctx, runInfo, args.LeaseID, false)
+			case "close":
+				return s.browserSessionClose(ctx, runInfo, args.LeaseID, stack)
+			case "status":
+				return s.browserSessionStatus(ctx, runInfo, args.LeaseID, stack)
+			}
+			return browserSessionError(action, "browser_session action must be one of open, navigate, audit_identity, checkpoint, screenshot, har, pause, resume, close or status"), nil
+		})
+}
+
+// browserSessionJSON renders one action outcome; isErr marks every result
+// where the requested operation did not perform (typed refusals and
+// approval asks), so the model can tell them from completed work.
+func browserSessionJSON(body any, isErr bool) (actool.Result, error) {
+	result, err := jsonResult(body)
+	if err == nil {
+		result.IsError = isErr
+	}
+	return result, err
+}
+
+// browserSessionError renders one typed tool error as public JSON.
+func browserSessionError(action, message string) actool.Result {
+	result, _ := jsonResult(map[string]any{"action": action, "error": message})
+	result.IsError = true
+	return result
+}
+
+// seedBrowserTools keeps browser_session discoverable and deferred with no
+// default agent, exactly like the recon and JavaScript pipeline tools.
+func (s *Server) seedBrowserTools() {
+	if s == nil || s.m == nil || s.m.PG() == nil {
+		return
+	}
+	// browser_session ships unbound by design: opting an agent in grants it a
+	// browser, so each deployment decides which agents get one.
+	agents := json.RawMessage(`[]`)
+	for _, tool := range s.browserTools() {
+		schema, _ := json.Marshal(tool.InputSchema())
+		if err := s.m.PG().SeedTool(tool.Name(), tool.Description(), schema, agents); err != nil {
+			continue
+		}
+		_, _ = s.m.PG().Exec(`UPDATE tools SET deferred=true WHERE key=$1 AND system=true`, tool.Name())
+	}
+}
+
+// --- open ---------------------------------------------------------------------
+
+func (s *Server) browserSessionOpen(ctx context.Context, runInfo agent.RunInfo, engineArg string, stack *browserSessionStack) (actool.Result, error) {
+	engine := strings.TrimSpace(engineArg)
+	if engine == "" {
+		engine = browserSessionDefaultEngine
+	}
+	if _, registered := stack.engineNamed(engine); !registered {
+		return browserSessionError("open",
+			"engine "+engine+" is not registered on this deployment; available engines: "+strings.Join(stack.engineNames(), ", ")), nil
+	}
+	browserDir := filepath.Join(s.m.dir, "data", "protected", "tasks", strconv.FormatInt(runInfo.TaskID, 10), "browser")
+	profile := filepath.Join(browserDir, "profiles", engine)
+
+	// Derive the task's live lease for this engine when one exists (the
+	// deterministic profile path makes the (task, engine, profile) pair the
+	// task's single browser lease for the engine); terminal rows free the
+	// pair for a fresh acquire.
+	if row, found, err := s.m.browserLeaseRowWhere(
+		`WHERE task_id=$1 AND engine=$2 AND profile_path=$3 AND status NOT IN ('expired','released','failed') ORDER BY id DESC LIMIT 1`,
+		runInfo.TaskID, engine, profile); err != nil {
+		return browserSessionError("open", "the task's browser lease could not be read"), nil
+	} else if found {
+		return s.browserSessionOpenLease(ctx, runInfo, row, stack)
+	}
+
+	leases := s.m.PG().BrowserLeases()
+	proxyPolicy := "direct"
+	if s.m.Traffic() != nil {
+		proxyPolicy = "capture-proxy"
+	}
+	lease, err := leases.Acquire(pgdb.BrowserLease{
+		TaskID:       runInfo.TaskID,
+		IntentID:     positiveIDPtr(runInfo.IntentID),
+		Engine:       engine,
+		ProfilePath:  profile,
+		Owner:        browserSessionLeaseOwner,
+		ProxyPolicy:  proxyPolicy,
+		UAPolicy:     "default",
+		Status:       pgdb.BrowserLeaseStatusActive,
+		ArtifactRoot: browserDir,
+		Endpoint:     map[string]any{},
+		// A lease that is never closed must still expire and be reaped: an
+		// abandoned lease otherwise holds its (engine, profile) pair forever.
+		ExpiresAt: browserLeaseExpiry(time.Now(), s.m.browserLeaseTTL()),
+	})
+	if err != nil {
+		if errors.Is(err, pgdb.ErrBrowserLeaseAlreadyHeld) {
+			return browserSessionError("open", "the task already holds a browser lease for this engine; derive it by opening again"), nil
+		}
+		return browserSessionError("open", "the browser lease could not be acquired"), nil
+	}
+	// The per-lease protected artifact root embeds the lease id; the row is
+	// updated owner-checked right after the acquire that minted it.
+	root := filepath.Join(browserDir, strconv.FormatInt(lease.ID, 10))
+	if _, err := s.m.PG().Exec(`UPDATE browser_leases SET artifact_root=$2 WHERE id=$1 AND owner=$3`,
+		lease.ID, root, browserSessionLeaseOwner); err != nil {
+		_ = leases.Release(lease.ID, browserSessionLeaseOwner)
+		return browserSessionError("open", "the browser lease's protected artifact root could not be recorded"), nil
+	}
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		_ = leases.Release(lease.ID, browserSessionLeaseOwner)
+		return browserSessionError("open", "the browser lease's protected artifact root could not be created"), nil
+	}
+	row, found, err := s.m.browserLeaseRowByID(lease.ID)
+	if err != nil || !found {
+		_ = leases.Release(lease.ID, browserSessionLeaseOwner)
+		return browserSessionError("open", "the browser lease could not be read back"), nil
+	}
+	return s.browserSessionOpenLease(ctx, runInfo, row, stack)
+}
+
+// browserSessionOpenLease opens (or reattaches) the lease's session, audits
+// the engine identity and reports the honest lease and resume state.
+func (s *Server) browserSessionOpenLease(ctx context.Context, runInfo agent.RunInfo, row browserLeaseRow, stack *browserSessionStack) (actool.Result, error) {
+	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
+	if err != nil {
+		return browserSessionOpenError(err), nil
+	}
+	report, auditErr := browser.AuditIdentity(session)
+	if auditErr != nil {
+		report = browser.IdentityReport{Degraded: true, Consistent: false,
+			Warnings: []string{"the identity audit could not run: " + auditErr.Error()}}
+	}
+	// The identity audit maps onto the lease status honestly, but never
+	// disturbs a pending approval or a user pause: the approval flow owns
+	// the awaiting transition and the pause command owns the blocked one.
+	if row.status != pgdb.BrowserLeaseStatusAwaitingApproval && row.status != pgdb.BrowserLeaseStatusBlocked {
+		if report.Degraded && row.status != pgdb.BrowserLeaseStatusDegraded {
+			_ = s.m.PG().BrowserLeases().SetStatus(row.id, pgdb.BrowserLeaseStatusDegraded,
+				fmt.Sprintf("identity audit degraded: %d warnings", len(report.Warnings)))
+			row.status = pgdb.BrowserLeaseStatusDegraded
+		} else if !report.Degraded && row.status == pgdb.BrowserLeaseStatusDegraded {
+			_ = s.m.PG().BrowserLeases().SetStatus(row.id, pgdb.BrowserLeaseStatusActive, "identity audit is consistent again")
+			row.status = pgdb.BrowserLeaseStatusActive
+		}
+	}
+	status, _ := stack.mgr.Status(row.id)
+	capabilities := session.Capabilities()
+	return browserSessionJSON(map[string]any{
+		"action": "open", "lease_id": row.id, "engine": row.engine, "status": row.status,
+		"task_id": runInfo.TaskID, "identity": report,
+		"capabilities": map[string]any{"storage_state": capabilities.StorageState},
+		"resumed_from": status.ResumedFrom,
+	}, false)
+}
+
+func browserSessionOpenError(err error) actool.Result {
+	switch {
+	case errors.Is(err, browser.ErrManagerLeaseTerminal):
+		return browserSessionError("open", "the browser lease is terminal (released or expired); open a fresh one")
+	case errors.Is(err, browser.ErrManagerOpenInProgress):
+		return browserSessionError("open", "another open of this browser lease is in progress; retry")
+	case errors.Is(err, browser.ErrSupervisorUnknownEngine):
+		return browserSessionError("open", "the lease's engine is not registered on this deployment, so its session cannot start")
+	case errors.Is(err, browser.ErrSupervisorNotLaunchable):
+		return browserSessionError("open", "the lease's engine has no launchable process on this server (engines arrive with their deployment)")
+	case errors.Is(err, browser.ErrSidecarInvalid):
+		return browserSessionError("open", "the browser lease's crash custody record is invalid, so a restart was refused rather than starting a second engine beside an unknown orphan")
+	case errors.Is(err, browser.ErrSupervisorLaunchFailed):
+		log.Printf("[browser] session open launch failed: %v", err)
+		return browserSessionError("open", "the browser engine launch failed: "+err.Error())
+	default:
+		return browserSessionError("open", "the browser session could not be opened")
+	}
+}
+
+func positiveIDPtr(id int64) *int64 {
+	if id <= 0 {
+		return nil
+	}
+	return &id
+}
+
+// --- navigate -------------------------------------------------------------------
+
+func (s *Server) browserSessionNavigate(ctx context.Context, runInfo agent.RunInfo, args browserSessionArgs, stack *browserSessionStack) (actool.Result, error) {
+	const action = "navigate"
+	row, fail, ok := s.browserSessionTaskLease(action, runInfo, args.LeaseID)
+	if !ok {
+		return fail, nil
+	}
+	if gateFail, allowed := browserSessionTrafficGate(action, row, stack); !allowed {
+		return gateFail, nil
+	}
+	target, err := url.Parse(strings.TrimSpace(args.URL))
+	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
+		return browserSessionError(action, "browser_session navigation requires an http or https URL"), nil
+	}
+	if args.Download && len(args.Fill) > 0 {
+		return browserSessionError(action, "a download navigation cannot carry form fills; issue them as separate requests"), nil
+	}
+	gate := s.m.BrowserNavigationGate(runInfo.TaskID)
+
+	authAction := ""
+	if args.Download {
+		// Downloads always require explicit authorization; the gate's
+		// download kind says so before any request is considered.
+		if _, err := gate.Check(ctx, target, browser.KindDownload); err != nil {
+			return browserSessionError(action, "the download gate is unavailable, so the request was refused"), nil
+		}
+		authAction = browserSessionDownloadAction
+	} else {
+		decision, err := gate.Check(ctx, target, browser.KindNavigation)
+		if err != nil {
+			return browserSessionError(action, "the navigation gate is unavailable, so the request was refused"), nil
+		}
+		if !decision.Allowed {
+			if decision.Outcome == browser.OutcomeOutOfScope {
+				return browserSessionJSON(map[string]any{
+					"action": action, "status": "refused", "outcome": browser.OutcomeOutOfScope,
+					"host": decision.Host, "url": target.String(),
+					"reason": "agent-initiated navigation to " + decision.Host + " is outside the task's asset scope, so the request was not sent",
+				}, true)
+			}
+			return browserSessionError(action, "the navigation target has no usable host, so the request was not sent"), nil
+		}
+		if len(args.Fill) > 0 {
+			authAction = browserSessionFillAction
+		}
+	}
+
+	if authAction != "" {
+		result, performed, done := s.browserSessionAuthorize(ctx, runInfo, row, stack, authAction, args.URL, args.Fill, args.Token)
+		if done {
+			return result, nil
+		}
+		if !performed {
+			return result, nil
+		}
+	}
+
+	client := s.browserSessionHTTPClient()
+	if args.Download {
+		return s.browserSessionPerformDownload(ctx, row, stack, gate, target, client)
+	}
+	return s.browserSessionPerformNavigation(ctx, row, stack, gate, target, client, args.Fill)
+}
+
+// browserSessionAuthorize runs the non-blocking approval protocol for one
+// sensitive request:
+//
+//   - without a token it asks the approval flow; APPROVAL_REQUIRED carries
+//     the operation id and never blocks a worker. Once a human allows the
+//     pending row, the flow mints the one-use signed invocation token and
+//     consumes the approval; this tool then returns APPROVED with the token
+//     WITHOUT performing, so the token is a real credential the caller
+//     holds.
+//   - with a token it verifies the signature, expiry and lease/action
+//     binding (browser.VerifyInvocationToken), requires the request to
+//     match the approved one exactly, and consumes the token through the
+//     stack's registry — the call-time enforcement point. A replayed or
+//     mismatched token refuses typed and performs nothing.
+func (s *Server) browserSessionAuthorize(ctx context.Context, runInfo agent.RunInfo, row browserLeaseRow, stack *browserSessionStack, action, requestURL string, fill map[string]string, token string) (actool.Result, bool, bool) {
+	const navAction = "navigate"
+	flow := s.m.browserApproval
+	key := s.m.browserApprovalKey
+	if flow == nil || len(key) == 0 {
+		return browserSessionError(navAction, "browser approvals are not configured, so the sensitive request was refused"), false, true
+	}
+	// One metadata document describes this request, and its fingerprint is what
+	// the human approves and what the token is bound to. Both branches below
+	// must use these same values.
+	metadata, _ := json.Marshal(map[string]any{
+		"lease_id": row.id, "task_id": runInfo.TaskID, "url": requestURL,
+		"download": action == browserSessionDownloadAction, "fill": fill,
+	})
+	fingerprint := browser.ApprovalRequestFingerprint(action, metadata)
+
+	if presented := strings.TrimSpace(token); presented != "" {
+		operation, ok := browser.VerifyInvocationToken(key, presented, row.id, action, fingerprint, time.Now())
+		if !ok {
+			return browserSessionError(navAction, "the authorization token is invalid or expired, or it was approved for a different request than this one; ask again and wait for a human approval"), false, true
+		}
+		stack.authMu.Lock()
+		if _, consumed := stack.authConsumed[operation]; consumed {
+			stack.authMu.Unlock()
+			return browserSessionError(navAction, "the authorization token was already consumed by an earlier invocation and cannot be used again"), false, true
+		}
+		approved, have := stack.authApproved[operation]
+		if !have {
+			stack.authMu.Unlock()
+			return browserSessionError(navAction, "the authorization token does not back an approved request on this server; ask again and wait for a human approval"), false, true
+		}
+		if !approved.matches(requestURL, fill) {
+			stack.authMu.Unlock()
+			return browserSessionError(navAction, "the request does not match the approved request for this operation; only the exact approved request may perform"), false, true
+		}
+		delete(stack.authApproved, operation)
+		stack.authConsumed[operation] = time.Now()
+		stack.pruneAuthLocked()
+		stack.authMu.Unlock()
+		return actool.Result{}, true, false
+	}
+
+	request := browserSessionAuthRequest{LeaseID: row.id, Action: action, URL: requestURL, Fill: fill, At: time.Now()}
+	decision := flow.Authorize(ctx, row.id, action, metadata)
+	switch {
+	case decision.Allowed:
+		// The human approved; the flow minted the one-use token and consumed
+		// the approval. Learn the operation the token backs by verifying it,
+		// then bind the token to the exact request that asked for it.
+		operation, ok := browser.VerifyInvocationToken(key, decision.Token, row.id, action, fingerprint, time.Now())
+		if !ok {
+			return browserSessionError(navAction, "the approved authorization could not be verified; ask again"), false, true
+		}
+		stack.authMu.Lock()
+		if asked, have := stack.authAsks[operation]; have && !asked.matches(requestURL, fill) {
+			delete(stack.authAsks, operation)
+			stack.authMu.Unlock()
+			return browserSessionError(navAction, "the approved operation was asked with different arguments; only the exact asked request may perform, so ask again"), false, true
+		}
+		delete(stack.authAsks, operation)
+		stack.authApproved[operation] = request
+		stack.pruneAuthLocked()
+		stack.authMu.Unlock()
+		approved, _ := browserSessionJSON(map[string]any{
+			"action": navAction, "status": "APPROVED", "operation_id": operation,
+			"pending_action": action, "token": decision.Token,
+			"expires_in": int(browser.DefaultInvocationTokenTTL.Seconds()), "lease_id": row.id,
+			"note": "a human approved this exact request; re-invoke it with the token to perform it exactly once",
+		}, false)
+		return approved, false, true
+	case decision.Outcome == browser.OutcomeApprovalRequired:
+		stack.authMu.Lock()
+		if asked, have := stack.authAsks[decision.OperationID]; have && !asked.matches(requestURL, fill) {
+			stack.authMu.Unlock()
+			return browserSessionError(navAction, "the pending approval belongs to a different request for this operation; re-invoke the exact pending request or wait for it to be decided"), false, true
+		}
+		if _, have := stack.authAsks[decision.OperationID]; !have {
+			stack.authAsks[decision.OperationID] = request
+		}
+		stack.pruneAuthLocked()
+		stack.authMu.Unlock()
+		asking, _ := browserSessionJSON(map[string]any{
+			"action": navAction, "status": "APPROVAL_REQUIRED", "operation_id": decision.OperationID,
+			"pending_action": action, "lease_id": row.id,
+			"note": "the request waits for a human approval on the approvals page and never blocks; re-invoke the same request to poll",
+		}, true)
+		return asking, false, true
+	default:
+		return browserSessionError(navAction, "the sensitive request was denied: "+decision.Message), false, true
+	}
+}
+
+// browserSessionHTTPClient builds the top-level navigation client: the
+// engine egress path (the capture proxy when recording is on, so every hop
+// including off-scope redirect Locations is captured), trusting the proxy's
+// CA for https, following no redirect automatically — the flow rules decide
+// each hop. Connections are not kept alive: Go's HTTP client pools proxied
+// plain-http sockets by proxy alone (a legal proxy pattern the capture
+// proxy's per-connection upstream binding does not follow), so one fresh
+// connection per request keeps every hop bound to its own target origin,
+// exactly like a browser's per-origin connection pools.
+func (s *Server) browserSessionHTTPClient() *http.Client {
+	transport := &http.Transport{DisableKeepAlives: true}
+	if trafficStore := s.m.Traffic(); trafficStore != nil {
+		if proxyURL, err := url.Parse(trafficStore.ProxyAddr()); err == nil {
+			transport.Proxy = http.ProxyURL(proxyURL)
+			if pem, readErr := os.ReadFile(trafficStore.CACertPath()); readErr == nil {
+				pool, poolErr := x509.SystemCertPool()
+				if poolErr != nil {
+					pool = x509.NewCertPool()
+				}
+				if pool.AppendCertsFromPEM(pem) {
+					transport.TLSClientConfig = &tls.Config{RootCAs: pool}
+				}
+			}
+		}
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   60 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// browserSessionFetch is the resolved top-level request outcome.
+type browserSessionFetch struct {
+	finalURL    *url.URL
+	hops        int
+	statusCode  int
+	contentType string
+	body        []byte
+}
+
+// browserPreflightURLGuard vets each hop of the browser preflight before the
+// request is sent. The asset gate decides SCOPE (is this host authorized); this
+// decides REACH (does the host resolve somewhere a browser must not go). An
+// in-scope name can still resolve to the operator's own network, where the
+// console, the capture proxy, Postgres and cloud metadata live, and the engine
+// runs in that same network namespace.
+//
+// netguard resolves the name and refuses loopback, private, link-local and
+// metadata addresses. Resolution here and the connection later are separate, so a
+// DNS-rebinding window remains - closing it needs a dial-time check, which the
+// capture proxy makes impossible at this layer (the dial target is the proxy).
+// Tests that drive a loopback fixture replace this.
+// browserReachAllowance supplies the task-scope allowance for the reach guard: the
+// host predicate and declared networks the task explicitly authorizes. Set by the
+// server; nil means "no allowance" (strict netguard).
+var browserReachAllowance = func(ctx context.Context) (func(string) bool, []*net.IPNet) {
+	return nil, nil
+}
+
+var browserPreflightURLGuard = func(ctx context.Context, rawURL string) error {
+	allowHost, allowNets := browserReachAllowance(ctx)
+	if err := netguard.CheckURLScoped(rawURL, allowHost, allowNets); err != nil {
+		return fmt.Errorf("the navigation target is not reachable: %w", err)
+	}
+	return nil
+}
+
+// browserSessionFetchResolved performs the gate-checked top-level request
+// through the engine egress path, following only redirects the flow rules
+// allow. A redirect target the rules refuse is NEVER requested: the loop
+// stops at the hop that carried the Location header (already captured by
+// the proxy) and returns the typed refusal. This is the request path the
+// redirect proof runs against.
+func (s *Server) browserSessionFetchResolved(ctx context.Context, gate browser.NavigationGate, target *url.URL, client *http.Client, readBody bool) (browserSessionFetch, *actool.Result, error) {
+	const action = "navigate"
+	current := target
+	hops := 0
+	for {
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, current.String(), nil)
+		if err != nil {
+			return browserSessionFetch{}, nil, fmt.Errorf("the navigation request failed: %w", err)
+		}
+		requestpolicy.ApplyAssessmentUserAgent(request, "")
+		if guardErr := browserPreflightURLGuard(ctx, current.String()); guardErr != nil {
+			refusal := browserSessionError(action, guardErr.Error())
+			return browserSessionFetch{}, &refusal, nil
+		}
+		resp, err := client.Do(request)
+		if err != nil {
+			return browserSessionFetch{}, nil, fmt.Errorf("the navigation request failed: %w", err)
+		}
+		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+			location := resp.Header.Get("Location")
+			statusCode := resp.StatusCode
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+			if location == "" {
+				// A redirect status without a Location is the final answer.
+				return browserSessionFetch{finalURL: current, hops: hops, statusCode: statusCode}, nil, nil
+			}
+			next, err := current.Parse(location)
+			if err != nil || next.Host == "" {
+				refusal := browserSessionError(action, "the redirect target could not be resolved, so the navigation stopped")
+				return browserSessionFetch{}, &refusal, nil
+			}
+			if hops >= browserSessionMaxRedirectHops {
+				refusal := browserSessionError(action, "the navigation exceeded the redirect budget")
+				return browserSessionFetch{}, &refusal, nil
+			}
+			decision, err := gate.Check(ctx, next, browser.KindRedirect)
+			if err != nil {
+				refusal := browserSessionError(action, "the redirect gate is unavailable, so the redirect was not followed")
+				return browserSessionFetch{}, &refusal, nil
+			}
+			if !decision.Allowed {
+				if decision.Outcome == browser.OutcomeRedirectOutOfScope {
+					note := "the redirect was not followed; the Location header is captured in recorded traffic"
+					if s.m.Traffic() == nil {
+						note = "the redirect was not followed; traffic capture is off, so the Location header was not recorded"
+					}
+					refusal, _ := browserSessionJSON(map[string]any{
+						"action": action, "status": "refused", "outcome": browser.OutcomeRedirectOutOfScope,
+						"host": decision.Host, "from": current.String(), "url": target.String(), "status_code": statusCode,
+						"reason": "the redirect target " + decision.Host + " is outside the task's scope and the flow rules, so the request to it was never sent",
+						"note":   note,
+					}, true)
+					return browserSessionFetch{}, &refusal, nil
+				}
+				denied, _ := browserSessionJSON(map[string]any{
+					"action": action, "status": "refused", "outcome": browser.OutcomeDenied,
+					"url": target.String(), "status_code": statusCode,
+					"reason": "the redirect target has no usable host, so the redirect was not followed",
+				}, true)
+				return browserSessionFetch{}, &denied, nil
+			}
+			current, hops = next, hops+1
+			continue
+		}
+		fetch := browserSessionFetch{
+			finalURL:    current,
+			hops:        hops,
+			statusCode:  resp.StatusCode,
+			contentType: resp.Header.Get("Content-Type"),
+		}
+		if readBody {
+			body, err := io.ReadAll(io.LimitReader(resp.Body, browserSessionMaxDownloadBytes+1))
+			resp.Body.Close()
+			if err != nil {
+				return browserSessionFetch{}, nil, fmt.Errorf("the response body could not be read: %w", err)
+			}
+			if int64(len(body)) > browserSessionMaxDownloadBytes {
+				refusal := browserSessionError(action, "the download exceeds the size cap")
+				return browserSessionFetch{}, &refusal, nil
+			}
+			fetch.body = body
+		} else {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			resp.Body.Close()
+		}
+		return fetch, nil, nil
+	}
+}
+
+// browserSessionPerformNavigation loads the gate-allowed destination in the
+// engine session (reattach or restart-from-checkpoint as the manager
+// decides), then applies an approved form fill if one was authorized.
+func (s *Server) browserSessionPerformNavigation(ctx context.Context, row browserLeaseRow, stack *browserSessionStack, gate browser.NavigationGate, target *url.URL, client *http.Client, fill map[string]string) (actool.Result, error) {
+	const action = "navigate"
+	fetch, refusal, err := s.browserSessionFetchResolved(ctx, gate, target, client, false)
+	if refusal != nil {
+		return *refusal, nil
+	}
+	if err != nil {
+		return browserSessionError(action, err.Error()), nil
+	}
+	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
+	if err != nil {
+		return browserSessionOpenError(err), nil
+	}
+	if err := session.Navigate(ctx, fetch.finalURL.String()); err != nil {
+		return browserSessionError(action, "the engine could not load the page, so the navigation did not complete"), nil
+	}
+	body := map[string]any{
+		"action": action, "status": "performed", "outcome": browser.OutcomeAllowed,
+		"lease_id": row.id, "url": target.String(), "final_url": fetch.finalURL.String(),
+		"status_code": fetch.statusCode, "content_type": fetch.contentType, "hops": fetch.hops,
+		"note": "subresources the page loads proceed as observations recorded in traffic and are never promoted into asset scope",
+	}
+	if len(fill) > 0 {
+		raw, err := session.Evaluate(ctx, browserSessionFillExpression(fill))
+		if err != nil {
+			return browserSessionError(action, "the approved form fill could not run on the page"), nil
+		}
+		applied := 0
+		_ = json.Unmarshal(raw, &applied)
+		body["fill"] = map[string]any{"applied": applied}
+	}
+	if status, ok := stack.mgr.Status(row.id); ok {
+		body["checkpoint_seq"] = status.LatestCheckpoint
+		body["resumed_from"] = status.ResumedFrom
+	} else {
+		body["resumed_from"] = 0
+	}
+	return browserSessionJSON(body, false)
+}
+
+// browserSessionPerformDownload fetches the authorized download through the
+// engine egress path and stores the payload as a SHA-addressed file under
+// the lease's protected root. Only pointers leave the tool: the payload
+// bytes never appear in any output.
+func (s *Server) browserSessionPerformDownload(ctx context.Context, row browserLeaseRow, stack *browserSessionStack, gate browser.NavigationGate, target *url.URL, client *http.Client) (actool.Result, error) {
+	const action = "navigate"
+	fetch, refusal, err := s.browserSessionFetchResolved(ctx, gate, target, client, true)
+	if refusal != nil {
+		return *refusal, nil
+	}
+	if err != nil {
+		return browserSessionError(action, err.Error()), nil
+	}
+	payload := fetch.body
+	if len(payload) == 0 {
+		return browserSessionError(action, "the download returned an empty body"), nil
+	}
+	sum := sha256.Sum256(payload)
+	sha := hex.EncodeToString(sum[:])
+	mime := http.DetectContentType(payload)
+	if index := strings.IndexByte(mime, ';'); index >= 0 {
+		mime = strings.TrimSpace(mime[:index])
+	}
+	downloads := filepath.Join(row.artifactRoot, "downloads")
+	if err := os.MkdirAll(downloads, 0o700); err != nil {
+		return browserSessionError(action, "the download could not be stored under the lease's protected root"), nil
+	}
+	path := filepath.Join(downloads, sha+extForMIME(mime))
+	if err := os.WriteFile(path, payload, 0o600); err != nil {
+		return browserSessionError(action, "the download could not be stored under the lease's protected root"), nil
+	}
+	// Anchor the download to the intent node like every other artifact.
+	if anchorErr := s.m.browserEvidenceAnchor(browser.Artifact{
+		SHA256: sha, MIME: mime, Path: path,
+		LeaseID: row.id, TaskID: row.taskID, IntentID: row.intentID,
+		Source: map[string]any{"kind": "download", "engine": row.engine},
+	}); anchorErr != nil {
+		logBrowserAnchorFailure(anchorErr)
+	}
+	return browserSessionJSON(map[string]any{
+		"action": action, "status": "performed", "outcome": browser.OutcomeAllowed,
+		"lease_id": row.id, "url": target.String(), "final_url": fetch.finalURL.String(),
+		"status_code": fetch.statusCode, "hops": fetch.hops,
+		"download": map[string]any{"sha256": sha, "mime": mime, "path": path, "bytes": len(payload)},
+	}, false)
+}
+
+// logBrowserAnchorFailure records anchor wiring failures server-side (the
+// recorder deliberately records only "failed" without error text, because
+// wiring errors are not trusted to be secret-free; the server log is).
+func logBrowserAnchorFailure(err error) {
+	log.Printf("[browser] evidence anchor failed: %v", err)
+}
+
+// extForMIME maps a sniffed MIME type to a download file extension.
+func extForMIME(mime string) string {
+	switch {
+	case strings.HasPrefix(mime, "image/"):
+		return ".img"
+	case mime == "application/json":
+		return ".json"
+	case mime == "text/html":
+		return ".html"
+	case mime == "text/plain":
+		return ".txt"
+	case mime == "application/zip":
+		return ".zip"
+	case mime == "application/gzip":
+		return ".gz"
+	default:
+		return ".bin"
+	}
+}
+
+// browserSessionFillExpression builds the fixed form-fill expression for an
+// approved fill map. The values enter as JSON string literals, so the
+// expression the engine evaluates is exactly the approved fill and nothing
+// else.
+func browserSessionFillExpression(fill map[string]string) string {
+	payload, _ := json.Marshal(map[string]any{"fields": fill})
+	return "(()=>{const approvedFill=" + string(payload) +
+		";let applied=0;for(const [selector,value] of Object.entries(approvedFill.fields))" +
+		"{const el=document.querySelector(selector);if(el){el.value=value;applied++;}}return applied;})()"
+}
+
+// --- audit_identity / checkpoint / screenshot / har ----------------------------
+
+func (s *Server) browserSessionAuditIdentity(ctx context.Context, runInfo agent.RunInfo, leaseID int64, stack *browserSessionStack) (actool.Result, error) {
+	const action = "audit_identity"
+	row, fail, ok := s.browserSessionTaskLease(action, runInfo, leaseID)
+	if !ok {
+		return fail, nil
+	}
+	if gateFail, allowed := browserSessionTrafficGate(action, row, stack); !allowed {
+		return gateFail, nil
+	}
+	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
+	if err != nil {
+		return browserSessionOpenError(err), nil
+	}
+	report, auditErr := browser.AuditIdentity(session)
+	if auditErr != nil {
+		return browserSessionError(action, "the identity audit could not run"), nil
+	}
+	if row.status != pgdb.BrowserLeaseStatusAwaitingApproval && row.status != pgdb.BrowserLeaseStatusBlocked {
+		if report.Degraded && row.status != pgdb.BrowserLeaseStatusDegraded {
+			_ = s.m.PG().BrowserLeases().SetStatus(row.id, pgdb.BrowserLeaseStatusDegraded,
+				fmt.Sprintf("identity audit degraded: %d warnings", len(report.Warnings)))
+		} else if !report.Degraded && row.status == pgdb.BrowserLeaseStatusDegraded {
+			_ = s.m.PG().BrowserLeases().SetStatus(row.id, pgdb.BrowserLeaseStatusActive, "identity audit is consistent again")
+		}
+	}
+	return browserSessionJSON(map[string]any{
+		"action": action, "lease_id": row.id, "identity": report,
+	}, false)
+}
+
+func (s *Server) browserSessionCheckpoint(ctx context.Context, runInfo agent.RunInfo, leaseID int64, stack *browserSessionStack) (actool.Result, error) {
+	const action = "checkpoint"
+	row, fail, ok := s.browserSessionTaskLease(action, runInfo, leaseID)
+	if !ok {
+		return fail, nil
+	}
+	if gateFail, allowed := browserSessionTrafficGate(action, row, stack); !allowed {
+		return gateFail, nil
+	}
+	seq, err := stack.mgr.Checkpoint(ctx, row.id)
+	if err != nil {
+		switch {
+		case errors.Is(err, browser.ErrManagerSessionNotOpen):
+			return browserSessionError(action, "the lease holds no open session, so there is nothing to checkpoint; navigate first"), nil
+		case errors.Is(err, browser.ErrStorageStateUnsupported):
+			return browserSessionError(action, "this engine cannot export storage state, so checkpoints are unavailable for it"), nil
+		default:
+			return browserSessionError(action, "the checkpoint could not be written"), nil
+		}
+	}
+	return browserSessionJSON(map[string]any{
+		"action": action, "lease_id": row.id, "checkpoint_seq": seq,
+	}, false)
+}
+
+func (s *Server) browserSessionScreenshot(ctx context.Context, runInfo agent.RunInfo, leaseID int64, stack *browserSessionStack) (actool.Result, error) {
+	const action = "screenshot"
+	row, fail, ok := s.browserSessionTaskLease(action, runInfo, leaseID)
+	if !ok {
+		return fail, nil
+	}
+	if gateFail, allowed := browserSessionTrafficGate(action, row, stack); !allowed {
+		return gateFail, nil
+	}
+	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
+	if err != nil {
+		return browserSessionOpenError(err), nil
+	}
+	artifact, err := stack.recorder.Capture(ctx, session, browser.CaptureScreenshot)
+	if err != nil {
+		return browserSessionError(action, "the screenshot could not be captured as protected evidence"), nil
+	}
+	return browserSessionJSON(map[string]any{
+		"action": action, "lease_id": row.id,
+		"artifact": map[string]any{
+			"sha256": artifact.SHA256, "mime": artifact.MIME, "path": artifact.Path,
+			"width": artifact.Width, "height": artifact.Height,
+		},
+		"anchor_status": browserManifestAnchorStatus(row.artifactRoot, artifact.SHA256),
+	}, false)
+}
+
+func (s *Server) browserSessionHAR(ctx context.Context, runInfo agent.RunInfo, leaseID int64, har string, stack *browserSessionStack) (actool.Result, error) {
+	const action = "har"
+	row, fail, ok := s.browserSessionTaskLease(action, runInfo, leaseID)
+	if !ok {
+		return fail, nil
+	}
+	if gateFail, allowed := browserSessionTrafficGate(action, row, stack); !allowed {
+		return gateFail, nil
+	}
+	if strings.TrimSpace(har) == "" {
+		return browserSessionError(action, "har requires the externally captured HAR JSON"), nil
+	}
+	lease, err := s.m.PG().BrowserLeases().Recover(row.id, browserSessionLeaseOwner)
+	if err != nil {
+		return browserSessionError(action, "the browser lease could not be read"), nil
+	}
+	imported, err := stack.recorder.ImportHAR(ctx, []byte(har), lease)
+	if err != nil {
+		return browserSessionError(action, "the HAR could not be imported into recorded traffic"), nil
+	}
+	// The snapshot carries inline bodies and previews; it is programmatic
+	// state, never tool output. Bodies are fetched through the traffic
+	// tools by their deterministic har-<sha8> ids.
+	return browserSessionJSON(map[string]any{
+		"action": action, "lease_id": row.id,
+		"artifact": map[string]any{
+			"sha256": imported.Artifact.SHA256, "mime": imported.Artifact.MIME,
+			"path": imported.Artifact.Path, "bytes": len(har),
+		},
+		"exchanges": imported.Exchanges, "stored": imported.Stored,
+	}, false)
+}
+
+// --- pause / resume / close / status --------------------------------------------
+
+func (s *Server) browserSessionPauseResume(ctx context.Context, runInfo agent.RunInfo, leaseID int64, pause bool) (actool.Result, error) {
+	action, verb := "resume", "resumed"
+	if pause {
+		action, verb = "pause", "paused"
+	}
+	row, fail, ok := s.browserSessionTaskLease(action, runInfo, leaseID)
+	if !ok {
+		return fail, nil
+	}
+	switch row.status {
+	case pgdb.BrowserLeaseStatusAwaitingApproval:
+		// The approval flow owns this transition; pause and resume must not
+		// disturb a pending approval, so they report it honestly instead.
+		return browserSessionJSON(map[string]any{
+			"action": action, "lease_id": row.id, "status": row.status,
+			"note": "a browser approval is pending for this lease, so pause and resume leave it untouched until it is decided",
+		}, false)
+	case pgdb.BrowserLeaseStatusExpired, pgdb.BrowserLeaseStatusReleased, pgdb.BrowserLeaseStatusFailed:
+		return browserSessionError(action, "the browser lease is "+row.status+" and cannot be "+verb), nil
+	case pgdb.BrowserLeaseStatusBlocked:
+		// A pause is the agent's own doing, so the agent may clear it. A lease
+		// held because a human never answered an approval is not: Resolution 4
+		// makes that a human decision, and letting the agent resume it would
+		// turn the timeout into a self-service unlock.
+		if !pause && strings.EqualFold(strings.TrimSpace(row.lastDetail), browserApprovalTimeoutDetail) {
+			return browserSessionError(action,
+				"the browser lease is held after an approval timed out; a human must clear it, so the agent cannot resume it"), nil
+		}
+	}
+	status := pgdb.BrowserLeaseStatusActive
+	if pause {
+		status = pgdb.BrowserLeaseStatusBlocked
+	}
+	if status == row.status {
+		return browserSessionJSON(map[string]any{
+			"action": action, "lease_id": row.id, "status": row.status,
+		}, false)
+	}
+	if err := s.m.PG().BrowserLeases().SetStatus(row.id, status, verb+" by browser_session"); err != nil {
+		return browserSessionError(action, "the browser lease could not be "+verb), nil
+	}
+	return browserSessionJSON(map[string]any{
+		"action": action, "lease_id": row.id, "status": status,
+	}, false)
+}
+
+func (s *Server) browserSessionClose(ctx context.Context, runInfo agent.RunInfo, leaseID int64, stack *browserSessionStack) (actool.Result, error) {
+	const action = "close"
+	row, fail, ok := s.browserSessionTaskLease(action, runInfo, leaseID)
+	if !ok {
+		return fail, nil
+	}
+	// Stop the engine session this process holds, then release the row.
+	if err := stack.closeSession(ctx, row.id); err != nil {
+		return browserSessionError(action, "the browser session could not be closed"), nil
+	}
+	if err := s.m.PG().BrowserLeases().Release(row.id, browserSessionLeaseOwner); err != nil {
+		if errors.Is(err, pgdb.ErrBrowserLeaseNotFound) {
+			return browserSessionError(action, "browser lease "+strconv.FormatInt(row.id, 10)+" is unavailable"), nil
+		}
+		return browserSessionError(action, "the browser lease could not be released"), nil
+	}
+	return browserSessionJSON(map[string]any{
+		"action": action, "lease_id": row.id, "status": pgdb.BrowserLeaseStatusReleased,
+	}, false)
+}
+
+func (s *Server) browserSessionStatus(ctx context.Context, runInfo agent.RunInfo, leaseID int64, stack *browserSessionStack) (actool.Result, error) {
+	const action = "status"
+	row, fail, ok := s.browserSessionTaskLease(action, runInfo, leaseID)
+	if !ok {
+		return fail, nil
+	}
+	session := map[string]any{"live": false, "pid": 0, "resumed_from": 0, "latest_checkpoint": 0}
+	if status, held := stack.mgr.Status(row.id); held {
+		session = map[string]any{
+			"live": status.Live, "pid": status.PID,
+			"resumed_from": status.ResumedFrom, "latest_checkpoint": status.LatestCheckpoint,
+		}
+		if status.Note != "" {
+			session["note"] = status.Note
+		}
+	}
+	artifacts, lastAnchor := browserManifestSummary(row.artifactRoot)
+	return browserSessionJSON(map[string]any{
+		"action": action, "lease_id": row.id,
+		"lease": map[string]any{
+			"status": row.status, "awaiting_operation": row.awaiting, "engine": row.engine,
+		},
+		"session":  session,
+		"evidence": map[string]any{"artifacts": artifacts, "last_anchor_status": lastAnchor},
+	}, false)
+}
+
+// --- the evidence manifest (read-only summary) ----------------------------------
+
+// browserManifestAnchorStatus reports the anchor status the evidence
+// manifest recorded for one artifact hash.
+func browserManifestAnchorStatus(root, sha string) string {
+	manifest, ok := readBrowserManifest(root)
+	if !ok {
+		return ""
+	}
+	for _, record := range manifest.Artifacts {
+		if record.SHA256 == sha {
+			return record.AnchorStatus
+		}
+	}
+	return ""
+}
+
+// browserManifestSummary counts the manifest's artifacts and reports the
+// last anchor status.
+func browserManifestSummary(root string) (int, string) {
+	manifest, ok := readBrowserManifest(root)
+	if !ok {
+		return 0, ""
+	}
+	if len(manifest.Artifacts) == 0 {
+		return 0, ""
+	}
+	return len(manifest.Artifacts), manifest.Artifacts[len(manifest.Artifacts)-1].AnchorStatus
+}
+
+type browserManifestRecord struct {
+	SHA256       string `json:"sha256"`
+	AnchorStatus string `json:"anchor_status"`
+}
+
+type browserManifestFile struct {
+	Version   int                     `json:"version"`
+	LeaseID   int64                   `json:"lease_id"`
+	TaskID    int64                   `json:"task_id"`
+	Artifacts []browserManifestRecord `json:"artifacts"`
+}
+
+// readBrowserManifest reads the lease's evidence manifest. A missing or
+// unreadable manifest is an honest zero, never an error for the caller.
+func readBrowserManifest(root string) (browserManifestFile, bool) {
+	if root == "" {
+		return browserManifestFile{}, false
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "evidence", "manifest.json"))
+	if err != nil {
+		return browserManifestFile{}, false
+	}
+	var manifest browserManifestFile
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		return browserManifestFile{}, false
+	}
+	return manifest, true
+}

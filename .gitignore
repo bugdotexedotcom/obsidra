@@ -1,0 +1,74 @@
+# backend
+/data/
+*.db
+*.db-wal
+*.db-shm
+config.json
+scheduler_state.json
+__pycache__/
+*.pyc
+*.pyo
+
+# frontend
+web/node_modules/
+web/.next/
+web/tsconfig.tsbuildinfo
+web/next-env.d.ts
+*.local
+
+# development tools
+.playwright-mcp/
+.playwright-cli/
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# docs
+/docs/
+
+# os
+.DS_Store
+Thumbs.db
+
+# claude code local state
+.claude/
+
+# Single-binary build artifact with the frontend embedded
+/obsidra
+# Intermediate artifacts the one-click update leaves next to the executable (staged build / backup / failed version / upgrade marker)
+/obsidra.new
+/obsidra.new.sha256
+/obsidra.old
+/obsidra.failed
+/obsidra.upgrade.json
+/server/webui/dist/
+/dist/
+
+# JWT signing key (generated at runtime, kept in the project root, never committed)
+/jwt.key
+
+# Local environment generated for Docker deployment (contains passwords/keys, do not commit)
+.env
+
+# Event logs produced by scheduler runs/simulations (test artifacts, do not commit)
+*-events.csv
+
+# Bench benchmark-related (local artifacts, do not commit)
+/bench/
+/Dockerfile.bench
+/Dockerfile.bench.v2
+# local agent-workflow session state (never part of the project)
+.superpowers/
+
+# Local agent worktrees and the skills-installer lock file: machine state, not project
+# content. .agents/ holds full checkouts (tens of MB) of other branches.
+.agents/
+skills-lock.json
+
+# built locally by `go build ./cmd/replay-recorder`
+/replay-recorder
+/sqlitestress
+
+# instance credentials imported from the source deployment (never commit)
+/.secrets/

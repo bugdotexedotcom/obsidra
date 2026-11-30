@@ -1,0 +1,608 @@
+package jsanalysis
+
+import (
+	"bytes"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+)
+
+const (
+	maxReferenceLength = 2048
+	maxCandidates      = 1000
+	evidenceWindow     = 256
+	evidencePrefix     = 64
+	maxParamsPerObject = 32
+)
+
+// Reference kinds returned by classifyReference.
+const (
+	refAbsolute       = "absolute"
+	refSchemeRelative = "scheme-relative"
+	refPath           = "path"
+	refRelative       = "relative"
+)
+
+var (
+	urlSchemePattern    = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
+	relativePathPattern = regexp.MustCompile(`^[A-Za-z0-9_.@~-]+(/[A-Za-z0-9_.@~-]+)*$`)
+	httpSchemes         = []string{"http://", "https://", "ws://", "wss://"}
+
+	methodCallPattern   = regexp.MustCompile(`(?:axios|http|request|client|api)\s*\.\s*(get|post|put|patch|delete|head|options)\s*\(\s*$`)
+	methodOptionPattern = regexp.MustCompile(`\bmethod\s*:\s*["']([A-Za-z]+)["']`)
+	paramsOptionPattern = regexp.MustCompile(`\b(?:params|data|body)\s*:\s*(?:JSON\.stringify\s*\(\s*)?\{([^{}]*)\}`)
+)
+
+var validMethods = map[string]bool{
+	"GET": true, "POST": true, "PUT": true, "PATCH": true, "DELETE": true, "HEAD": true, "OPTIONS": true,
+}
+
+type stringLiteral struct {
+	value string
+	line  int
+	start int // byte offset of the opening quote
+	end   int // byte offset just past the closing quote
+}
+
+// regexCanStartAt reports whether the slash at i begins a regex literal rather
+// than a division. A regex can follow an operator, an opening bracket, a comma, a
+// colon or the start of the text; after an identifier, a number or a closing
+// bracket the slash divides. This is the standard lexical heuristic, and it errs
+// toward "regex" only where a division cannot legally appear.
+func regexCanStartAt(body []byte, i int) bool {
+	j := i - 1
+	for j >= 0 {
+		switch body[j] {
+		case ' ', '\t', '\r', '\n':
+			j--
+			continue
+		case '(', '[', '{', ',', ';', ':', '=', '!', '&', '|', '?', '+', '-', '*', '%', '~', '^', '<', '>':
+			return true
+		}
+		break
+	}
+	if j < 0 {
+		return true // start of the body
+	}
+	// A keyword can be followed by a regex: `return /^x/` divides nothing.
+	if isIdentifierByte(body[j]) {
+		end := j + 1
+		for j >= 0 && isIdentifierByte(body[j]) {
+			j--
+		}
+		switch string(body[j+1 : end]) {
+		case "return", "typeof", "case", "in", "of", "delete", "void",
+			"instanceof", "do", "else", "yield", "await", "new", "throw":
+			return true
+		}
+	}
+	return false
+}
+
+// isIdentifierByte reports whether b can be part of an identifier.
+func isIdentifierByte(b byte) bool {
+	return b == '_' || b == '$' ||
+		(b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+// skipRegexLiteral returns the index just past the regex literal starting at i,
+// honouring escapes and character classes so a '/' inside [...] does not end it.
+// An unterminated regex returns i+1, so a malformed body cannot loop.
+func skipRegexLiteral(body []byte, i int) int {
+	inClass := false
+	for j := i + 1; j < len(body); j++ {
+		switch body[j] {
+		case '\\':
+			j++ // skip the escaped byte
+		case '[':
+			inClass = true
+		case ']':
+			inClass = false
+		case '\n':
+			return j // a regex cannot span a line: resynchronise
+		case '/':
+			if !inClass {
+				return j + 1
+			}
+		}
+	}
+	return i + 1
+}
+
+// scanStringLiterals walks the body as JavaScript text and returns string
+// literals outside comments, with the 1-based line of each opening quote.
+// Template literals are returned whole; interpolation is not interpreted.
+func scanStringLiterals(body []byte) []stringLiteral {
+	const (
+		stateCode = iota
+		stateLineComment
+		stateBlockComment
+		stateString
+	)
+	var out []stringLiteral
+	state := stateCode
+	var quote byte
+	literalStart, literalLine := 0, 1
+	line := 1
+	for i := 0; i < len(body); {
+		c := body[i]
+		switch state {
+		case stateCode:
+			switch {
+			case c == '\n':
+				line++
+				i++
+			case c == '/' && regexCanStartAt(body, i):
+				// A regex literal, not a comment or a division: skip it whole.
+				//
+				// Without this, `/^https?:\/\//` (the axios isAbsoluteURL shape,
+				// present in most production bundles) ended in two characters that
+				// look like a line comment, so in a minified one-line bundle the
+				// scanner swallowed every endpoint after it - silently, with the
+				// record still reporting "analyzed".
+				i = skipRegexLiteral(body, i)
+			case c == '/' && i+1 < len(body) && body[i+1] == '/':
+				state = stateLineComment
+				i += 2
+			case c == '/' && i+1 < len(body) && body[i+1] == '*':
+				state = stateBlockComment
+				i += 2
+			case c == '"' || c == '\'' || c == '`':
+				state = stateString
+				quote = c
+				literalStart, literalLine = i, line
+				i++
+			default:
+				i++
+			}
+		case stateLineComment:
+			if c == '\n' {
+				state = stateCode
+				line++
+			}
+			i++
+		case stateBlockComment:
+			if c == '\n' {
+				line++
+			}
+			if c == '*' && i+1 < len(body) && body[i+1] == '/' {
+				state = stateCode
+				i += 2
+				continue
+			}
+			i++
+		case stateString:
+			switch {
+			case c == '\\' && i+1 < len(body):
+				i += 2
+			case c == '\n' && quote != '`':
+				// Unterminated single- or double-quoted string; resynchronize.
+				state = stateCode
+				line++
+				i++
+			case c == '\n':
+				line++
+				i++
+			case c == quote:
+				value := unescapeJSString(body[literalStart+1 : i])
+				if len(value) <= maxReferenceLength {
+					out = append(out, stringLiteral{value: value, line: literalLine, start: literalStart, end: i + 1})
+				}
+				state = stateCode
+				i++
+			default:
+				i++
+			}
+		}
+	}
+	return out
+}
+
+// unescapeJSString decodes the common JavaScript escape sequences. Unknown
+// escapes keep their second character, matching JavaScript semantics closely
+// enough for reference extraction.
+func unescapeJSString(raw []byte) string {
+	var out strings.Builder
+	for i := 0; i < len(raw); {
+		c := raw[i]
+		if c != '\\' || i+1 >= len(raw) {
+			out.WriteByte(c)
+			i++
+			continue
+		}
+		next := raw[i+1]
+		i += 2
+		switch next {
+		case 'n':
+			out.WriteByte('\n')
+		case 't':
+			out.WriteByte('\t')
+		case 'r':
+			out.WriteByte('\r')
+		case 'b':
+			out.WriteByte('\b')
+		case 'f':
+			out.WriteByte('\f')
+		case '0':
+			out.WriteByte(0)
+		case 'u':
+			if i+4 <= len(raw) {
+				if code, err := strconv.ParseUint(string(raw[i:i+4]), 16, 32); err == nil {
+					out.WriteRune(rune(code))
+					i += 4
+				}
+			}
+		case 'x':
+			if i+2 <= len(raw) {
+				if code, err := strconv.ParseUint(string(raw[i:i+2]), 16, 32); err == nil {
+					out.WriteRune(rune(code))
+					i += 2
+				}
+			}
+		default:
+			out.WriteByte(next)
+		}
+	}
+	return out.String()
+}
+
+// classifyReference decides whether a string literal looks like an endpoint
+// reference. Scheme-bearing values other than http(s)/ws(s) (webpack://,
+// data:, javascript: and friends) are not endpoint references.
+func classifyReference(value string) string {
+	value = strings.TrimSpace(value)
+	if len(value) < 2 || len(value) > maxReferenceLength {
+		return ""
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		if c <= ' ' || c >= 0x7f {
+			return ""
+		}
+		switch c {
+		case '"', '<', '>', '{', '}', '(', ')', '[', ']', '\\', '|', '^':
+			return ""
+		}
+	}
+	if scheme := urlSchemePattern.FindString(value); scheme != "" {
+		for _, prefix := range httpSchemes {
+			if strings.HasPrefix(value, prefix) {
+				return refAbsolute
+			}
+		}
+		return ""
+	}
+	if strings.HasPrefix(value, "//") {
+		return refSchemeRelative
+	}
+	if strings.HasPrefix(value, "/") || strings.HasPrefix(value, "./") || strings.HasPrefix(value, "../") {
+		return refPath
+	}
+	if strings.Contains(value, "/") && relativePathPattern.MatchString(value) {
+		return refRelative
+	}
+	return ""
+}
+
+// referenceResolver resolves references against Options.BaseURL. An absent or
+// unparseable base keeps references unchanged.
+type referenceResolver struct {
+	base *url.URL
+}
+
+func newReferenceResolver(baseRaw string) (referenceResolver, bool) {
+	baseRaw = strings.TrimSpace(baseRaw)
+	if baseRaw == "" {
+		return referenceResolver{}, true
+	}
+	base, err := url.Parse(baseRaw)
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return referenceResolver{}, false
+	}
+	return referenceResolver{base: base}, true
+}
+
+// resolve returns the resolved reference and its host, if known.
+func (r referenceResolver) resolve(ref, kind string) (string, string) {
+	switch kind {
+	case refAbsolute:
+		if parsed, err := url.Parse(ref); err == nil {
+			return parsed.String(), parsed.Hostname()
+		}
+		return ref, ""
+	case refSchemeRelative:
+		if r.base != nil {
+			if parsed, err := url.Parse(r.base.Scheme + ":" + ref); err == nil {
+				return parsed.String(), parsed.Hostname()
+			}
+		}
+		if parsed, err := url.Parse(ref); err == nil {
+			return ref, parsed.Hostname()
+		}
+		return ref, ""
+	default:
+		if r.base == nil {
+			return ref, ""
+		}
+		resolved, err := r.base.Parse(ref)
+		if err != nil || resolved.Host == "" {
+			return ref, ""
+		}
+		return resolved.String(), resolved.Hostname()
+	}
+}
+
+// hostFilter keeps candidates whose host is allowed. An empty host (no
+// evidence) is always allowed.
+type hostFilter struct{ entries map[string]struct{} }
+
+func newHostFilter(hosts []string) *hostFilter {
+	entries := map[string]struct{}{}
+	for _, host := range hosts {
+		host = strings.ToLower(strings.TrimSpace(host))
+		if host != "" {
+			entries[host] = struct{}{}
+		}
+	}
+	if len(entries) == 0 {
+		return nil
+	}
+	return &hostFilter{entries: entries}
+}
+
+func (f *hostFilter) allows(host string) bool {
+	if f == nil || host == "" {
+		return true
+	}
+	host = strings.ToLower(host)
+	if _, ok := f.entries[host]; ok {
+		return true
+	}
+	for entry := range f.entries {
+		if strings.HasSuffix(host, "."+entry) {
+			return true
+		}
+	}
+	return false
+}
+
+type extractionOutput struct {
+	candidates []Candidate
+	warnings   []string
+	degraded   bool
+	// redactedSecrets counts credential values removed from candidate URLs and
+	// parameters before they could reach a public surface.
+	redactedSecrets int
+}
+
+// extractCandidates finds endpoint-shaped string literals and recovers the
+// HTTP verb and parameters only where the surrounding call site evidences
+// them. Duplicate (URL, method) pairs merge; candidates appear in order of
+// first appearance.
+func extractCandidates(body []byte, fileURL string, resolver referenceResolver, filter *hostFilter) extractionOutput {
+	var out extractionOutput
+	literals := scanStringLiterals(body)
+	byKey := map[string]int{}
+	capped := false
+	for _, literal := range literals {
+		kind := classifyReference(literal.value)
+		if kind == "" {
+			continue
+		}
+		resolved, host := resolver.resolve(literal.value, kind)
+		if !filter.allows(host) {
+			continue
+		}
+		method, params := recoverCallEvidence(body, literal)
+		params = append(queryParams(resolved), params...)
+		key := resolved + "\x00" + method
+		if idx, seen := byKey[key]; seen {
+			out.candidates[idx].Params = mergeParams(out.candidates[idx].Params, params)
+			continue
+		}
+		if len(out.candidates) >= maxCandidates {
+			if !capped {
+				capped = true
+				out.warnings = append(out.warnings, "Endpoint candidates were capped at the analysis limit, so later references were not recorded.")
+				out.degraded = true
+			}
+			continue
+		}
+		byKey[key] = len(out.candidates)
+		// Public output never carries a raw credential (Resolution 3): a secret in
+		// the query string or in a recovered literal parameter is replaced here,
+		// before the candidate can reach the tool result, the analysis record or an
+		// asset. The endpoint shape stays; only the value goes.
+		redactedURL, urlRedactions := redactCandidateURL(resolved)
+		redactedParams, paramRedactions := redactCandidateParams(dedupParams(params))
+		if removed := urlRedactions + paramRedactions; removed > 0 {
+			out.redactedSecrets += removed
+		}
+		out.candidates = append(out.candidates, Candidate{
+			URL: redactedURL, Method: method, Params: redactedParams,
+			SourceFile: fileURL, Line: literal.line,
+		})
+	}
+	return out
+}
+
+// recoverCallEvidence inspects the bytes around one reference literal. The
+// HTTP verb comes from an explicit method option first, then from a known
+// client helper name immediately before the literal. Parameters come from
+// literal-valued params/data/body object entries. Anything else is recorded
+// as no evidence at all.
+func recoverCallEvidence(body []byte, literal stringLiteral) (string, []map[string]any) {
+	preStart := literal.start - evidencePrefix
+	if preStart < 0 {
+		preStart = 0
+	}
+	method := ""
+	if match := methodCallPattern.FindStringSubmatch(string(body[preStart:literal.start])); match != nil {
+		method = strings.ToUpper(match[1])
+	}
+	postEnd := literal.end + evidenceWindow
+	if postEnd > len(body) {
+		postEnd = len(body)
+	}
+	post := body[literal.end:postEnd]
+	// Evidence stops at the statement boundary so a following call line is
+	// never mistaken for this call's options.
+	if idx := bytes.IndexByte(post, ';'); idx >= 0 {
+		post = post[:idx]
+	}
+	if match := methodOptionPattern.FindStringSubmatch(string(post)); match != nil && validMethods[strings.ToUpper(match[1])] {
+		method = strings.ToUpper(match[1])
+	}
+	var params []map[string]any
+	for _, match := range paramsOptionPattern.FindAllStringSubmatch(string(post), 4) {
+		params = append(params, parseObjectEntries(match[1])...)
+	}
+	return method, params
+}
+
+// queryParams recovers parameters carried in the reference's own query
+// string, preserving their order.
+func queryParams(resolved string) []map[string]any {
+	idx := strings.IndexAny(resolved, "?#")
+	if idx < 0 {
+		return nil
+	}
+	query := resolved[idx+1:]
+	if hash := strings.IndexByte(query, '#'); hash >= 0 {
+		query = query[:hash]
+	}
+	if query == "" {
+		return nil
+	}
+	var out []map[string]any
+	for _, pair := range strings.Split(query, "&") {
+		if pair == "" {
+			continue
+		}
+		name, value, _ := strings.Cut(pair, "=")
+		name, value = queryUnescape(name), queryUnescape(value)
+		if name == "" {
+			continue
+		}
+		out = append(out, map[string]any{"name": name, "value": value})
+	}
+	return out
+}
+
+func queryUnescape(value string) string {
+	if decoded, err := url.QueryUnescape(value); err == nil {
+		return decoded
+	}
+	return value
+}
+
+// parseObjectEntries turns a shallow object literal body into name/value
+// parameter pairs. Only literal values are evidence; identifiers and calls
+// are skipped.
+func parseObjectEntries(content string) []map[string]any {
+	var out []map[string]any
+	for _, entry := range splitObjectEntries(content) {
+		if len(out) >= maxParamsPerObject {
+			break
+		}
+		entry = strings.TrimSpace(entry)
+		key, value, ok := strings.Cut(entry, ":")
+		if !ok {
+			continue
+		}
+		key = strings.Trim(strings.TrimSpace(key), `"'`)
+		value = strings.TrimSpace(value)
+		if key == "" || !isLiteralValue(value) {
+			continue
+		}
+		out = append(out, map[string]any{"name": key, "value": literalValueText(value)})
+	}
+	return out
+}
+
+func isLiteralValue(value string) bool {
+	switch value {
+	case "true", "false", "null":
+		return true
+	}
+	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+		return true
+	}
+	_, err := strconv.ParseFloat(value, 64)
+	return err == nil
+}
+
+func literalValueText(value string) string {
+	if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+		return unescapeJSString([]byte(value[1 : len(value)-1]))
+	}
+	return value
+}
+
+// splitObjectEntries splits a shallow object literal body on commas that are
+// outside quotes and brackets.
+func splitObjectEntries(content string) []string {
+	var out []string
+	var current strings.Builder
+	depth := 0
+	var quote byte
+	for i := 0; i < len(content); i++ {
+		c := content[i]
+		if quote != 0 {
+			current.WriteByte(c)
+			if c == '\\' && i+1 < len(content) {
+				i++
+				current.WriteByte(content[i])
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			quote = c
+			current.WriteByte(c)
+		case '(', '[', '{':
+			depth++
+			current.WriteByte(c)
+		case ')', ']', '}':
+			depth--
+			current.WriteByte(c)
+		case ',':
+			if depth == 0 {
+				out = append(out, current.String())
+				current.Reset()
+			} else {
+				current.WriteByte(c)
+			}
+		default:
+			current.WriteByte(c)
+		}
+	}
+	if strings.TrimSpace(current.String()) != "" {
+		out = append(out, current.String())
+	}
+	return out
+}
+
+func dedupParams(params []map[string]any) []map[string]any {
+	var out []map[string]any
+	seen := map[string]bool{}
+	for _, param := range params {
+		name, _ := param["name"].(string)
+		if seen[name] {
+			continue
+		}
+		seen[name] = true
+		out = append(out, param)
+	}
+	return out
+}
+
+func mergeParams(existing, incoming []map[string]any) []map[string]any {
+	if len(incoming) == 0 {
+		return existing
+	}
+	return dedupParams(append(existing, incoming...))
+}

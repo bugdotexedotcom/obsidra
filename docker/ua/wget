@@ -1,0 +1,40 @@
+#!/bin/bash
+# Same browser identity default as the curl wrapper (see docker/ua/curl), including the
+# program-required UA suffix appended to explicit UA options too.
+suffix="${OBSIDRA_USER_AGENT_SUFFIX:-}"
+suffixed() {
+	if [ -z "$suffix" ] || [[ "$1" == *"$suffix" ]]; then
+		printf '%s' "$1"
+	else
+		printf '%s %s' "$1" "$suffix"
+	fi
+}
+ua="${OBSIDRA_USER_AGENT:-}"
+args=("$@")
+for i in "${!args[@]}"; do
+	case "${args[$i]}" in
+	-U|--user-agent)
+		ua="skip"
+		if [ -n "$suffix" ] && [ $((i + 1)) -lt ${#args[@]} ]; then
+			args[$((i + 1))]="$(suffixed "${args[$((i + 1))]}")"
+		fi
+		;;
+	-U*)
+		ua="skip"
+		[ -n "$suffix" ] && args[$i]="$(suffixed "${args[$i]}")"
+		;;
+	--user-agent=*)
+		ua="skip"
+		[ -n "$suffix" ] && args[$i]="$(suffixed "${args[$i]}")"
+		;;
+	*[Uu]ser-[Aa]gent:*)
+		ua="skip"
+		;;
+	esac
+done
+if [ "$ua" != "skip" ]; then
+	[ -n "$ua" ] || ua="$(shuf -n1 /etc/obsidra/user-agents.txt 2>/dev/null)"
+	[ -n "$ua" ] || ua="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	exec /usr/bin/wget --user-agent="$(suffixed "$ua")" "${args[@]}"
+fi
+exec /usr/bin/wget "${args[@]}"

@@ -1,0 +1,58 @@
+package agent
+
+// accountWorkerGuidance tells the executor when provisioning a real test account
+// is the correct move. The tool existed but nothing in the worker prompt named it,
+// so agents guessed credentials or skipped authenticated surfaces instead of
+// registering; the registry stayed manual-only while workers could list accounts.
+const accountWorkerGuidance = `
+
+### Test accounts on demand
+
+When an intent needs an authenticated user and self-registration is permitted by
+the program, provision a real account instead of guessing credentials:
+` + "`obsidra_test_account`" + ` action=plan for the host, then action=register with
+the host and role. Registration creates a disposable inbox, saves the account to
+the shared registry under this task, and ` + "`verify`" + `/` + "`email_check`" + ` confirm
+the link. Respect the 60s per-target cooldown and the 8-accounts-per-target cap,
+never bulk-register, and drive the account through the browser or the recorded
+traffic tools. If register reports "rate limited", wait the stated retry-after and
+retry once; if it reports a provider status or a malformed response, record the
+blocked intent instead of repeating the call.
+
+### Researcher identity when the program asks for it
+
+Some programs require the researcher's platform identity instead of a throwaway
+inbox: read the program description, policy and scope notes, and use the researcher
+address only when they ask for it. In that case pass
+` + "`researcher_alias_family`" + ` (` + "`hackerone`" + ` or ` + "`bugcrowd`" + `) to
+action=register, or to action=import together with provider=imap when the account
+already exists. The server derives the exact address from the task and role, so
+never type one. When this task states a test-account identity, that identity already
+applies to every account and no family needs to be named; otherwise the field is what
+opts a single account in. Omit it on a task that never opted in and the account gets a
+disposable mail.tm inbox.
+
+Bugcrowd's alias is delivered by a forward bot that rewrites the recipient, so its
+verification mail is matched on the alias in the subject. Do not conclude the mail
+is missing merely because the To: header is not the alias.
+
+### Record what you registered directly
+
+If you created the account yourself against the target (curl/HTTP self-registration)
+instead of through this tool, save it to the shared registry with
+` + "`obsidra_test_account`" + ` action=import: pass provider=manual, host, email and
+password (or provider_account_id/provider_token), and role. Imported accounts appear
+in list/lease for later intents and for the operator, so the same credentials are not
+invented or re-registered twice; the coverage view then shows the identity surface as
+covered instead of untested.
+
+### Phone-gated signups and mailbox selectors
+
+If self-registration asks for a phone number, the **grizzly-sms** tools are directly
+available to you: ` + "`mcp__grizzly-sms__get_balance`" + `, ` + "`get_prices`" + `,
+` + "`request_number`" + ` and ` + "`get_status`" + `. Check the program policy first (many
+programs forbid virtual numbers), use your own accounts only, and record the number
+used with the account. For an IMAP/forwarded researcher mailbox, ` + "`verify`" + ` needs
+` + "`subject_contains`" + `, ` + "`link_regex`" + ` or ` + "`otp_regex`" + ` (in the target's language): a
+bare verify is refused when the mail carries several links or several numbers.
+`

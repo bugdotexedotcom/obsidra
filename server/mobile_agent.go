@@ -1,0 +1,360 @@
+package server
+
+import (
+	"fmt"
+	"log"
+	"regexp"
+	"strconv"
+	"strings"
+
+	"obsidra/agent"
+	"obsidra/db"
+)
+
+// mobilePentestAgentKey is the custom agent that owns the mobile lane. It is woken by
+// request_mobile_pentest and runs in a conversation with the task context attached.
+const mobilePentestAgentKey = "mobile_pentest"
+
+// mobilePentestHandoffMessage is the trigger body the scheduler prepends to the tool
+// call's input/output and the task header when request_mobile_pentest fires.
+const mobilePentestHandoffMessage = `A mobile application assessment was handed to you by request_mobile_pentest.
+
+The tool block above names the app/artifact and the objective; the task header names
+the task. Load the android-pentesting skill first and follow its procedure.
+
+Do this now:
+1. Confirm the app and accounts are inside this task's authorized scope; if the handoff
+   names anything out of scope, stop and say why.
+2. Resolve the artifact and the device (mobile_list_available_devices; pass the device
+   id explicitly on every device tool).
+3. Static pass, then runtime confirmation of the objective on the device (frida/objection
+   only where the skill calls for it), with capture through the task proxy when needed.
+4. report_finding for every confirmed issue with real evidence and the exact
+   reproduction; mark unconfirmed candidates honestly.
+5. Restore the device (proxy, frida-server, test builds) and finish with a short summary
+   separating confirmed-on-device from static-only.
+
+Never claim a runtime result you did not observe; if no device is available, say so and
+do the static pass only.`
+
+// mobilePentestTools are the table-bound tools the agent can use. MCP tools (mobile_*)
+// are not table rows; they arrive through the agent's MCP visibility + the skill's
+// mcps frontmatter.
+var mobilePentestTools = []string{
+	"Bash", "WebFetch", "report_finding", "add_task_hint", "obsidra_test_account",
+	"update_finding_report", "get_finding_traffic", "bind_finding_traffic",
+	"traffic_search", "traffic_get",
+	"list_findings", "list_assets",
+	"list_task_findings", "get_task_graph", "get_task_node_detail",
+	"get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces",
+}
+
+// mobilePentestSkills is the mobile skill lane enabled for the agent: the procedure it
+// must follow plus the class skills its phases reference.
+var mobilePentestSkills = []string{
+	"android-pentesting",
+	"mobile-app-reversing",
+	"android-dast-sast",
+	"android-exported-components",
+	"mobile-runtime-instrumentation",
+	"mobile-api",
+	"mobile-deep-link-hijacking",
+	"mobile-local-storage",
+	"mobile-webview-security",
+	"recon-mobile-apps",
+	"ios-testing",
+}
+
+// upgradeMobilePentestAPI adds the API-behind-the-app lane to an already-seeded agent:
+// the test-account tool (two-account authz proof) and the prompt phase that routes the
+// device through the platform recorder, installs its CA, and tests the endpoints behind
+// the UI directly. Runs before the seed flag so existing databases receive it.
+func (s *Server) upgradeMobilePentestAPI() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "mobile_pentest_api_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	pg := s.m.pg
+	if err := pg.AddAgentToToolBinding(mobilePentestAgentKey, []string{"obsidra_test_account"}); err != nil {
+		log.Printf("[mobile] binding obsidra_test_account to the mobile-pentest agent: %v", err)
+	}
+	if a, err := pg.GetAgentByKey(mobilePentestAgentKey); err == nil && a != nil {
+		if cur, err := pg.CurrentPrompt(a.ID); err == nil &&
+			strings.Contains(cur, "File every confirmed issue with") &&
+			!strings.Contains(cur, "API behind the app") {
+			if _, err := pg.SavePrompt(a.ID, agent.MobilePentestDefaultPrompt, "mobile lane: API behind the app (recorder proxy + CA + two-account authz)", "system"); err != nil {
+				log.Printf("[mobile] upgrading the mobile-pentest prompt for API testing: %v", err)
+				return
+			}
+			log.Printf("[mobile] upgraded the mobile-pentest prompt with the API-behind-the-app phase")
+		}
+	}
+	_ = pg.SetSetting(flag, "true")
+}
+
+// upgradeMobilePentestHandoff teaches an already-seeded mobile agent the one thing the
+// live run proved it lacked: platform conversations have no task context, so report_finding
+// refuses and the agent must hand the finding to the task through add_task_hint (which is
+// now bound). It also rewrites only the untouched default prompt, never an operator edit.
+func (s *Server) upgradeMobilePentestHandoff() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "mobile_pentest_handoff_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	pg := s.m.pg
+	if err := pg.AddAgentToToolBinding(mobilePentestAgentKey, []string{"add_task_hint"}); err != nil {
+		log.Printf("[mobile] binding add_task_hint to the mobile-pentest agent: %v", err)
+	}
+	if a, err := pg.GetAgentByKey(mobilePentestAgentKey); err == nil && a != nil {
+		if cur, err := pg.CurrentPrompt(a.ID); err == nil &&
+			strings.Contains(cur, "call **report_finding** for every confirmed issue") &&
+			!strings.Contains(cur, "add_task_hint") {
+			if _, err := pg.SavePrompt(a.ID, agent.MobilePentestDefaultPrompt, "mobile lane: hand findings to the task with add_task_hint (platform conversations have no task context)", "system"); err != nil {
+				log.Printf("[mobile] upgrading the mobile-pentest prompt: %v", err)
+				return
+			}
+			log.Printf("[mobile] upgraded the mobile-pentest prompt to hand findings to the task via add_task_hint")
+		}
+	}
+	_ = pg.SetSetting(flag, "true")
+}
+
+// The description is the operator's input contract: naming a package or an APK/IPA is
+// enough to start the mobile lane. These patterns intentionally require evidence of a
+// mobile artifact (an .apk/.ipa reference, an explicit package/app-id label, or a
+// reverse-DNS token next to mobile context) so a normal web target never matches.
+var (
+	mobileArtifactRe     = regexp.MustCompile(`(?i)(?:https?://[^\s"'<>()]+|(?:\.{0,2}/)?[A-Za-z0-9_.\-/]+)\.(?:apk|ipa)\b`)
+	mobilePackageLabelRe = regexp.MustCompile(`(?i)\b(?:package(?:\s*name)?|app(?:\s*id|\s*package)?)\s*[:=]\s*([a-z][a-z0-9_]*\.[a-z0-9_][a-z0-9_.]*)`)
+	mobileBarePackageRe  = regexp.MustCompile(`\b[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){2,}\b`)
+)
+
+var mobileContextTerms = []string{"android", "apk", "ipa", "mobile", "emulator", "play store", "app store", "package name"}
+
+// mobileTargetFromText returns the mobile artifact/package the description names, or "".
+// Precedence: a concrete APK/IPA reference, then an explicitly labelled package, then a
+// reverse-DNS package only when the text also speaks about mobile.
+func mobileTargetFromText(text string) string {
+	if strings.TrimSpace(text) == "" {
+		return ""
+	}
+	if m := mobileArtifactRe.FindString(text); m != "" {
+		return strings.TrimRight(m, ".,;:\"'()[]")
+	}
+	if m := mobilePackageLabelRe.FindStringSubmatch(text); len(m) > 1 {
+		return strings.TrimRight(m[1], ".,;:")
+	}
+	low := strings.ToLower(text)
+	ctx := false
+	for _, term := range mobileContextTerms {
+		if strings.Contains(low, term) {
+			ctx = true
+			break
+		}
+	}
+	if !ctx {
+		return ""
+	}
+	for _, loc := range mobileBarePackageRe.FindAllStringIndex(text, -1) {
+		cand := text[loc[0]:loc[1]]
+		if looksLikeNetworkHost(cand) {
+			continue
+		}
+		// Android/iOS package identifiers cannot contain "-", and a candidate that is
+		// immediately followed by one is a hostname prefix (patientgpt.pennmedicine.k
+		// from patientgpt.pennmedicine.k-test.connect-visit.com), not a package.
+		if strings.Contains(cand, "-") || (loc[1] < len(text) && text[loc[1]] == '-') {
+			continue
+		}
+		return cand
+	}
+	return ""
+}
+
+// looksLikeNetworkHost filters ordinary domains out of the bare-package fallback.
+func looksLikeNetworkHost(s string) bool {
+	i := strings.LastIndex(s, ".")
+	if i < 0 {
+		return false
+	}
+	switch strings.ToLower(s[i+1:]) {
+	case "com", "org", "net", "edu", "gov", "io", "co", "dev", "ai", "info", "biz":
+		return true
+	}
+	return false
+}
+
+// maybeAutoDispatchMobile starts the mobile lane for a freshly created task when the
+// description (or goal) names a package or an APK/IPA. The operator does not have to
+// instruct the planner: this runs from launchTask, exactly once per task (marker setting),
+// unless the description already asks for request_mobile_pentest explicitly. A planner
+// hint states that the lane exists so the planner neither duplicates the work nor waits
+// for a tracked intent it will never see.
+func (s *Server) maybeAutoDispatchMobile(t *Task) {
+	if t == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	text := strings.TrimSpace(t.Description + "\n" + t.Goal)
+	app := mobileTargetFromText(text)
+	if app == "" {
+		return
+	}
+	if strings.Contains(strings.ToLower(text), "request_mobile_pentest") {
+		return // the operator already drives the handoff explicitly
+	}
+	a, err := s.m.pg.GetAgentByKey(mobilePentestAgentKey)
+	if err != nil || a == nil || !a.Enabled {
+		log.Printf("[mobile] task #%s names mobile target %s but the mobile-pentest agent is unavailable", t.ID, app)
+		return
+	}
+	marker := "mobile_auto_dispatch_task_" + t.ID
+	if v, _, _ := s.m.pg.GetSetting(marker); v == "true" {
+		return
+	}
+	if err := s.m.pg.SetSetting(marker, "true"); err != nil {
+		log.Printf("[mobile] task #%s: recording the auto-dispatch marker: %v", t.ID, err)
+		return
+	}
+	taskID, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || taskID <= 0 {
+		return
+	}
+	objective := strings.TrimSpace(t.Goal)
+	if objective == "" {
+		objective = agent.DefaultHuntGoal
+	}
+	msg := fmt.Sprintf("%s\n\nAutomatic mobile dispatch (the task description names a mobile target, no handoff instruction was needed):\nApp/artifact: %s\nObjective: %s", mobilePentestHandoffMessage, app, objective)
+	msg += "\n\nPlatform recorder for the API behind the app: from the device use http_proxy 10.0.2.2:8788; the platform CA is /app/data/traffic/_ca/mitmproxy-ca-cert.cer (install it as a user CA and bypass pinning before HTTPS capture). Then test the captured endpoints with the app's own tokens and two accounts (obsidra_test_account)."
+	msg += "\n\nDevice lifecycle is yours to decide: call mobile_ensure_device(task_id, app=<package or APK>) when you need a device (the platform boots/reuses an emulator and installs the artifact), and mobile_shutdown_device(serial=...) when mobile work is finished. Do not claim a device is impossible because the worker container has no emulator binary: the platform owns the device agent."
+	s.StartTriggeredRun(mobilePentestAgentKey, "auto mobile dispatch · task#"+t.ID, msg, taskID, true, t.Description, t.Goal)
+	targets := db.ParseTaskTargets(t.Description + "\n" + t.Goal)
+	scopeHint := ""
+	if len(targets) == 0 {
+		scopeHint = "Scope: no network target is declared. The mobile app/artifact is authorized; backend hosts and endpoints discovered inside it are candidates only. Do not enumerate subdomains, scan infrastructure, or send requests to those hosts until the operator declares scope."
+	} else {
+		wildcard := false
+		for _, tg := range targets {
+			if tg.Wildcard {
+				wildcard = true
+			}
+		}
+		if wildcard {
+			scopeHint = "Scope: wildcard target declared (domain subtree). Subdomains inside that subtree and their essential dependencies are authorized; do not test sibling domains."
+		} else {
+			scopeHint = "Scope: single target declared. Only the declared host and the dependencies essential to testing it are authorized: do not enumerate or test subdomains or sibling hosts. If the app's own bundle/config or captured traffic points at an essential API origin outside the target (e.g. an SPA on example.com using target.api.example.railway.app), declare that exact host with declare_dependency_scope citing the evidence, then test it."
+		}
+	}
+	if t.Store != nil {
+		if _, herr := t.Store.AddNode(db.KindHint, map[string]any{"text": scopeHint}, 0, "active", "system", nil); herr == nil {
+			t.NotifyHint([]string{scopeHint})
+		}
+	}
+	if t.Store != nil {
+		hint := fmt.Sprintf("The mobile lane is already running for %s: it was dispatched automatically because the task description names this mobile target. It files findings into this task through add_task_hint. Do not call request_mobile_pentest for it and do not duplicate the mobile static/dynamic analysis.", app)
+		if _, herr := t.Store.AddNode(db.KindHint, map[string]any{"text": hint}, 0, "active", "system", nil); herr == nil {
+			t.NotifyHint([]string{hint})
+		}
+	}
+	log.Printf("[mobile] auto-dispatched the mobile-pentest agent for task #%s (target %s)", t.ID, app)
+}
+
+// seedMobileDeviceTools binds the worker-decided device lifecycle tools to the agents that
+// execute task work. Without them a worker sees only adb (no emulator binary/AVD in the
+// container) and wrongly concludes dynamic testing is impossible.
+func (s *Server) seedMobileDeviceTools() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "mobile_device_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	tools := []string{"mobile_ensure_device", "mobile_shutdown_device"}
+	for _, key := range []string{"worker", "planner", "auto", "pentest", mobilePentestAgentKey} {
+		if err := s.m.pg.AddAgentToToolBinding(key, tools); err != nil {
+			log.Printf("[mobile] binding device lifecycle tools to %s: %v", key, err)
+			return
+		}
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+	log.Printf("[mobile] bound mobile_ensure_device/mobile_shutdown_device to worker/planner/auto/pentest/mobile_pentest")
+}
+
+// seedMobilePentestAgent creates the mobile-pentest custom agent once: prompt, tool
+// bindings, skill visibility, the mobile MCP visibility and the request_mobile_pentest
+// trigger. The handoff tool is also bound to planner and auto so a task strategist (or
+// platform agent) can dispatch mobile work without doing it in its own turn.
+func (s *Server) seedMobilePentestAgent() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	pg := s.m.pg
+	s.seedMobileDeviceTools()
+	// Reconcile an already-seeded database (prompt wording + add_task_hint binding) before
+	// the one-shot seed flag can return: the first live run proved the conversation lane
+	// cannot call report_finding, and the handoff fix must reach existing installs.
+	s.upgradeMobilePentestHandoff()
+	s.upgradeMobilePentestAPI()
+	const flag = "mobile_pentest_agent_seed_v1"
+	if v, _, _ := pg.GetSetting(flag); v == "true" {
+		return
+	}
+	a, err := pg.GetAgentByKey(mobilePentestAgentKey)
+	if err != nil {
+		log.Printf("[mobile] reading the mobile-pentest agent: %v", err)
+		return
+	}
+	if a == nil {
+		a, err = pg.CreateAgent(mobilePentestAgentKey, "Mobile Pentest",
+			"Mobile application pentesting specialist: pulls and reverses APKs/IPAs, drives emulators and real devices through the mobile MCP tools, instruments with frida/objection, and reports confirmed findings. Woken by request_mobile_pentest.")
+		if err != nil {
+			log.Printf("[mobile] creating the mobile-pentest agent: %v", err)
+			return
+		}
+	}
+	if err := pg.SeedPromptIfEmpty(a.ID, agent.MobilePentestDefaultPrompt); err != nil {
+		log.Printf("[mobile] seeding the mobile-pentest prompt: %v", err)
+	}
+	// One handoff per app; several handoffs run concurrently, each with its own device lane.
+	if err := pg.SetAgentTriggerBehavior(mobilePentestAgentKey, "parallel", "none", 5); err != nil {
+		log.Printf("[mobile] setting the mobile-pentest trigger policy: %v", err)
+	}
+	if err := pg.AddAgentToToolBinding(mobilePentestAgentKey, mobilePentestTools); err != nil {
+		log.Printf("[mobile] binding tools to the mobile-pentest agent: %v", err)
+	}
+	for _, key := range []string{"planner", "auto"} {
+		if err := pg.AddAgentToToolBinding(key, []string{"request_mobile_pentest"}); err != nil {
+			log.Printf("[mobile] binding request_mobile_pentest to %s: %v", key, err)
+		}
+	}
+	for _, name := range mobilePentestSkills {
+		if err := pg.ToggleSkillVisibility(a.ID, name, true); err != nil {
+			log.Printf("[mobile] enabling skill %s for the mobile-pentest agent: %v", name, err)
+		}
+	}
+	if servers, err := pg.ListMCP(); err == nil {
+		for _, srv := range servers {
+			if srv.Name == mobileMCPName {
+				if err := pg.ToggleVisibility(a.ID, "mcp", srv.ID, true); err != nil {
+					log.Printf("[mobile] granting the mobile MCP to the mobile-pentest agent: %v", err)
+				}
+			}
+		}
+	} else {
+		log.Printf("[mobile] reading MCP servers for the mobile-pentest agent: %v", err)
+	}
+	// The tool call is the wake-up; re-running this seed after a partial failure must not
+	// duplicate the trigger.
+	s.ensureAgentToolCallTrigger(mobilePentestAgentKey, "request_mobile_pentest", mobilePentestHandoffMessage, true)
+	if err := pg.SetSetting(flag, "true"); err != nil {
+		log.Printf("[mobile] recording the mobile-pentest seed: %v", err)
+		return
+	}
+	log.Printf("[mobile] seeded the mobile-pentest agent (handoff tool request_mobile_pentest)")
+}

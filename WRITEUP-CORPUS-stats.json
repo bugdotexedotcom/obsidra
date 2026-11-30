@@ -1,0 +1,1130 @@
+{
+  "generated": "2026-11-26",
+  "purpose": "Counts for data/writeup-corpus.jsonl (merged public write-up mechanism corpus). Values are corpus counts, not base rates.",
+  "input_files": {
+    "given": {
+      "jsonl": "given-posts.jsonl",
+      "md_companion": "given-posts.md",
+      "jsonl_bytes": 72086,
+      "md_bytes": 60213,
+      "records": 19
+    },
+    "synack": {
+      "jsonl": "synack-corpus.jsonl",
+      "md_companion": "synack-corpus.md",
+      "jsonl_bytes": 262497,
+      "md_bytes": 77968,
+      "records": 70
+    },
+    "vendor": {
+      "jsonl": "vendor-blogs.jsonl",
+      "md_companion": "vendor-blogs.md",
+      "jsonl_bytes": 75898,
+      "md_bytes": 28282,
+      "records": 32
+    }
+  },
+  "totals": {
+    "records": 121,
+    "input_records": 121,
+    "dedupe_removed": 0,
+    "record_count": 121,
+    "unique_source_urls": 103,
+    "unique_domains": 20,
+    "date_range": {
+      "from": "2015-10-08",
+      "to": "2026-11-24"
+    },
+    "confidence": {
+      "inferred": 11,
+      "verified": 110
+    },
+    "date_year_counts": {
+      "2015": 1,
+      "2016": 1,
+      "2017": 1,
+      "2018": 1,
+      "2019": 1,
+      "2020": 2,
+      "2021": 2,
+      "2022": 11,
+      "2023": 9,
+      "2024": 18,
+      "2025": 14,
+      "2026": 60
+    }
+  },
+  "dedupe": {
+    "key": "source_url + '\\u0000' + mechanism, both stripped and casefolded",
+    "collisions": 0,
+    "removed": 0,
+    "collision_detail": [],
+    "note": "No exact url+mechanism collisions across the three corpora. Same-URL coverage split into different mechanism records (4 URLs) is retained and is not a dedupe hit."
+  },
+  "per_corpus": {
+    "given": {
+      "files": [
+        "given-posts.jsonl",
+        "given-posts.md"
+      ],
+      "files_note": "JSONL is the machine record; the MD companion is provenance/analysis and is not merged",
+      "records": 19,
+      "unique_source_urls": 5,
+      "unique_domains": 2,
+      "date_range": {
+        "from": "2026-08-05",
+        "to": "2026-11-24"
+      },
+      "confidence": {
+        "inferred": 5,
+        "verified": 14
+      },
+      "date_year_counts": {
+        "2026": 19
+      }
+    },
+    "synack": {
+      "files": [
+        "synack-corpus.jsonl",
+        "synack-corpus.md"
+      ],
+      "files_note": "JSONL is the machine record; the MD companion is provenance/analysis and is not merged",
+      "records": 70,
+      "unique_source_urls": 70,
+      "unique_domains": 1,
+      "date_range": {
+        "from": "2015-10-08",
+        "to": "2026-11-24"
+      },
+      "confidence": {
+        "verified": 64,
+        "inferred": 6
+      },
+      "date_year_counts": {
+        "2015": 1,
+        "2016": 1,
+        "2017": 1,
+        "2018": 1,
+        "2019": 1,
+        "2020": 2,
+        "2021": 1,
+        "2022": 11,
+        "2023": 9,
+        "2024": 7,
+        "2025": 8,
+        "2026": 27
+      }
+    },
+    "vendor": {
+      "files": [
+        "vendor-blogs.jsonl",
+        "vendor-blogs.md"
+      ],
+      "files_note": "JSONL is the machine record; the MD companion is provenance/analysis and is not merged",
+      "records": 32,
+      "unique_source_urls": 32,
+      "unique_domains": 18,
+      "date_range": {
+        "from": "2021-05-10",
+        "to": "2026-11-10"
+      },
+      "confidence": {
+        "verified": 32
+      },
+      "date_year_counts": {
+        "2021": 1,
+        "2024": 11,
+        "2025": 6,
+        "2026": 14
+      }
+    }
+  },
+  "per_class": {
+    "G01 access control and authorization": {
+      "total": 10,
+      "given": 0,
+      "synack": 5,
+      "vendor": 5,
+      "unique_source_urls": 10,
+      "share_pct": 8.3
+    },
+    "G02 authentication and session": {
+      "total": 13,
+      "given": 1,
+      "synack": 8,
+      "vendor": 4,
+      "unique_source_urls": 13,
+      "share_pct": 10.7
+    },
+    "G03 identity protocols, CSRF and UI redressing": {
+      "total": 6,
+      "given": 0,
+      "synack": 1,
+      "vendor": 5,
+      "unique_source_urls": 6,
+      "share_pct": 5.0
+    },
+    "G04 XSS and client-side sinks": {
+      "total": 19,
+      "given": 5,
+      "synack": 11,
+      "vendor": 3,
+      "unique_source_urls": 14,
+      "share_pct": 15.7
+    },
+    "G05 SQL, NoSQL and ORM injection": {
+      "total": 6,
+      "given": 0,
+      "synack": 4,
+      "vendor": 2,
+      "unique_source_urls": 6,
+      "share_pct": 5.0
+    },
+    "G06 code execution and object injection": {
+      "total": 14,
+      "given": 4,
+      "synack": 9,
+      "vendor": 1,
+      "unique_source_urls": 12,
+      "share_pct": 11.6
+    },
+    "G07 SSRF and outbound request handling": {
+      "total": 5,
+      "given": 0,
+      "synack": 4,
+      "vendor": 1,
+      "unique_source_urls": 5,
+      "share_pct": 4.1
+    },
+    "G08 web cache and HTTP parsing": {
+      "total": 2,
+      "given": 0,
+      "synack": 0,
+      "vendor": 2,
+      "unique_source_urls": 2,
+      "share_pct": 1.7
+    },
+    "G09 file handling and XML parsing": {
+      "total": 5,
+      "given": 0,
+      "synack": 4,
+      "vendor": 1,
+      "unique_source_urls": 5,
+      "share_pct": 4.1
+    },
+    "G10 race conditions and business logic": {
+      "total": 4,
+      "given": 0,
+      "synack": 3,
+      "vendor": 1,
+      "unique_source_urls": 4,
+      "share_pct": 3.3
+    },
+    "G11 information and secret exposure, supply chain": {
+      "total": 6,
+      "given": 0,
+      "synack": 5,
+      "vendor": 1,
+      "unique_source_urls": 6,
+      "share_pct": 5.0
+    },
+    "G12 reconnaissance and surface inventory": {
+      "total": 5,
+      "given": 4,
+      "synack": 1,
+      "vendor": 0,
+      "unique_source_urls": 3,
+      "share_pct": 4.1
+    },
+    "G13 AI and LLM systems": {
+      "total": 8,
+      "given": 1,
+      "synack": 7,
+      "vendor": 0,
+      "unique_source_urls": 8,
+      "share_pct": 6.6
+    },
+    "G14 cyber-physical and client platform": {
+      "total": 5,
+      "given": 0,
+      "synack": 4,
+      "vendor": 1,
+      "unique_source_urls": 5,
+      "share_pct": 4.1
+    },
+    "G15 denial of service and resource exhaustion": {
+      "total": 1,
+      "given": 0,
+      "synack": 1,
+      "vendor": 0,
+      "unique_source_urls": 1,
+      "share_pct": 0.8
+    },
+    "G16 evidence practice, side channels and meta": {
+      "total": 12,
+      "given": 4,
+      "synack": 3,
+      "vendor": 5,
+      "unique_source_urls": 10,
+      "share_pct": 9.9
+    }
+  },
+  "per_mechanism_family": {
+    "MF01 parser or canonicalization differential": {
+      "total": 8,
+      "given": 0,
+      "synack": 4,
+      "vendor": 4,
+      "unique_source_urls": 8,
+      "share_pct": 6.6
+    },
+    "MF02 enforcement-path divergence": {
+      "total": 7,
+      "given": 1,
+      "synack": 2,
+      "vendor": 4,
+      "unique_source_urls": 7,
+      "share_pct": 5.8
+    },
+    "MF03 authorization predicate or identity-claim defect": {
+      "total": 9,
+      "given": 0,
+      "synack": 5,
+      "vendor": 4,
+      "unique_source_urls": 9,
+      "share_pct": 7.4
+    },
+    "MF04 client-side sink or browser-channel trust": {
+      "total": 11,
+      "given": 2,
+      "synack": 7,
+      "vendor": 2,
+      "unique_source_urls": 9,
+      "share_pct": 9.1
+    },
+    "MF05 filter or sanitizer asymmetry": {
+      "total": 7,
+      "given": 3,
+      "synack": 2,
+      "vendor": 2,
+      "unique_source_urls": 5,
+      "share_pct": 5.8
+    },
+    "MF06 query-language injection": {
+      "total": 4,
+      "given": 0,
+      "synack": 2,
+      "vendor": 2,
+      "unique_source_urls": 4,
+      "share_pct": 3.3
+    },
+    "MF07 code, command or template interpretation": {
+      "total": 12,
+      "given": 4,
+      "synack": 7,
+      "vendor": 1,
+      "unique_source_urls": 10,
+      "share_pct": 9.9
+    },
+    "MF08 object-graph merge and deserialization": {
+      "total": 3,
+      "given": 0,
+      "synack": 2,
+      "vendor": 1,
+      "unique_source_urls": 3,
+      "share_pct": 2.5
+    },
+    "MF09 outbound request forgery": {
+      "total": 6,
+      "given": 0,
+      "synack": 5,
+      "vendor": 1,
+      "unique_source_urls": 6,
+      "share_pct": 5.0
+    },
+    "MF10 secret and credential exposure": {
+      "total": 5,
+      "given": 0,
+      "synack": 5,
+      "vendor": 0,
+      "unique_source_urls": 5,
+      "share_pct": 4.1
+    },
+    "MF11 race and check-then-act": {
+      "total": 3,
+      "given": 0,
+      "synack": 2,
+      "vendor": 1,
+      "unique_source_urls": 3,
+      "share_pct": 2.5
+    },
+    "MF12 blind oracle and exfiltration engineering": {
+      "total": 7,
+      "given": 3,
+      "synack": 2,
+      "vendor": 2,
+      "unique_source_urls": 5,
+      "share_pct": 5.8
+    },
+    "MF13 memory corruption": {
+      "total": 2,
+      "given": 0,
+      "synack": 1,
+      "vendor": 1,
+      "unique_source_urls": 2,
+      "share_pct": 1.7
+    },
+    "MF14 supply-chain and signing scope": {
+      "total": 3,
+      "given": 0,
+      "synack": 2,
+      "vendor": 1,
+      "unique_source_urls": 3,
+      "share_pct": 2.5
+    },
+    "MF15 AI or LLM instruction-boundary failure": {
+      "total": 8,
+      "given": 1,
+      "synack": 7,
+      "vendor": 0,
+      "unique_source_urls": 8,
+      "share_pct": 6.6
+    },
+    "MF16 cyber-physical protocol abuse": {
+      "total": 2,
+      "given": 0,
+      "synack": 2,
+      "vendor": 0,
+      "unique_source_urls": 2,
+      "share_pct": 1.7
+    },
+    "MF17 reconnaissance and artifact mining": {
+      "total": 4,
+      "given": 3,
+      "synack": 1,
+      "vendor": 0,
+      "unique_source_urls": 3,
+      "share_pct": 3.3
+    },
+    "MF18 process, triage and news/meta": {
+      "total": 6,
+      "given": 0,
+      "synack": 3,
+      "vendor": 3,
+      "unique_source_urls": 6,
+      "share_pct": 5.0
+    },
+    "MF19 resource exhaustion": {
+      "total": 1,
+      "given": 0,
+      "synack": 1,
+      "vendor": 0,
+      "unique_source_urls": 1,
+      "share_pct": 0.8
+    },
+    "MF20 identity-flow or session abuse": {
+      "total": 5,
+      "given": 1,
+      "synack": 2,
+      "vendor": 2,
+      "unique_source_urls": 5,
+      "share_pct": 4.1
+    },
+    "MF21 missing output encoding at a non-input sink": {
+      "total": 2,
+      "given": 0,
+      "synack": 2,
+      "vendor": 0,
+      "unique_source_urls": 2,
+      "share_pct": 1.7
+    },
+    "MF22 validation-side-effect or error-path execution": {
+      "total": 1,
+      "given": 1,
+      "synack": 0,
+      "vendor": 0,
+      "unique_source_urls": 1,
+      "share_pct": 0.8
+    },
+    "MF23 business-logic invariant": {
+      "total": 2,
+      "given": 0,
+      "synack": 2,
+      "vendor": 0,
+      "unique_source_urls": 2,
+      "share_pct": 1.7
+    },
+    "MF24 client or OS mitigation bypass": {
+      "total": 1,
+      "given": 0,
+      "synack": 1,
+      "vendor": 0,
+      "unique_source_urls": 1,
+      "share_pct": 0.8
+    },
+    "MF25 file-path handling abuse": {
+      "total": 2,
+      "given": 0,
+      "synack": 1,
+      "vendor": 1,
+      "unique_source_urls": 2,
+      "share_pct": 1.7
+    }
+  },
+  "class_assignment": {
+    "given-001": "G12 reconnaissance and surface inventory",
+    "given-002": "G12 reconnaissance and surface inventory",
+    "given-003": "G06 code execution and object injection",
+    "given-004": "G16 evidence practice, side channels and meta",
+    "given-005": "G12 reconnaissance and surface inventory",
+    "given-006": "G06 code execution and object injection",
+    "given-007": "G16 evidence practice, side channels and meta",
+    "given-008": "G16 evidence practice, side channels and meta",
+    "given-009": "G16 evidence practice, side channels and meta",
+    "given-010": "G04 XSS and client-side sinks",
+    "given-011": "G04 XSS and client-side sinks",
+    "given-012": "G04 XSS and client-side sinks",
+    "given-013": "G04 XSS and client-side sinks",
+    "given-014": "G04 XSS and client-side sinks",
+    "given-015": "G12 reconnaissance and surface inventory",
+    "given-016": "G02 authentication and session",
+    "given-017": "G13 AI and LLM systems",
+    "given-018": "G06 code execution and object injection",
+    "given-019": "G06 code execution and object injection",
+    "synack-001": "G03 identity protocols, CSRF and UI redressing",
+    "synack-002": "G14 cyber-physical and client platform",
+    "synack-003": "G10 race conditions and business logic",
+    "synack-004": "G04 XSS and client-side sinks",
+    "synack-005": "G09 file handling and XML parsing",
+    "synack-006": "G09 file handling and XML parsing",
+    "synack-007": "G04 XSS and client-side sinks",
+    "synack-008": "G14 cyber-physical and client platform",
+    "synack-009": "G01 access control and authorization",
+    "synack-010": "G09 file handling and XML parsing",
+    "synack-011": "G11 information and secret exposure, supply chain",
+    "synack-012": "G11 information and secret exposure, supply chain",
+    "synack-013": "G16 evidence practice, side channels and meta",
+    "synack-014": "G05 SQL, NoSQL and ORM injection",
+    "synack-015": "G16 evidence practice, side channels and meta",
+    "synack-016": "G16 evidence practice, side channels and meta",
+    "synack-017": "G02 authentication and session",
+    "synack-018": "G12 reconnaissance and surface inventory",
+    "synack-019": "G02 authentication and session",
+    "synack-020": "G09 file handling and XML parsing",
+    "synack-021": "G06 code execution and object injection",
+    "synack-022": "G02 authentication and session",
+    "synack-023": "G07 SSRF and outbound request handling",
+    "synack-024": "G04 XSS and client-side sinks",
+    "synack-025": "G07 SSRF and outbound request handling",
+    "synack-026": "G11 information and secret exposure, supply chain",
+    "synack-027": "G06 code execution and object injection",
+    "synack-028": "G07 SSRF and outbound request handling",
+    "synack-029": "G05 SQL, NoSQL and ORM injection",
+    "synack-030": "G11 information and secret exposure, supply chain",
+    "synack-031": "G02 authentication and session",
+    "synack-032": "G13 AI and LLM systems",
+    "synack-033": "G13 AI and LLM systems",
+    "synack-034": "G13 AI and LLM systems",
+    "synack-035": "G06 code execution and object injection",
+    "synack-036": "G01 access control and authorization",
+    "synack-037": "G04 XSS and client-side sinks",
+    "synack-038": "G04 XSS and client-side sinks",
+    "synack-039": "G13 AI and LLM systems",
+    "synack-040": "G06 code execution and object injection",
+    "synack-041": "G06 code execution and object injection",
+    "synack-042": "G01 access control and authorization",
+    "synack-043": "G06 code execution and object injection",
+    "synack-044": "G02 authentication and session",
+    "synack-045": "G10 race conditions and business logic",
+    "synack-046": "G11 information and secret exposure, supply chain",
+    "synack-047": "G07 SSRF and outbound request handling",
+    "synack-048": "G04 XSS and client-side sinks",
+    "synack-049": "G01 access control and authorization",
+    "synack-050": "G02 authentication and session",
+    "synack-051": "G05 SQL, NoSQL and ORM injection",
+    "synack-052": "G02 authentication and session",
+    "synack-053": "G14 cyber-physical and client platform",
+    "synack-054": "G13 AI and LLM systems",
+    "synack-055": "G04 XSS and client-side sinks",
+    "synack-056": "G06 code execution and object injection",
+    "synack-057": "G04 XSS and client-side sinks",
+    "synack-058": "G05 SQL, NoSQL and ORM injection",
+    "synack-059": "G13 AI and LLM systems",
+    "synack-060": "G13 AI and LLM systems",
+    "synack-061": "G14 cyber-physical and client platform",
+    "synack-062": "G06 code execution and object injection",
+    "synack-063": "G02 authentication and session",
+    "synack-064": "G15 denial of service and resource exhaustion",
+    "synack-065": "G06 code execution and object injection",
+    "synack-066": "G01 access control and authorization",
+    "synack-067": "G10 race conditions and business logic",
+    "synack-068": "G04 XSS and client-side sinks",
+    "synack-069": "G04 XSS and client-side sinks",
+    "synack-070": "G04 XSS and client-side sinks",
+    "vendor-001": "G08 web cache and HTTP parsing",
+    "vendor-002": "G01 access control and authorization",
+    "vendor-003": "G16 evidence practice, side channels and meta",
+    "vendor-004": "G16 evidence practice, side channels and meta",
+    "vendor-005": "G16 evidence practice, side channels and meta",
+    "vendor-006": "G04 XSS and client-side sinks",
+    "vendor-007": "G03 identity protocols, CSRF and UI redressing",
+    "vendor-008": "G04 XSS and client-side sinks",
+    "vendor-009": "G08 web cache and HTTP parsing",
+    "vendor-010": "G03 identity protocols, CSRF and UI redressing",
+    "vendor-011": "G03 identity protocols, CSRF and UI redressing",
+    "vendor-012": "G03 identity protocols, CSRF and UI redressing",
+    "vendor-013": "G01 access control and authorization",
+    "vendor-014": "G16 evidence practice, side channels and meta",
+    "vendor-015": "G05 SQL, NoSQL and ORM injection",
+    "vendor-016": "G02 authentication and session",
+    "vendor-017": "G02 authentication and session",
+    "vendor-018": "G09 file handling and XML parsing",
+    "vendor-019": "G14 cyber-physical and client platform",
+    "vendor-020": "G02 authentication and session",
+    "vendor-021": "G01 access control and authorization",
+    "vendor-022": "G10 race conditions and business logic",
+    "vendor-023": "G06 code execution and object injection",
+    "vendor-024": "G03 identity protocols, CSRF and UI redressing",
+    "vendor-025": "G07 SSRF and outbound request handling",
+    "vendor-026": "G16 evidence practice, side channels and meta",
+    "vendor-027": "G05 SQL, NoSQL and ORM injection",
+    "vendor-028": "G04 XSS and client-side sinks",
+    "vendor-029": "G01 access control and authorization",
+    "vendor-030": "G01 access control and authorization",
+    "vendor-031": "G11 information and secret exposure, supply chain",
+    "vendor-032": "G02 authentication and session"
+  },
+  "mechanism_assignment": {
+    "given-001": "MF02 enforcement-path divergence",
+    "given-002": "MF17 reconnaissance and artifact mining",
+    "given-003": "MF07 code, command or template interpretation",
+    "given-004": "MF22 validation-side-effect or error-path execution",
+    "given-005": "MF17 reconnaissance and artifact mining",
+    "given-006": "MF07 code, command or template interpretation",
+    "given-007": "MF12 blind oracle and exfiltration engineering",
+    "given-008": "MF12 blind oracle and exfiltration engineering",
+    "given-009": "MF12 blind oracle and exfiltration engineering",
+    "given-010": "MF04 client-side sink or browser-channel trust",
+    "given-011": "MF05 filter or sanitizer asymmetry",
+    "given-012": "MF05 filter or sanitizer asymmetry",
+    "given-013": "MF05 filter or sanitizer asymmetry",
+    "given-014": "MF04 client-side sink or browser-channel trust",
+    "given-015": "MF17 reconnaissance and artifact mining",
+    "given-016": "MF20 identity-flow or session abuse",
+    "given-017": "MF15 AI or LLM instruction-boundary failure",
+    "given-018": "MF07 code, command or template interpretation",
+    "given-019": "MF07 code, command or template interpretation",
+    "synack-001": "MF20 identity-flow or session abuse",
+    "synack-002": "MF24 client or OS mitigation bypass",
+    "synack-003": "MF23 business-logic invariant",
+    "synack-004": "MF21 missing output encoding at a non-input sink",
+    "synack-005": "MF01 parser or canonicalization differential",
+    "synack-006": "MF05 filter or sanitizer asymmetry",
+    "synack-007": "MF09 outbound request forgery",
+    "synack-008": "MF13 memory corruption",
+    "synack-009": "MF02 enforcement-path divergence",
+    "synack-010": "MF25 file-path handling abuse",
+    "synack-011": "MF14 supply-chain and signing scope",
+    "synack-012": "MF10 secret and credential exposure",
+    "synack-013": "MF18 process, triage and news/meta",
+    "synack-014": "MF06 query-language injection",
+    "synack-015": "MF18 process, triage and news/meta",
+    "synack-016": "MF18 process, triage and news/meta",
+    "synack-017": "MF03 authorization predicate or identity-claim defect",
+    "synack-018": "MF17 reconnaissance and artifact mining",
+    "synack-019": "MF10 secret and credential exposure",
+    "synack-020": "MF01 parser or canonicalization differential",
+    "synack-021": "MF07 code, command or template interpretation",
+    "synack-022": "MF10 secret and credential exposure",
+    "synack-023": "MF09 outbound request forgery",
+    "synack-024": "MF01 parser or canonicalization differential",
+    "synack-025": "MF09 outbound request forgery",
+    "synack-026": "MF10 secret and credential exposure",
+    "synack-027": "MF08 object-graph merge and deserialization",
+    "synack-028": "MF09 outbound request forgery",
+    "synack-029": "MF06 query-language injection",
+    "synack-030": "MF14 supply-chain and signing scope",
+    "synack-031": "MF04 client-side sink or browser-channel trust",
+    "synack-032": "MF15 AI or LLM instruction-boundary failure",
+    "synack-033": "MF15 AI or LLM instruction-boundary failure",
+    "synack-034": "MF15 AI or LLM instruction-boundary failure",
+    "synack-035": "MF07 code, command or template interpretation",
+    "synack-036": "MF03 authorization predicate or identity-claim defect",
+    "synack-037": "MF04 client-side sink or browser-channel trust",
+    "synack-038": "MF05 filter or sanitizer asymmetry",
+    "synack-039": "MF15 AI or LLM instruction-boundary failure",
+    "synack-040": "MF07 code, command or template interpretation",
+    "synack-041": "MF07 code, command or template interpretation",
+    "synack-042": "MF03 authorization predicate or identity-claim defect",
+    "synack-043": "MF08 object-graph merge and deserialization",
+    "synack-044": "MF02 enforcement-path divergence",
+    "synack-045": "MF23 business-logic invariant",
+    "synack-046": "MF10 secret and credential exposure",
+    "synack-047": "MF09 outbound request forgery",
+    "synack-048": "MF04 client-side sink or browser-channel trust",
+    "synack-049": "MF03 authorization predicate or identity-claim defect",
+    "synack-050": "MF11 race and check-then-act",
+    "synack-051": "MF12 blind oracle and exfiltration engineering",
+    "synack-052": "MF04 client-side sink or browser-channel trust",
+    "synack-053": "MF16 cyber-physical protocol abuse",
+    "synack-054": "MF15 AI or LLM instruction-boundary failure",
+    "synack-055": "MF04 client-side sink or browser-channel trust",
+    "synack-056": "MF07 code, command or template interpretation",
+    "synack-057": "MF01 parser or canonicalization differential",
+    "synack-058": "MF12 blind oracle and exfiltration engineering",
+    "synack-059": "MF15 AI or LLM instruction-boundary failure",
+    "synack-060": "MF15 AI or LLM instruction-boundary failure",
+    "synack-061": "MF16 cyber-physical protocol abuse",
+    "synack-062": "MF07 code, command or template interpretation",
+    "synack-063": "MF20 identity-flow or session abuse",
+    "synack-064": "MF19 resource exhaustion",
+    "synack-065": "MF07 code, command or template interpretation",
+    "synack-066": "MF03 authorization predicate or identity-claim defect",
+    "synack-067": "MF11 race and check-then-act",
+    "synack-068": "MF21 missing output encoding at a non-input sink",
+    "synack-069": "MF04 client-side sink or browser-channel trust",
+    "synack-070": "MF04 client-side sink or browser-channel trust",
+    "vendor-001": "MF01 parser or canonicalization differential",
+    "vendor-002": "MF01 parser or canonicalization differential",
+    "vendor-003": "MF12 blind oracle and exfiltration engineering",
+    "vendor-004": "MF18 process, triage and news/meta",
+    "vendor-005": "MF18 process, triage and news/meta",
+    "vendor-006": "MF05 filter or sanitizer asymmetry",
+    "vendor-007": "MF04 client-side sink or browser-channel trust",
+    "vendor-008": "MF07 code, command or template interpretation",
+    "vendor-009": "MF01 parser or canonicalization differential",
+    "vendor-010": "MF20 identity-flow or session abuse",
+    "vendor-011": "MF20 identity-flow or session abuse",
+    "vendor-012": "MF01 parser or canonicalization differential",
+    "vendor-013": "MF03 authorization predicate or identity-claim defect",
+    "vendor-014": "MF12 blind oracle and exfiltration engineering",
+    "vendor-015": "MF06 query-language injection",
+    "vendor-016": "MF03 authorization predicate or identity-claim defect",
+    "vendor-017": "MF03 authorization predicate or identity-claim defect",
+    "vendor-018": "MF25 file-path handling abuse",
+    "vendor-019": "MF13 memory corruption",
+    "vendor-020": "MF02 enforcement-path divergence",
+    "vendor-021": "MF02 enforcement-path divergence",
+    "vendor-022": "MF11 race and check-then-act",
+    "vendor-023": "MF08 object-graph merge and deserialization",
+    "vendor-024": "MF04 client-side sink or browser-channel trust",
+    "vendor-025": "MF09 outbound request forgery",
+    "vendor-026": "MF18 process, triage and news/meta",
+    "vendor-027": "MF06 query-language injection",
+    "vendor-028": "MF05 filter or sanitizer asymmetry",
+    "vendor-029": "MF02 enforcement-path divergence",
+    "vendor-030": "MF03 authorization predicate or identity-claim defect",
+    "vendor-031": "MF14 supply-chain and signing scope",
+    "vendor-032": "MF02 enforcement-path divergence"
+  },
+  "near_duplicate_coverage": [
+    {
+      "source_url": "https://www.synack.com/exploits-explained/blind-rce-dns-exfil-door-control-system/",
+      "corpora": [
+        "given",
+        "synack"
+      ],
+      "records": 5,
+      "source_ids": [
+        "synack-blindrce-01-shell-metachar-in-param",
+        "synack-blindrce-02-linear-scaling-timing-proof",
+        "synack-blindrce-03-conditional-os-oracle",
+        "synack-blindrce-04-dns-oob-exfil-via-substitution",
+        "EE-blind-rce-dns-exfil"
+      ]
+    },
+    {
+      "source_url": "https://www.synack.com/exploits-explained/dom-xss-filter-bypass/",
+      "corpora": [
+        "given",
+        "synack"
+      ],
+      "records": 5,
+      "source_ids": [
+        "synack-domxss-01-unvalidated-redirect-getter",
+        "synack-domxss-02-substring-domain-filter-bypass",
+        "synack-domxss-03-scheme-comment-smuggle",
+        "synack-domxss-04-template-literal-call-waf-evasion",
+        "EE-domxss-filter-bypass"
+      ]
+    },
+    {
+      "source_url": "https://www.synack.com/exploits-explained/postmessage-account-takeover-rce/",
+      "corpora": [
+        "given",
+        "synack"
+      ],
+      "records": 6,
+      "source_ids": [
+        "synack-postmsg-01-wildcard-targetorigin-opener-dump",
+        "synack-postmsg-02-wayback-cdx-dead-route-discovery",
+        "synack-postmsg-03-localstorage-token-replay-ato",
+        "synack-postmsg-04-ai-support-mailbox-autoclick",
+        "synack-postmsg-05-admin-diagnostics-ato-to-root",
+        "EE-postmessage-ato-rce"
+      ]
+    },
+    {
+      "source_url": "https://www.synack.com/exploits-explained/common-name-command-unauthenticated-root-mitel-micollab/",
+      "corpora": [
+        "given",
+        "synack"
+      ],
+      "records": 2,
+      "source_ids": [
+        "corroboration-01-cert-cn-injection-rejection",
+        "EE-mitel-cn-command-injection"
+      ]
+    }
+  ],
+  "top20_value": [
+    {
+      "id": "synack-054",
+      "source_id": "EE-bedrock-prompt-injection-s3",
+      "corpus": "synack",
+      "date": "2026-07-15",
+      "class_group": "G13 AI and LLM systems",
+      "mechanism_family": "MF15 AI or LLM instruction-boundary failure",
+      "source_url": "https://www.synack.com/exploits-explained/prompt-injection-cloud-hosted-llm/",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "synack-055",
+      "source_id": "EE-html-injection-ntlm",
+      "corpus": "synack",
+      "date": "2026-07-28",
+      "class_group": "G04 XSS and client-side sinks",
+      "mechanism_family": "MF04 client-side sink or browser-channel trust",
+      "source_url": "https://www.synack.com/exploits-explained/stored-html-injection-domain-account-takeover/",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "given-019",
+      "source_id": "corroboration-01-cert-cn-injection-rejection",
+      "corpus": "given",
+      "date": "2026-08-05",
+      "class_group": "G06 code execution and object injection",
+      "mechanism_family": "MF07 code, command or template interpretation",
+      "source_url": "https://www.synack.com/exploits-explained/common-name-command-unauthenticated-root-mitel-micollab/",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "vendor-013",
+      "source_id": "V13",
+      "corpus": "vendor",
+      "date": "2026-08-25",
+      "class_group": "G01 access control and authorization",
+      "mechanism_family": "MF03 authorization predicate or identity-claim defect",
+      "source_url": "https://blog.trailofbits.com/2026/08/25/state-divergence-enables-unauthorized-access/",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "vendor-016",
+      "source_id": "V16",
+      "corpus": "vendor",
+      "date": "2026-08-26",
+      "class_group": "G02 authentication and session",
+      "mechanism_family": "MF03 authorization predicate or identity-claim defect",
+      "source_url": "https://bishopfox.com/blog/a-guid-is-not-a-credential-unauthenticated-rce-in-veeam-service-provider-console",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "synack-057",
+      "source_id": "EE-email-plus-stored-xss",
+      "corpus": "synack",
+      "date": "2026-08-27",
+      "class_group": "G04 XSS and client-side sinks",
+      "mechanism_family": "MF01 parser or canonicalization differential",
+      "source_url": "https://www.synack.com/exploits-explained/stored-xss-email-fields/",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "synack-058",
+      "source_id": "EE-oracle-decode-oracle",
+      "corpus": "synack",
+      "date": "2026-09-01",
+      "class_group": "G05 SQL, NoSQL and ORM injection",
+      "mechanism_family": "MF12 blind oracle and exfiltration engineering",
+      "source_url": "https://www.synack.com/exploits-explained/turning-blind-error-based-sql-injection-into-exploitable-boolean-one-part-4-oracle/",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "synack-059",
+      "source_id": "EE-ai-intent-filter-describe",
+      "corpus": "synack",
+      "date": "2026-09-08",
+      "class_group": "G13 AI and LLM systems",
+      "mechanism_family": "MF15 AI or LLM instruction-boundary failure",
+      "source_url": "https://www.synack.com/exploits-explained/hidden-database-access-ai-chatbot/",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "vendor-017",
+      "source_id": "V17",
+      "corpus": "vendor",
+      "date": "2026-09-11",
+      "class_group": "G02 authentication and session",
+      "mechanism_family": "MF03 authorization predicate or identity-claim defect",
+      "source_url": "https://bishopfox.com/blog/cve-2026-82329-unauthenticated-administrative-access-in-jfrog-artifactory-via-an-empty-cluster-join-key",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "vendor-012",
+      "source_id": "V12",
+      "corpus": "vendor",
+      "date": "2026-09-21",
+      "class_group": "G03 identity protocols, CSRF and UI redressing",
+      "mechanism_family": "MF01 parser or canonicalization differential",
+      "source_url": "https://blog.trailofbits.com/2026/09/21/saml-a-fractal-of-bad-design/",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "given-006",
+      "source_id": "synack-blindrce-01-shell-metachar-in-param",
+      "corpus": "given",
+      "date": "2026-09-29",
+      "class_group": "G06 code execution and object injection",
+      "mechanism_family": "MF07 code, command or template interpretation",
+      "source_url": "https://www.synack.com/exploits-explained/blind-rce-dns-exfil-door-control-system/",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "vendor-029",
+      "source_id": "V29",
+      "corpus": "vendor",
+      "date": "2026-10-06",
+      "class_group": "G01 access control and authorization",
+      "mechanism_family": "MF02 enforcement-path divergence",
+      "source_url": "https://www.nccgroup.com/research/finding-two-authorization-bypasses-in-etcd-through-a-vulnerability-research-llm-assisted-pipeline/",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "given-015",
+      "source_id": "synack-postmsg-02-wayback-cdx-dead-route-discovery",
+      "corpus": "given",
+      "date": "2026-11-24",
+      "class_group": "G12 reconnaissance and surface inventory",
+      "mechanism_family": "MF17 reconnaissance and artifact mining",
+      "source_url": "https://www.synack.com/exploits-explained/postmessage-account-takeover-rce/",
+      "value_score": 7,
+      "confidence": "verified"
+    },
+    {
+      "id": "vendor-024",
+      "source_id": "V24",
+      "corpus": "vendor",
+      "date": "2025-04-17",
+      "class_group": "G03 identity protocols, CSRF and UI redressing",
+      "mechanism_family": "MF04 client-side sink or browser-channel trust",
+      "source_url": "https://blog.includesecurity.com/2025/04/cross-site-websocket-hijacking-exploitation-in-2025/",
+      "value_score": 6,
+      "confidence": "verified"
+    },
+    {
+      "id": "vendor-027",
+      "source_id": "V27",
+      "corpus": "vendor",
+      "date": "2025-07-21",
+      "class_group": "G05 SQL, NoSQL and ORM injection",
+      "mechanism_family": "MF06 query-language injection",
+      "source_url": "https://www.slcyber.io/research/a-novel-technique-for-sql-injection-in-pdos-prepared-statements",
+      "value_score": 6,
+      "confidence": "verified"
+    },
+    {
+      "id": "vendor-014",
+      "source_id": "V14",
+      "corpus": "vendor",
+      "date": "2025-09-26",
+      "class_group": "G16 evidence practice, side channels and meta",
+      "mechanism_family": "MF12 blind oracle and exfiltration engineering",
+      "source_url": "https://googleprojectzero.blogspot.com/2025/09/pointer-leaks-through-pointer-keyed.html",
+      "value_score": 6,
+      "confidence": "verified"
+    },
+    {
+      "id": "vendor-025",
+      "source_id": "V25",
+      "corpus": "vendor",
+      "date": "2026-03-03",
+      "class_group": "G07 SSRF and outbound request handling",
+      "mechanism_family": "MF09 outbound request forgery",
+      "source_url": "https://projectdiscovery.io/blog/how-neo-found-an-ssrf-vulnerability-in-faraday-and-why-it-matters-for-every-team-that-ships-code",
+      "value_score": 6,
+      "confidence": "verified"
+    },
+    {
+      "id": "synack-046",
+      "source_id": "EE-open-tftpboot-firmware",
+      "corpus": "synack",
+      "date": "2026-04-09",
+      "class_group": "G11 information and secret exposure, supply chain",
+      "mechanism_family": "MF10 secret and credential exposure",
+      "source_url": "https://www.synack.com/exploits-explained/when-the-boot-files-talk-how-an-open-tftp-directory-handed-attackers-the-keys-to-the-kingdom/",
+      "value_score": 6,
+      "confidence": "verified"
+    },
+    {
+      "id": "synack-047",
+      "source_id": "EE-microservices-trust",
+      "corpus": "synack",
+      "date": "2026-04-24",
+      "class_group": "G07 SSRF and outbound request handling",
+      "mechanism_family": "MF09 outbound request forgery",
+      "source_url": "https://www.synack.com/exploits-explained/microservices-attack-vectors-in-modern-web-applications/",
+      "value_score": 6,
+      "confidence": "verified"
+    },
+    {
+      "id": "synack-061",
+      "source_id": "EE-ai-agent-canuds-seedkey",
+      "corpus": "synack",
+      "date": "2026-09-22",
+      "class_group": "G14 cyber-physical and client platform",
+      "mechanism_family": "MF16 cyber-physical protocol abuse",
+      "source_url": "https://www.synack.com/exploits-explained/ai-agent-can-uds-mcp-automotive-pentesting/",
+      "value_score": 6,
+      "confidence": "verified"
+    }
+  ],
+  "value_rubric": {
+    "points": {
+      "confidence_verified": 2,
+      "date_2025_or_later": 1,
+      "date_2026_07_or_later": 1,
+      "artifact_present_payloads_or_test": 1,
+      "chain_len_ge_3": 1,
+      "family_recurrence_ge_4": 1
+    },
+    "max": 7,
+    "excluded": "mechanism family MF18 (process, triage, news and meta) records are not exploit mechanisms and are excluded from the top 20",
+    "tie_break": "later date first, then id",
+    "diversity_cap": "at most two records per class group and one record per source URL in the published top 20"
+  },
+  "evidence_patterns": {
+    "given": {
+      "records": 19,
+      "verified": 14,
+      "inferred": 5,
+      "payloads_nonempty": 16,
+      "test_nonempty": 0,
+      "any_artifact": 16,
+      "chain_ge2": 19,
+      "chain_ge4": 16,
+      "chain_mean": 4.11,
+      "fp_traps_present": 19,
+      "decision_rules_present": 19,
+      "transfer_conditions_present": 19,
+      "novelty": {}
+    },
+    "synack": {
+      "records": 70,
+      "verified": 64,
+      "inferred": 6,
+      "payloads_nonempty": 66,
+      "test_nonempty": 0,
+      "any_artifact": 66,
+      "chain_ge2": 69,
+      "chain_ge4": 66,
+      "chain_mean": 5.06,
+      "fp_traps_present": 70,
+      "decision_rules_present": 70,
+      "transfer_conditions_present": 70,
+      "novelty": {}
+    },
+    "vendor": {
+      "records": 32,
+      "verified": 32,
+      "inferred": 0,
+      "payloads_nonempty": 0,
+      "test_nonempty": 32,
+      "any_artifact": 32,
+      "chain_ge2": 32,
+      "chain_ge4": 32,
+      "chain_mean": 4.25,
+      "fp_traps_present": 32,
+      "decision_rules_present": 32,
+      "transfer_conditions_present": 32,
+      "novelty": {
+        "applied": 11,
+        "new": 14,
+        "classic": 7
+      }
+    },
+    "keywords": {
+      "video": 4,
+      "screenshot": 14,
+      "verbatim": 27,
+      "request_or_payload": 75,
+      "timing": 11,
+      "dns_or_oob": 15,
+      "cve_or_advisory": 19,
+      "source_code": 12
+    }
+  },
+  "new_since_2024": {
+    "since_2024": 92,
+    "since_2025": 74,
+    "year_counts": {
+      "2015": 1,
+      "2016": 1,
+      "2017": 1,
+      "2018": 1,
+      "2019": 1,
+      "2020": 2,
+      "2021": 2,
+      "2022": 11,
+      "2023": 9,
+      "2024": 18,
+      "2025": 14,
+      "2026": 60
+    },
+    "family_since_2024": {
+      "MF01 parser or canonicalization differential": 5,
+      "MF02 enforcement-path divergence": 6,
+      "MF03 authorization predicate or identity-claim defect": 7,
+      "MF04 client-side sink or browser-channel trust": 11,
+      "MF05 filter or sanitizer asymmetry": 6,
+      "MF06 query-language injection": 3,
+      "MF07 code, command or template interpretation": 11,
+      "MF08 object-graph merge and deserialization": 2,
+      "MF09 outbound request forgery": 2,
+      "MF10 secret and credential exposure": 1,
+      "MF11 race and check-then-act": 3,
+      "MF12 blind oracle and exfiltration engineering": 7,
+      "MF13 memory corruption": 1,
+      "MF14 supply-chain and signing scope": 2,
+      "MF15 AI or LLM instruction-boundary failure": 8,
+      "MF16 cyber-physical protocol abuse": 2,
+      "MF17 reconnaissance and artifact mining": 3,
+      "MF18 process, triage and news/meta": 3,
+      "MF19 resource exhaustion": 1,
+      "MF20 identity-flow or session abuse": 4,
+      "MF21 missing output encoding at a non-input sink": 1,
+      "MF22 validation-side-effect or error-path execution": 1,
+      "MF23 business-logic invariant": 1,
+      "MF25 file-path handling abuse": 1
+    },
+    "ai_llm_since_2024": 8,
+    "ai_llm_total": 8,
+    "vendor_novelty": {
+      "applied": 11,
+      "new": 14,
+      "classic": 7
+    }
+  },
+  "mixed_version_note": "The corpus merges records extracted by different passes; field sets differ (given: payloads/impact/notes; synack: vuln_class/class_group/mechanism_families/site_title; vendor: test/novelty). The JSONL normalizes them to one schema with null/[] where a source corpus lacked the field.",
+  "date_precision_note": "V07 (2024-12), V28 (2026-11) and V32 (2025-04) are month-level dates; comparisons use the string prefix."
+}

@@ -1,0 +1,165 @@
+# syntax=docker/dockerfile:1
+#
+# Toolchain build stage. The skills library teaches the standard recon/probe
+# toolkit (ffuf, httpx, subfinder, katana, naabu, dnsx, interactsh, gau, ...);
+# this stage builds those binaries (plus nuclei/sqlmap for ad-hoc manual use)
+# so the toolkit the agents may invoke is present in the shipped image. The
+# skills themselves teach agent-driven probing, not scanner-driven hunts. Versions are resolved by `go install
+# ...@latest` at build time and recorded in /usr/local/share/obsidra-tools.txt
+# for auditability (exact module versions via `go version -m`).
+# golang:1.27-bookworm, pinned by digest so a retagged base cannot change the build
+FROM golang@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS toolbuild
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      libpcap-dev git make gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+# One go install per tool: a single multi-module invocation fails opaquely;
+# separate installs isolate failures and each tool builds in its own context.
+RUN mkdir -p /out \
+    && for m in \
+      github.com/ffuf/ffuf/v2@latest \
+      github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest \
+      github.com/projectdiscovery/httpx/cmd/httpx@latest \
+      github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest \
+      github.com/projectdiscovery/naabu/v2/cmd/naabu@latest \
+      github.com/projectdiscovery/katana/cmd/katana@latest \
+      github.com/projectdiscovery/dnsx/cmd/dnsx@latest \
+      github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest \
+      github.com/projectdiscovery/alterx/cmd/alterx@latest \
+      github.com/owasp-amass/amass/v4/cmd/amass@latest \
+      github.com/lc/gau/v2/cmd/gau@latest \
+      github.com/d3mondev/puredns/v2@latest \
+      github.com/tomnomnom/waybackurls@latest \
+      github.com/tomnomnom/unfurl@latest \
+      github.com/tomnomnom/gf@latest \
+      github.com/tomnomnom/qsreplace@latest \
+      github.com/tomnomnom/anew@latest \
+      github.com/jaeles-project/gospider@latest; \
+    do echo "[tools] installing $m"; GOBIN=/out go install "$m" \
+      || { echo "FAILED: $m" >&2; exit 1; }; done
+# masscan builds from source (no Go module); naabu and masscan both need libpcap.
+RUN git clone --depth 1 https://github.com/robertdavidgraham/masscan /masscan \
+    && make -C /masscan -j4 \
+    && cp /masscan/bin/masscan /out/masscan
+RUN cd /out && { for b in *; do [ -x "$b" ] || continue; echo "== $b"; go version -m "$b" | sed -n '1,4p'; done; } > /out/obsidra-tools.txt
+
+# Runtime image (no compilation inside the image): only common tools are installed, plus a **prebuilt Linux single binary**.
+# python:3.12-slim-bookworm, pinned by digest for the same reason
+FROM python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
+ARG TARGETARCH
+# Common tools: ripgrep / curl / vim, plus a set of recon staples (add or remove as needed).
+# Node is installed from NodeSource as 20.x: bookworm's apt nodejs is 18, and Playwright requires >=20.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates ripgrep curl wget vim git jq unzip \
+      dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
+      libpcap0.8 sqlmap \
+    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && rm -rf /var/lib/apt/lists/*
+# Preinstall Playwright MCP and CLI (globally) so runtime no longer downloads them via npx.
+# All three packages are pinned to exact versions so the browser runtime is reproducible across builds.
+# @playwright/mcp: the browser MCP is just `npx @playwright/mcp` (already installed globally, no npx download needed).
+# @playwright/cli: provides playwright-cli; --help is run afterwards to verify it is executable.
+# Then install playwright (browser management); --with-deps provisions chromium and its system dependencies,
+# so the container's MCP/CLI works on first start without downloading a browser.
+RUN npm install -g @playwright/mcp@0.0.83 @playwright/cli@0.1.24 playwright@1.64.0-alpha-1790635538000 \
+    && playwright-cli --help \
+    && playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
+# The MCP server defaults to /opt/google/chrome/chrome. Point that stable path at
+# the Playwright revision installed above so upgrades never require a DB edit.
+RUN mkdir -p /opt/google/chrome \
+    && CHROME_BIN="$(find /root/.cache/ms-playwright -type f -path '*/chrome-linux*/chrome' | head -n 1)" \
+    && test -x "$CHROME_BIN" \
+    && ln -s "$CHROME_BIN" /opt/google/chrome/chrome
+# Docker CLI for Obscura's per-lease browser containers. The daemon socket is
+# mounted by docker-compose; only the client binary lives in this image.
+ARG DOCKER_CLI_VERSION=29.10.0
+RUN set -eux; \
+    case "${TARGETARCH:-arm64}" in \
+      amd64) docker_arch=x86_64 ;; \
+      arm64) docker_arch=aarch64 ;; \
+      *) echo "unsupported TARGETARCH ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    curl -fsSL "https://download.docker.com/linux/static/stable/${docker_arch}/docker-${DOCKER_CLI_VERSION}.tgz" -o /tmp/docker.tgz; \
+    tar -xzf /tmp/docker.tgz -C /tmp; \
+    install -m 0755 /tmp/docker/docker /usr/local/bin/docker; \
+    rm -rf /tmp/docker /tmp/docker.tgz; \
+    docker --version
+
+# Mobile app analysis for APK/IPA recon: Debian ships apktool/aapt/JRE; jadx is
+# pinned from its release because bookworm does not package it. androguard is
+# installed with the Python tooling below.
+ARG JADX_VERSION=1.5.5
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      default-jre-headless apktool aapt binutils \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -fsSL "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip" -o /tmp/jadx.zip \
+    && unzip -q /tmp/jadx.zip -d /opt/jadx \
+    && rm /tmp/jadx.zip \
+    && chmod +x /opt/jadx/bin/jadx \
+    && ln -s /opt/jadx/bin/jadx /usr/local/bin/jadx \
+    && apktool --version \
+    && jadx --version
+
+# The recon/attack toolchain built in the toolbuild stage, with its manifest.
+COPY --from=toolbuild /out/ /usr/local/bin/
+RUN mkdir -p /usr/local/share && mv /usr/local/bin/obsidra-tools.txt /usr/local/share/ \
+    && pip3 install --no-cache-dir --break-system-packages arjun androguard
+
+# Mobile reversing + pentesting. adb drives the host's adb server through
+# ADB_SERVER_SOCKET (docker-compose sets it container-wide for emulators and USB
+# devices); apksigner/zipalign complete the APK repack path; frida-tools/objection
+# provide runtime hooks and TLS-unpinning for authorized test builds; mobile-mcp is
+# the device-automation MCP server the android-pentesting skill unlocks on demand.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      adb apksigner zipalign \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir --break-system-packages frida-tools objection \
+    && npm install -g @mobilenext/mobile-mcp@1.0.20 \
+    && adb version | head -1 \
+    && mcp-server-mobile --version
+
+# apktool 3 (aapt2-era resource decoding). Debian bookworm ships 2.7, which fails on
+# Android 14+ resource tables; 3.0.2 decodes current APKs in aapt2-less mode.
+ARG APKTOOL_VERSION=3.0.2
+RUN mkdir -p /opt/apktool \
+    && curl -fsSL "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar" -o /opt/apktool/apktool.jar \
+    && printf '#!/bin/sh\nexec java -jar /opt/apktool/apktool.jar "$@"\n' > /usr/local/bin/apktool \
+    && chmod +x /usr/local/bin/apktool \
+    && apktool --version
+
+# Assessment traffic identity: agent bash commands run inside this container, so bare
+# curl/wget/python HTTP must not advertise the tooling (curl/7.88.1, python-requests)
+# on a target. The wrappers pick a common browser identity from the shared pool; an
+# explicit UA or the per-run OBSIDRA_USER_AGENT (exported by the agent) still wins.
+COPY docker/ua/curl /usr/local/bin/curl
+COPY docker/ua/wget /usr/local/bin/wget
+COPY docker/ua/user-agents.txt /etc/obsidra/user-agents.txt
+COPY docker/ua/sitecustomize.py /tmp/ua-sitecustomize.py
+RUN chmod +x /usr/local/bin/curl /usr/local/bin/wget \
+    && SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')" \
+    && cp /tmp/ua-sitecustomize.py "$SITE_PACKAGES/sitecustomize.py" \
+    && rm -f /tmp/ua-sitecustomize.py \
+    && printf '\n# Assessment traffic defaults to a common browser identity (docker/ua/curl).\nuser_agent = Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\n' >> /etc/wgetrc
+
+WORKDIR /app
+# Prebuilt binary for the matching architecture (dist/amd64/obsidra or dist/arm64/obsidra)
+COPY dist/${TARGETARCH}/obsidra /app/obsidra
+# Supervisor start script: after the process exits it decides from the exit code whether to restart it.
+# It also forwards SIGTERM to obsidra -- docker stop only signals PID 1,
+# and without forwarding obsidra never receives it, cannot shut down gracefully, and is hard-killed by SIGKILL after 10 seconds.
+COPY start.sh /app/start.sh
+RUN chmod +x /app/obsidra /app/start.sh
+COPY skills/ /app/skills/
+# Bundled high-signal wordlists for ffuf/subdomain recon; the worker guidance names
+# these paths so content discovery works out of the box.
+COPY wordlists/ /opt/wordlists/
+# data/ (SQLite + jwt.key) persistence point
+VOLUME ["/app/data"]
+# 8788 is the capture proxy: internal only. Exposing it makes host port-forwarders
+# (OrbStack, etc.) route the container domain to the proxy instead of the console.
+# 53 is the optional out-of-band DNS collaborator (OBSIDRA_OOB_DNS_ADDR or the oob
+# settings page); it only listens when configured, EXPOSE is advertisement not binding.
+EXPOSE 8787 53/udp 53/tcp
+ENTRYPOINT ["/app/start.sh"]
+CMD ["-addr", ":8787", "-proxy", ":8788"]

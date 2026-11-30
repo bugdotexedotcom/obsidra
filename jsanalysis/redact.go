@@ -1,0 +1,127 @@
+package jsanalysis
+
+import (
+	"net/url"
+	"regexp"
+	"strings"
+)
+
+// Resolution 3 of the design draws a hard line for extracted data: public output
+// carries KIND, SOURCE, LINE and a FINGERPRINT of a secret, never the value.
+// The scanner honoured that for its own findings, but the candidate list did not:
+// an endpoint like /v1/session?api_key=sk_live_... or a literal
+// {data:{password:"..."}} was emitted verbatim, so the raw value reached the
+// js_pipeline tool result, the persisted analysis record, the recon observations
+// and any asset promoted from it.
+//
+// Candidates keep their shape (the endpoint is still useful evidence); only the
+// secret-bearing VALUES are replaced, and the caller is told how many were.
+
+// redactedPlaceholder marks a value that was removed from a public surface.
+const redactedPlaceholder = "[redacted]"
+
+// sensitiveParamName reports whether a query-parameter or object key names a
+// credential. Matching is deliberately broad: a false positive costs one redacted
+// value, a false negative leaks a credential.
+func sensitiveParamName(name string) bool {
+	normalised := strings.ToLower(strings.TrimSpace(name))
+	normalised = strings.NewReplacer("-", "_", ".", "_").Replace(normalised)
+	switch normalised {
+	case "api_key", "apikey", "secret", "token", "password", "passwd", "pwd",
+		"access_token", "refresh_token", "id_token", "auth", "authorization",
+		"client_secret", "private_key", "session_key", "sessionid", "session_id",
+		"x_api_key", "key", "sig", "signature":
+		return true
+	}
+	return strings.HasSuffix(normalised, "_key") ||
+		strings.HasSuffix(normalised, "_secret") ||
+		strings.HasSuffix(normalised, "_token") ||
+		strings.HasSuffix(normalised, "_password")
+}
+
+// secretValuePatterns are the unambiguous token shapes: a value matching one of
+// these is redacted even under an innocuous parameter name.
+var secretValuePatterns = []*regexp.Regexp{
+	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
+	regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{36,255}\b`),
+	regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
+	regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,250}\b`),
+	regexp.MustCompile(`\bSG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{16,}\b`),
+	regexp.MustCompile(`\b[sr]k_live_[0-9a-zA-Z]{16,}\b`),
+	regexp.MustCompile(`\beyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\b`),
+	regexp.MustCompile(`-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----`),
+}
+
+// valueLooksSecret reports whether a value matches an unambiguous token shape.
+func valueLooksSecret(value string) bool {
+	for _, pattern := range secretValuePatterns {
+		if pattern.MatchString(value) {
+			return true
+		}
+	}
+	return false
+}
+
+// redactCandidateURL replaces credential-bearing query values in one candidate
+// URL and reports how many were removed. The URL is returned unchanged when it
+// carries nothing secret, so ordinary endpoints keep their exact shape.
+func redactCandidateURL(raw string) (string, int) {
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.RawQuery == "" {
+		return raw, 0
+	}
+	query := parsed.Query()
+	redacted := 0
+	for name, values := range query {
+		for index, value := range values {
+			if !sensitiveParamName(name) && !valueLooksSecret(value) {
+				continue
+			}
+			values[index] = redactedPlaceholder
+			redacted++
+		}
+		query[name] = values
+	}
+	if redacted == 0 {
+		return raw, 0
+	}
+	parsed.RawQuery = query.Encode()
+	return parsed.String(), redacted
+}
+
+// redactCandidateParams replaces credential-bearing values in a candidate's
+// recovered parameter list and reports how many were removed.
+//
+// A recovered parameter is a {"name": ..., "value": ...} entry, not a map keyed by
+// the parameter name, so the sensitivity test is on the entry's NAME field - the
+// first version of this looked at the map keys, matched "name"/"value" against
+// nothing, and let a password literal through.
+func redactCandidateParams(params []map[string]any) ([]map[string]any, int) {
+	if len(params) == 0 {
+		return params, 0
+	}
+	out := make([]map[string]any, len(params))
+	redacted := 0
+	for i, param := range params {
+		clone := make(map[string]any, len(param))
+		name, _ := param["name"].(string)
+		for key, value := range param {
+			text, isText := value.(string)
+			// A {"name","value"} entry: judge the value by the parameter name.
+			if key == "value" && isText && (sensitiveParamName(name) || valueLooksSecret(text)) {
+				clone[key] = redactedPlaceholder
+				redacted++
+				continue
+			}
+			// Any other shape: judge by the map key.
+			if isText && key != "name" && (sensitiveParamName(key) || valueLooksSecret(text)) {
+				clone[key] = redactedPlaceholder
+				redacted++
+				continue
+			}
+			clone[key] = value
+		}
+		out[i] = clone
+	}
+	return out, redacted
+}

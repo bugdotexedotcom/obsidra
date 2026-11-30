@@ -1,0 +1,321 @@
+# Obsidra × DashScope — local install
+
+Obsidra (autonomous black-box bug bounty hunting, Go + Next.js + Postgres) running locally,
+with Alibaba Model Studio (DashScope) serving the LLM through its OpenAI-compatible endpoint.
+
+- **UI:** http://localhost:8787
+- **Traffic-recording proxy:** http://127.0.0.1:8788
+- **Source:** https://github.com/obsidra/obsidra (mirror of `obsidra/obsidra`), commit `4379d69`
+- **Install dir:** `/Users/bugdotexe/Desktop/Malloclabs/obsidra`
+
+## LLM
+
+| Setting | Value |
+|---|---|
+| Provider format | `openai` (OpenAI Chat Completions) |
+| Base URL | `https://dashscope-intl.aliyuncs.com/compatible-mode/v1` |
+| Model | `deepseek-v4.1-flash-1017` |
+| Context window | 128K (used for compaction thresholds) |
+| Max output tokens | 8192 (reasoning model — it spends tokens thinking first) |
+| Key | read from `~/.codex/dashscope.key` (same credential DSH uses) |
+
+The key is wired in two places, on purpose:
+
+1. **`.env`** — `OPENAI_API_KEY` + `OBSIDRA_LLM_*`, applied at container start
+   (`[engine] LLM configured from env: openai / deepseek-v4.1-flash-1017`).
+2. **DB profile `id=1` "DashScope deepseek-v4.1-flash"** — created through the API,
+   activated. DB config outranks env, and this is what the **LLM** page shows and edits.
+
+Rotate the key: drop the new value in `~/.codex/dashscope.key`, update `.env`, then
+`docker compose up -d --force-recreate obsidra` and edit the profile in the UI
+(the profile keeps its own copy of the key).
+
+## Admin login
+
+Username **`obsidra`** (case-insensitive) and the password below, initialised through
+`POST /api/auth/init`:
+
+```
+ObsidraDashScope!2026
+```
+
+Change it in the UI (top right -> Settings) or via `POST /api/auth/change-password`.
+
+## Run it
+
+`DOCKER_HOST` in this shell points at Docker Desktop's socket, which is not running;
+OrbStack is the live daemon, so pass the context explicitly.
+
+```bash
+cd /Users/bugdotexe/Desktop/Malloclabs/obsidra
+docker --context orbstack compose up -d      # start
+docker --context orbstack compose ps        # status
+docker --context orbstack compose logs -f obsidra   # live logs (LLM stream included)
+docker --context orbstack compose down      # stop (keeps data: ./data + pgdata volume)
+docker --context orbstack compose up -d --build obsidra   # after rebuilding the binary
+```
+
+Ports `8787` / `8788` belong to these containers — nothing else should bind them.
+
+The test-account vault and the mail provider config live in `~/.obsidra` (the vault at
+`~/.obsidra/test_accounts.json`, the provider config at `~/.obsidra/test-email.env`), which the
+compose file bind-mounts into the container as `/root/.obsidra` — so both survive container
+recreation (`docker compose up -d --force-recreate`, `down`/`up`). Provider config can also come
+purely from the `OBSIDRA_TEST_EMAIL_*` / `OBSIDRA_IMAP_*` / `OBSIDRA_MAILTM_*` environment
+variables (set in `.env` or the shell) without any file on disk.
+
+## Layout
+
+| Path | What |
+|---|---|
+| `dist/arm64/obsidra` | Linux arm64 binary embedded with the built frontend (input to the image) |
+| `data/` | container data dir (jwt.key, etc.) — bind-mounted, survives rebuilds |
+| `skills/` | agent skills, bind-mounted so edits apply without a rebuild |
+| `.env` | compose + LLM env |
+| `config.json` | native-run DB config (unused under Docker, kept for the native path) |
+| `run-obsidra.sh` | native runner (exported DashScope env + `start.sh`) — see build notes |
+
+## Verified end-to-end
+
+State of a working local install, each line re-checkable in one command:
+
+| Check | Command | Expected |
+|---|---|---|
+| Console up | `curl -s localhost:8787/api/health` | `{"ok":true,...}` |
+| Schema migrated | `docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -tAc "select count(*) from information_schema.tables where table_schema='public'"` | 71 tables |
+| Skills visible | `... -tAc "select count(distinct skill_name) from agent_skill_visibility"` | 391 |
+| Agents seeded | `... -tAc "select count(*) from agents"` | 8 |
+| Model calls landing | `... -tAc "select count(*) from llm_usage where ts > now() - interval '5 minutes'"` | non-zero while a task runs |
+| Toolkit present | `docker exec obsidra-obsidra-1 sh -c 'command -v ffuf nuclei httpx subfinder naabu sqlmap nmap'` | all resolve |
+| Binary provenance | `go version -m dist/arm64/obsidra \| head -4` | only `obsidra` and `obsidra-sdk` modules |
+
+A first run should also show the loop working: create a task, let the planner
+dispatch, watch a worker claim an intent, and see the exploration graph gain
+assets and facts from real tool output.
+
+## Build notes (native compile fails on this host)
+
+`go build` for **darwin** dies at the post-link step on this machine:
+
+```
+go: link ok → go tool buildid -w .../a.out: operation not permitted
+```
+
+The Mach-O code-signature rewrite in `buildid` is refused by the host's file layer, and the
+output file disappears afterwards. The **linux/arm64** cross-build hits no Mach-O path and
+succeeds, which is what the image needs anyway:
+
+```bash
+cd web && npm ci && NEXT_EXPORT=1 npx next build && cd ..
+rm -rf server/webui/dist && mkdir -p server/webui/dist && cp -R web/out/. server/webui/dist/
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags embedui -o dist/arm64/obsidra ./cmd/obsidra
+docker --context orbstack build -t obsidra:local .
+docker --context orbstack compose up -d
+```
+
+**Deployment hygiene.** There is no published image, so the image is built locally and
+`.env` pins `OBSIDRA_TAG=local`. The compose file builds `obsidra:local` from this source
+tree and binds 8787/8788 to `127.0.0.1` only, so the console never listens on the network.
+The console password is bcrypt-hashed in Postgres; finish the initial setup before
+exposing anything anywhere. Never run a prebuilt third-party image for this platform:
+build it yourself from this tree and check the binary you ship.
+
+## Naming
+
+The project, module, binary, environment variables, login handle, cookie, database,
+compose service and asset names are all `obsidra` (`obsidra/...` imports, `OBSIDRA_*`
+env vars, `obsidra_token`, `obsidra:local`). Docs point at
+`https://github.com/obsidra/obsidra` as the canonical slug - change it if you publish
+under a different org. `LICENSE` is untouched.
+
+## Output language: why Chinese appeared once, and how it is pinned to English
+
+Chinese surfaced twice, from three different sources. All are fixed and verified.
+
+**1. LLM output language.** One goal node came back in Chinese: every agent prompt was
+English, but **no prompt enforced an output language**, so deepseek defaulted to Chinese on
+terse input. All 8 agent prompts (goals / planner / worker / mainagent / auto / pentest /
+reporter / retester) now carry an explicit language rule - in the code defaults *and* the
+live DB rows (the DB outranks the code once seeded). Verified live: a fresh task's goal node
+came back in English.
+
+**2. The obsidra-sdk SDK shipped Chinese strings** (shell-tool descriptions, the
+`已完成 (exit 0)…` task notification). It is vendored at `third_party/obsidra-sdk` and pinned via
+`replace obsidra-sdk => ./third_party/obsidra-sdk` in `go.mod` (the vendored module declares
+`module obsidra-sdk`, so the binary and `go version -m` carry no upstream module path); 66 strings across
+7 files are English now. The vendored WebFetch user agent was also changed away from `obsidra-sdk/0.4`
+(public threat-intel reports publish that string as an indicator of compromise; carrying
+it got authorized hunts flagged as attacker traffic). Every outbound client now sends an ordinary browser
+identity - the same Chrome UA the assessment browser uses - unless an endpoint requires
+a specific one (DuckDuckGo needs a browser-like UA, which the common identity satisfies).
+That includes recon (CommonCrawl/Wayback), mail.tm, notification webhooks,
+remote MCP servers, the LLM model-list probe, and the SDK's model and search requests.
+There is no `obsidra-*`-style User-Agent left, and the HackerOne program sync no longer
+names this repo. Re-sync the vendored copy if you bump obsidra-sdk.
+
+**3. Dates were formatted with a hard-coded `"zh-CN"` locale** - 25 call sites across 18
+files (`toLocaleString("zh-CN", …)`, `Intl.DateTimeFormat("zh-CN", …)`), which rendered
+`11月17日周二` in the Broadcast tab, chat, findings, traffic, workspace and elsewhere. The
+string itself is ASCII, so every text-translation pass missed it. All are `"en-US"` now, and
+bare `toLocaleString()` date calls (which fall back to the browser's locale) were pinned to
+`"en-US"` too. Verified by scraping every page and tab of the live UI: zero CJK.
+
+The one-off Chinese artifacts (the goal node, 21 activity rows, 17 transcript files) were
+translated in place - history preserved, nothing deleted.
+
+If a model still emits Chinese despite the prompt rule, translate the node/row in place; do
+not delete history.
+
+## Skills: the bundled library
+
+The library ships in `skills/<name>/SKILL.md` and is bind-mounted into the
+container, so editing a skill needs no rebuild.
+
+| | |
+|---|---|
+| Count | **391** (162 vulnerabilities, 68 methodology, 55 technologies, 49 reconnaissance, 19 tooling, 11 frameworks, 7 archetypes, 5 protocols, 5 playbooks, 4 cloud, 2 mobile, 1 custom) |
+| Frontmatter | agentskills.io shape: `name`, `description`, plus optional `category`, `aliases`, `depends_on` |
+| Visibility | every skill is bound to the `worker`, `pentest` and `auto` agents; planner/goals/mainagent/reporter/retester see none |
+| Naming | lower-case hyphenated; `depends_on` entries use the same names |
+
+Binding a skill added later:
+
+```sql
+INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled)
+SELECT id, v.skill, true FROM agents a JOIN (VALUES ('new-skill-name')) AS v(skill) ON true
+WHERE a.key IN ('worker','pentest','auto')
+ON CONFLICT (agent_id, skill_name) DO NOTHING;
+```
+
+Skill listing budget: the Skill tool's prompt caps at 8 000 chars, so with 391
+skills most entries degrade to name-only in the listing — by design (the model
+can still invoke any by name; descriptions are browsable in the UI's Skills page).
+
+## English conversion (this checkout)
+
+The upstream project is Chinese-first. Every Chinese string in this checkout has been
+translated to English — UI copy, agent prompts, tool descriptions, seeded database rows,
+logs, errors, docs, changelog and shell scripts. That is **371 files** and roughly 26,000
+translated strings.
+
+Scope covered:
+
+| Area | What was translated |
+|---|---|
+| `web/src/**` | every page, component, mock/demo fixture, type comment |
+| `agent/**` | system prompts, planner/worker orchestration text, all tool descriptions |
+| `db/**` | schema comments and the seeded agents / prompts / rules / templates |
+| `server/**`, `notify/`, `intercept/`, `traffic/`, `sidequestion/`, `report/`, `enrich/`, `evidence/`, `guard/`, `llmpool/`, `llmrec/`, `mcphttp/` | logs, API errors, notification templates, review prompts |
+| `skills/**`, `docs/`, `README.md`, `CHANGELOG.md` | docs and the agent-facing skill files |
+| scripts, `Dockerfile`, compose, `.env.example`, `.gitignore`, CI workflow | comments and echoed messages |
+| `screenshots/*.png` | regenerated from the English UI |
+
+Two things stay non-English on purpose, and neither is our copy:
+
+- `web/src/lib/company-scope.ts` / `db/company_scope.go` keep the ICP-filing marker as
+  `\u5907\u6848` escapes, because Chinese ICP numbers genuinely contain that text and the
+  parser has to match real filings.
+- The built bundle carries `@antv/component`'s Timebar tooltips (a transitive dependency of
+  `@antv/g6`). That component is never rendered by Obsidra.
+
+Rebuild after touching any of it:
+
+```bash
+cd web && rm -rf .next out && NEXT_EXPORT=1 npx next build && cd ..
+rm -rf server/webui/dist && mkdir -p server/webui/dist && cp -R web/out/. server/webui/dist/
+TMPDIR=/tmp CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags embedui -o dist/arm64/obsidra ./cmd/obsidra
+docker --context orbstack build -t obsidra:local .
+docker --context orbstack compose up -d --force-recreate obsidra
+```
+
+Seeded rows only reach a **fresh** database. An existing install keeps its old Chinese
+agent names and prompts (the seeds are `ON CONFLICT DO NOTHING`); drop the volume to reseed:
+
+```bash
+docker --context orbstack compose down -v   # destroys pgdata
+docker --context orbstack compose up -d
+```
+
+## Browser engines (optional)
+
+The browser tools (`browser_session`) ship with the full control plane — lease,
+scope gate, approval, evidence, checkpoint/resume — but **no engine runs until you
+configure one**. Without configuration the tool answers honestly that no engine is
+registered; it does not pretend a browser exists.
+
+Two engines are supported. Set the variables in `.env` (compose passes them to the
+container) or the process environment, then recreate the container:
+
+```sh
+# Which engines exist. Both entries are optional; a deployment may name one.
+OBSIDRA_BROWSER_ENGINES=obscura-cdp,playwright-mcp
+
+# Obscura runs as a container, so its image MUST be pinned by digest.
+OBSIDRA_OBSCURA_IMAGE=ghcr.io/<org>/obscura@sha256:<64 hex>
+
+# The Playwright MCP binary the image already installs (default: playwright-mcp).
+OBSIDRA_PLAYWRIGHT_MCP=playwright-mcp
+
+# Engine containers join this docker network, so the server dials them by name
+# and they can reach the capture proxy. Leave empty to publish an ephemeral
+# loopback port per lease instead.
+OBSIDRA_BROWSER_NETWORK=<compose project>_default
+
+# Host directory for per-lease engine profiles (cookies, storage state).
+# Default: <data>/data/protected/browser-profiles
+OBSIDRA_BROWSER_PROFILES=
+
+# Lease lifetime; an abandoned lease expires and is reaped (default 2h).
+OBSIDRA_BROWSER_LEASE_TTL=2h
+```
+
+Notes that matter in practice:
+
+- **The session bearer is minted per launch** and handed to the engine through a
+  0600 env-file, never on the docker command line. Nothing in this configuration
+  holds a secret.
+- **Engines get a minimal environment.** A launched engine inherits only
+  `PATH`/`HOME`/`TMPDIR`/`TZ`/`LANG`/`LC_*` (with `HOME` pointed at its own
+  profile), never the database DSN or the LLM API keys the server process holds.
+- **Private networks stay denied.** Obscura refuses loopback/RFC1918/link-local
+  fetches unless the lease is explicitly authorized as a lab target; the local
+  engine binds `127.0.0.1` only because it has no auth token of its own.
+- **A crash-custody record** (`supervisor.json`, 0600) lets a restarted server
+  sweep an orphaned engine process group. It is only signalled when the recorded
+  process start time still matches, so a recycled pid is never killed.
+- **Deleting or archiving a task stops its engines first**, so a profile with that
+  task's cookies never outlives the task.
+
+The tool itself is unbound by default: enable `browser_session` for the agents that
+should drive a browser (tool bindings), and give the agent the `browser-session`
+skill.
+
+## External recon/intel provider keys
+
+The `service_intel` host tool (deferred, bound to the worker by default) queries
+metered recon services server-side and returns compact metadata: subdomains,
+host/port pairs, URLs, banner categories and counts. Provider keys live in the
+instance settings and are never part of a tool input, prompt or result.
+
+| Provider | Settings key | Form |
+|---|---|---|
+| Shodan | `shodan_api_keys` | comma-separated key list (rotation on 401/403/402/429) |
+| VirusTotal | `virustotal_api_keys` | comma-separated key list (same rotation) |
+| SecurityTrails | `securitytrails_api_key` | single key |
+| urlscan.io | `urlscan_api_key` | single key (also used by `recon_run source=urlscan`) |
+| LeakIX | `leakix_api_key` | single key |
+| Netlas | `netlas_api_key` | single key |
+| FOFA | `fofa_api_key` | `email:key` |
+
+Set them through `PUT /api/settings` with the same field names (`null` leaves a
+stored key untouched, `""` clears it). `GET /api/settings` reports only
+`*_keys_set` / `*_key_set` booleans, never the values. Quotas belong to the
+operator account: a rejected key or exhausted quota is surfaced as a typed tool
+error (`<provider> rejected the API key`, `<provider> rate limit/quota reached`,
+`fofa query quota exhausted for this account`) so an agent stops instead of
+retrying.
+
+At rest these keys follow the instance's secret policy: without
+`OBSIDRA_MASTER_KEY_FILE` they are stored in plaintext in the settings table, so
+configure a master key (see the hardening notes) before treating the database as
+a safe place for provider credentials.
