@@ -136,3 +136,31 @@ func TestCapturedEndpointsIncludesPathOnlyRoutes(t *testing.T) {
 		t.Fatalf("static path-only asset was promoted: %+v", got)
 	}
 }
+
+// TestCapturedEndpointsKeepsPluginSlugsAndDropsChallengeNoise protects surface
+// quality: long page slug segments are not random session tokens, while CDN bot
+// challenge paths are never target surface.
+func TestCapturedEndpointsKeepsPluginSlugsAndDropsChallengeNoise(t *testing.T) {
+	tr, _ := openTraffic(t)
+	tr.record(newFlow("shop.example.com", "GET", "/wp-content/plugins/usdt-trc20-gateway-for-woocommerce/pay.php", nil, []byte(`{}`)))
+	tr.record(newFlow("shop.example.com", "GET", "/cdn-cgi/challenge-platform/h/g/fo/123456:123456:AbCdEf%7Bhex%7D/x", nil, []byte(`{}`)))
+	got, err := tr.CapturedEndpoints(context.Background(), time.Now().Add(-time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var plugin, challenge bool
+	for _, e := range got {
+		if e.URL == "http://shop.example.com/wp-content/plugins/usdt-trc20-gateway-for-woocommerce/pay.php" {
+			plugin = true
+		}
+		if strings.Contains(e.URL, "cdn-cgi") || strings.Contains(e.URL, "challenge-platform") {
+			challenge = true
+		}
+	}
+	if !plugin {
+		t.Fatalf("plugin slug lost to token normalisation: %+v", got)
+	}
+	if challenge {
+		t.Fatalf("CDN challenge route promoted: %+v", got)
+	}
+}

@@ -769,7 +769,7 @@ func (t *Traffic) CapturedEndpoints(ctx context.Context, since time.Time, limit 
 	if limit <= 0 || limit > 50000 {
 		limit = 5000
 	}
-	rows, err := t.db.QueryContext(ctx, `SELECT url, method, ts, COALESCE(content_type,''), COALESCE(url_template,'')
+	rows, err := t.db.QueryContext(ctx, `SELECT url, method, ts, COALESCE(content_type,'')
 FROM exchanges WHERE ts >= ? ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
 	if err != nil {
 		return nil, err
@@ -778,9 +778,9 @@ FROM exchanges WHERE ts >= ? ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
 	byKey := map[string]*CapturedEndpoint{}
 	paramSeen := map[string]map[string]bool{}
 	for rows.Next() {
-		var rawURL, method, contentType, urlTemplate string
+		var rawURL, method, contentType string
 		var ts int64
-		if err := rows.Scan(&rawURL, &method, &ts, &contentType, &urlTemplate); err != nil {
+		if err := rows.Scan(&rawURL, &method, &ts, &contentType); err != nil {
 			return nil, err
 		}
 		method = strings.ToUpper(strings.TrimSpace(method))
@@ -791,7 +791,7 @@ FROM exchanges WHERE ts >= ? ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			continue
 		}
-		if isStaticCapture(u.Path, contentType) {
+		if isStaticCapture(u.Path, contentType) || isChallengeCapture(u.Path) {
 			continue
 		}
 		host := sanitizeCapturedText(strings.ToLower(u.Hostname()))
@@ -804,14 +804,11 @@ FROM exchanges WHERE ts >= ? ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
 		sort.Strings(keys)
 		u.RawQuery = ""
 		u.Fragment = ""
-		// Prefer the traffic layer's route template: without it, per-session paths
-		// like /EBK/<token> create one asset per request and drown the surface we
-		// are trying to expose. TemplatePath normalises numeric/uuid/hex/token
-		// segments; concrete query values never become part of the URL.
-		base := u.Scheme + "://" + u.Host + sanitizeCapturedText(urlTemplate)
-		if strings.TrimSpace(urlTemplate) == "" {
-			base = sanitizeCapturedText(u.String())
-		}
+		// Use a discovery-specific template: numeric/uuid/hex segments and genuinely
+		// random tokens collapse, but slug-like segments (plugin/product names) keep
+		// their identity. Reusing the index's TemplatePath turned every long plugin
+		// slug into {token}, collapsing distinct plugin files into one fake route.
+		base := u.Scheme + "://" + u.Host + sanitizeCapturedText(captureTemplatePath(u.EscapedPath()))
 		key := method + " " + base
 		e := byKey[key]
 		if e == nil {
@@ -867,6 +864,61 @@ func isStaticCapture(path, contentType string) bool {
 		return false
 	}
 	return staticCaptureExt[strings.ToLower(pathExt(path))]
+}
+
+// captureTemplatePath is the discovery-side normaliser. Unlike TemplatePath it does
+// not replace long slug segments: a plugin file path is surface, not a token.
+func captureTemplatePath(escapedPath string) string {
+	segs := strings.Split(escapedPath, "/")
+	for i, seg := range segs {
+		if seg == "" {
+			continue
+		}
+		dec, err := url.PathUnescape(seg)
+		if err != nil {
+			dec = seg
+		}
+		switch {
+		case reNumericCapture.MatchString(dec):
+			segs[i] = "{id}"
+		case reUUIDCapture.MatchString(dec):
+			segs[i] = "{uuid}"
+		case len(dec) >= 16 && reHexCapture.MatchString(dec):
+			segs[i] = "{hex}"
+		case len(dec) >= 24 && isRandomToken(dec):
+			segs[i] = "{token}"
+		}
+	}
+	return strings.Join(segs, "/")
+}
+
+var (
+	reNumericCapture = regexp.MustCompile(`^[0-9]+$`)
+	reUUIDCapture    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reHexCapture     = regexp.MustCompile(`^[0-9a-fA-F]+$`)
+)
+
+func isRandomToken(s string) bool {
+	if strings.ContainsAny(s, "-_./:") {
+		return false
+	}
+	var upper, lower, digit bool
+	for _, r := range s {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			upper = true
+		case r >= 'a' && r <= 'z':
+			lower = true
+		case r >= '0' && r <= '9':
+			digit = true
+		}
+	}
+	return upper && digit && (lower || upper)
+}
+
+func isChallengeCapture(path string) bool {
+	p := strings.ToLower(path)
+	return strings.Contains(p, "/cdn-cgi/") || strings.Contains(p, "challenge-platform")
 }
 
 // sanitizeCapturedText removes NUL and invalid UTF-8 before a value reaches
