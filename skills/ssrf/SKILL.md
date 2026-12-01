@@ -553,7 +553,7 @@ finding, and the credential is the escalation. Store baseline and proof as traff
 
 ## Platform execution path
 
-1. `attack_chain_guide` `vulnclass="ssrf"` for the chain skeleton and proof bar; `text` when the name
+1. `chain-building` `vulnclass="ssrf"` for the chain skeleton and proof bar; `text` when the name
    does not resolve.
 2. `program_intel` `action="scope"` with `platform` and `handle` for scope and payability; `detail` when
    policy bounds internal probing.

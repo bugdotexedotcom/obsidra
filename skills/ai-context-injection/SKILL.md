@@ -564,7 +564,7 @@ tool or sink the follow reaches. A delivery with no destination-side artifact is
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="ai-context-injection"` for the chain skeleton and proof
+1. `chain-building` with `vulnclass="ai-context-injection"` for the chain skeleton and proof
    bar; when the follow reaches a tool, pull that handler's guide too.
 2. `program_intel` with `action="scope"`, the `platform` and the `handle` to confirm prompt, agent
    and retrieval testing are allowed; `action="detail"` when severity is contested.

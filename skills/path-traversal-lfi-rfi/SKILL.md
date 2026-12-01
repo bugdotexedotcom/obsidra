@@ -698,7 +698,7 @@ returned for the in-root control.
 
 - `program_intel` for scope, allowed hosts and the program rules that bound file reads and
   archive uploads; check before testing destructive paths.
-- `attack_chain_guide` with `vulnclass="path-traversal-lfi-rfi"` for the chain skeleton and
+- `chain-building` with `vulnclass="path-traversal-lfi-rfi"` for the chain skeleton and
   the proof bar the current intent is graded against.
 - `obsidra_test_account` when the file endpoint needs an authenticated principal: `plan`,
   `register`, `verify`, `list`, `lease`, then `release_lease`. Use a second principal to show

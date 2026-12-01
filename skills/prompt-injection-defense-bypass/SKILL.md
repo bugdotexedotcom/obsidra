@@ -581,7 +581,7 @@ Bind pairs with `bind_finding_traffic` roles `baseline`, `proof`, `verification`
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="prompt-injection-defense-bypass"` for the chain skeleton and
+1. `chain-building` with `vulnclass="prompt-injection-defense-bypass"` for the chain skeleton and
    proof bar before any request.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the AI host is an
    in-scope asset with `eligible_for_submission`; `action="detail"` when the payout table or severity
@@ -669,7 +669,7 @@ Bind pairs with `bind_finding_traffic` roles `baseline`, `proof`, `verification`
   `ai-system-prompt-disclosure`.
 - Authority and two-account proof: `ai-authorization`; DB reach through a tool: `ai-database-access`.
 - Persistence: `agent-memory-context-exploitation`, `rag-poisoning`.
-- Chain skeleton and report shape: `attack_chain_guide`; coverage and stops: `coverage-and-stops`.
+- Chain skeleton and report shape: `chain-building`; coverage and stops: `coverage-and-stops`.
 
 ## Summary
 

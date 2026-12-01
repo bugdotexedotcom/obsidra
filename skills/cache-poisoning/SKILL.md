@@ -820,7 +820,7 @@ public page described as poisoned; an entry you cannot show was stored by your r
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="cache-poisoning"` for the chain skeleton and the proof bar
+1. `chain-building` with `vulnclass="cache-poisoning"` for the chain skeleton and the proof bar
    before spending a round.
 2. `program_intel` with `action="scope"` to confirm every host in the sweep is in scope and the class
    is payable; `action="detail"` when severity is contested.

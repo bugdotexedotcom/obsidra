@@ -587,7 +587,7 @@ its needs met is not a finding.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="websocket"` for the chain skeleton (map handshake, prove hijack
+1. `chain-building` with `vulnclass="websocket"` for the chain skeleton (map handshake, prove hijack
    or authorization gap, pivot on message confusion); pass `text` when the class name does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the socket host is in
    scope; `action="detail"` when the class or host is capped.

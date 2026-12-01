@@ -676,7 +676,7 @@ that prove the point.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="log-injection"` for the class skeleton
+1. `chain-building` with `vulnclass="log-injection"` for the class skeleton
    and proof bar; `text` when the name does not resolve.
 2. `program_intel` `action="list"` then `action="detail"` with `platform` and
    `handle` to confirm the host is in scope and data-integrity classes are not

@@ -2476,3 +2476,129 @@ ALTER TABLE finding_escalations ADD COLUMN IF NOT EXISTS proposed_report   TEXT 
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS missing_evidence JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS triage_actor     TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS triage_at        TIMESTAMPTZ;
+
+-- =====================================================================
+-- M. Canonical Attack-Surface, Auth-Matrix & Hypothesis Ledger (v41)
+-- =====================================================================
+
+-- 1. Authoritative Route Denominator
+CREATE TABLE IF NOT EXISTS canonical_routes (
+    id                 BIGSERIAL PRIMARY KEY,
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    asset_id           BIGINT REFERENCES assets(id) ON DELETE SET NULL,
+    authority          TEXT NOT NULL,
+    method             TEXT NOT NULL,
+    path_template      TEXT NOT NULL,
+    content_type       TEXT NOT NULL DEFAULT '',
+    auth_scheme        TEXT NOT NULL DEFAULT 'unknown'
+                       CHECK (auth_scheme IN ('unknown','none','cookie','bearer','basic','api_key','custom','multi')),
+    provenance_sources JSONB NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(provenance_sources) = 'array'),
+    first_exchange_id  TEXT NOT NULL DEFAULT '',
+    seen_count         BIGINT NOT NULL DEFAULT 1 CHECK (seen_count > 0),
+    first_seen_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, authority, method, path_template)
+);
+CREATE INDEX IF NOT EXISTS idx_canonical_routes_task ON canonical_routes(task_id, last_seen_at DESC);
+
+-- 2. Authoritative Input Vector Denominator (All 9 Locations)
+CREATE TABLE IF NOT EXISTS canonical_inputs (
+    id               BIGSERIAL PRIMARY KEY,
+    task_id          BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    route_id         BIGINT NOT NULL REFERENCES canonical_routes(id) ON DELETE CASCADE,
+    location         TEXT NOT NULL
+                     CHECK (location IN ('path','query','header','cookie','json_path','form','multipart','graphql_arg','xml_path')),
+    param_name       TEXT NOT NULL,
+    inferred_type    TEXT NOT NULL DEFAULT 'string'
+                     CHECK (inferred_type IN ('string','int','uuid','float','bool','json','jwt','file','unknown')),
+    is_object_id     BOOLEAN NOT NULL DEFAULT false,
+    is_state_token   BOOLEAN NOT NULL DEFAULT false,
+    sample_hashes    TEXT[] NOT NULL DEFAULT '{}',
+    tested_classes   TEXT[] NOT NULL DEFAULT '{}',
+    first_seen_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (route_id, location, param_name)
+);
+CREATE INDEX IF NOT EXISTS idx_canonical_inputs_task ON canonical_inputs(task_id, route_id);
+
+-- 3. First-Class Principals (Roles x Tenants x Live Session Status)
+CREATE TABLE IF NOT EXISTS test_principals (
+    id               BIGSERIAL PRIMARY KEY,
+    task_id          BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    vault_account_id TEXT NOT NULL DEFAULT '',
+    role_label       TEXT NOT NULL,
+    tenant_label     TEXT NOT NULL DEFAULT 'default',
+    privilege_rank   INT NOT NULL DEFAULT 10,
+    auth_headers     JSONB NOT NULL DEFAULT '{}' CHECK (jsonb_typeof(auth_headers) = 'object'),
+    session_status   TEXT NOT NULL DEFAULT 'active'
+                     CHECK (session_status IN ('active','expired','unverified','blocked')),
+    last_verified_at TIMESTAMPTZ,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, tenant_label, role_label, vault_account_id)
+);
+CREATE INDEX IF NOT EXISTS idx_test_principals_task ON test_principals(task_id, session_status);
+
+-- 4. Object Ownership & Workflow State Registry
+CREATE TABLE IF NOT EXISTS observed_objects (
+    id                 BIGSERIAL PRIMARY KEY,
+    task_id            BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    object_type        TEXT NOT NULL,
+    object_identifier  TEXT NOT NULL,
+    owner_principal_id BIGINT REFERENCES test_principals(id) ON DELETE SET NULL,
+    tenant_label       TEXT NOT NULL DEFAULT 'default',
+    source_route_id    BIGINT REFERENCES canonical_routes(id) ON DELETE SET NULL,
+    source_exchange_id TEXT NOT NULL DEFAULT '',
+    workflow_state     TEXT NOT NULL DEFAULT 'created',
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, object_type, object_identifier)
+);
+CREATE INDEX IF NOT EXISTS idx_observed_objects_task ON observed_objects(task_id, object_type);
+
+-- 5. Deterministic Differential Authorization Matrix (Route x Object x Actor x Relation)
+CREATE TABLE IF NOT EXISTS auth_matrix_cells (
+    id                   BIGSERIAL PRIMARY KEY,
+    task_id              BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    route_id             BIGINT NOT NULL REFERENCES canonical_routes(id) ON DELETE CASCADE,
+    object_id            BIGINT REFERENCES observed_objects(id) ON DELETE CASCADE,
+    actor_principal_id   BIGINT REFERENCES test_principals(id) ON DELETE CASCADE,
+    relation             TEXT NOT NULL
+                         CHECK (relation IN ('owner','same_tenant_peer','cross_tenant','lower_role','higher_role','unauthenticated')),
+    baseline_exchange_id TEXT NOT NULL DEFAULT '',
+    probe_exchange_id    TEXT NOT NULL DEFAULT '',
+    probe_status         INT NOT NULL DEFAULT 0,
+    similarity_score     DOUBLE PRECISION,
+    verdict              TEXT NOT NULL DEFAULT 'untested'
+                         CHECK (verdict IN ('untested','enforced','anomaly_candidate','confirmed_bypass','blocked_env')),
+    intent_id            BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_auth_matrix_cells_identity
+    ON auth_matrix_cells(route_id, COALESCE(object_id, 0), COALESCE(actor_principal_id, 0), relation);
+CREATE INDEX IF NOT EXISTS idx_auth_matrix_cells_task_verdict ON auth_matrix_cells(task_id, verdict);
+
+-- 6. Durable Hypothesis & Multi-Intent Chain Ledger
+CREATE TABLE IF NOT EXISTS hypotheses (
+    id                       BIGSERIAL PRIMARY KEY,
+    task_id                  BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    exploration_id           BIGINT NOT NULL REFERENCES explorations(id) ON DELETE CASCADE,
+    parent_intent_id         BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    claimed_intent_id        BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    route_id                 BIGINT REFERENCES canonical_routes(id) ON DELETE SET NULL,
+    input_id                 BIGINT REFERENCES canonical_inputs(id) ON DELETE SET NULL,
+    matrix_cell_id           BIGINT REFERENCES auth_matrix_cells(id) ON DELETE SET NULL,
+    vuln_class               TEXT NOT NULL,
+    precondition_exchange_id TEXT NOT NULL DEFAULT '',
+    required_principals      BIGINT[] NOT NULL DEFAULT '{}',
+    claim_summary            TEXT NOT NULL,
+    confidence               DOUBLE PRECISION NOT NULL DEFAULT 0.5 CHECK (confidence >= 0 AND confidence <= 1),
+    state                    TEXT NOT NULL DEFAULT 'proposed'
+                             CHECK (state IN ('proposed','queued','testing','confirmed','refuted','blocked')),
+    terminal_cause           TEXT NOT NULL DEFAULT ''
+                             CHECK (terminal_cause IN ('','clean_negative','waf_filtered','auth_expired','rate_limited','tool_error','budget_exhausted','finding_filed')),
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at               TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_hypotheses_task_state ON hypotheses(task_id, state, confidence DESC);
+DROP TRIGGER IF EXISTS trg_hypotheses_upd ON hypotheses;
+CREATE TRIGGER trg_hypotheses_upd BEFORE UPDATE ON hypotheses
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();

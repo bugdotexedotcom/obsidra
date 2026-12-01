@@ -558,7 +558,7 @@ trusted domain an attacker destination.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="host-header-injection"` for the chain skeleton and proof bar;
+1. `chain-building` with `vulnclass="host-header-injection"` for the chain skeleton and proof bar;
    pass `text` when the class name does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm host and class are in
    scope; `action="detail"` when host or header issues are capped.

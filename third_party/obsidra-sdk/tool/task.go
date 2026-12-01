@@ -233,12 +233,13 @@ func envKey(kv string) string {
 
 // Manager owns the background tasks of one Session.
 type Manager struct {
-	mu      sync.Mutex
-	tasks   map[string]*Task
-	order   []string
-	pending []Notification
-	dir     string
-	seq     int
+	mu         sync.Mutex
+	tasks      map[string]*Task
+	order      []string
+	pending    []Notification
+	dir        string
+	archiveDir string
+	seq        int
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -661,11 +662,50 @@ func (m *Manager) Cleanup() {
 	}
 	m.KillAll()
 	m.closeAllSessions()
+	m.archiveOutputs()
 	if m.dir != "" {
 		_ = os.RemoveAll(filepath.Dir(m.dir)) // <base>/<sessionID>, not just its tasks/
 	}
 	if m.rootCancel != nil {
 		m.rootCancel()
+	}
+}
+
+// SetArchiveDir configures an optional durable directory (such as the intent's
+// ToolOutputDir) where background task output files are copied before Cleanup
+// removes the per-session temp directory.
+func (m *Manager) SetArchiveDir(dir string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.archiveDir = strings.TrimSpace(dir)
+	m.mu.Unlock()
+}
+
+func (m *Manager) archiveOutputs() {
+	m.mu.Lock()
+	archiveRoot := m.archiveDir
+	var paths []string
+	for _, id := range m.order {
+		if t, ok := m.tasks[id]; ok && t.OutputPath != "" {
+			paths = append(paths, t.OutputPath)
+		}
+	}
+	m.mu.Unlock()
+	if archiveRoot == "" || len(paths) == 0 {
+		return
+	}
+	dstDir := filepath.Join(archiveRoot, "bg-tasks")
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return
+	}
+	for _, src := range paths {
+		raw, err := os.ReadFile(src)
+		if err != nil || len(raw) == 0 {
+			continue
+		}
+		_ = os.WriteFile(filepath.Join(dstDir, filepath.Base(src)), raw, 0o644)
 	}
 }
 

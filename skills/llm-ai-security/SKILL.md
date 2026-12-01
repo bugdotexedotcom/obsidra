@@ -547,7 +547,7 @@ own account's view.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with the candidate `vulnclass` for the chain skeleton; switch owner skills
+1. `chain-building` with the candidate `vulnclass` for the chain skeleton; switch owner skills
    as the route becomes clear, and keep the guide for the final class.
 2. `program_intel` with `action="scope"`, `platform` and `handle` for the AI rule and accepted
    classes; `action="detail"` before arguing severity.

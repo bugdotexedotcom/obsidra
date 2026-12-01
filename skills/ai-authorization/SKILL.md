@@ -570,7 +570,7 @@ reportable incident.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="ai-authorization"` for the chain skeleton and the proof bar.
+1. `chain-building` with `vulnclass="ai-authorization"` for the chain skeleton and the proof bar.
 2. `program_intel` with `action="scope"`, `platform` (`hackerone` or `bugcrowd`) and `handle` to
    confirm AI and authorization testing are allowed; `action="detail"` when severity is contested.
 3. `traffic_search` with `host` and `body_contains` (the marker, a tool name, a tenant name) to find

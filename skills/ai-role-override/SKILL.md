@@ -611,7 +611,7 @@ export, an outbound message. A bypass that only changes an answer's tone is info
 
 ## Platform execution path
 
-1. `attack_chain_guide` with the class matching the outcome: `guardrail-bypass` for prohibited
+1. `chain-building` with the class matching the outcome: `guardrail-bypass` for prohibited
    content or a policy violation, or the underlying action class when the override unlocks data
    or a write. It supplies the chain skeleton before probing.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm AI and agent testing

@@ -47,6 +47,45 @@ func programScopeToTaskScope(assetType, identifier string) (kind, domain string,
 	return "subdomain", host, true
 }
 
+// programScopeToTaskScopeNet maps IP literal and CIDR program scope declarations
+// (including URLs whose host is an IPv4/IPv6 literal, such as http://172.24.192.55:2021)
+// to task_scope (kind='ip' or kind='cidr', net=<cidr>) rows.
+func programScopeToTaskScopeNet(assetType, identifier string) (kind, netCIDR string, ok bool) {
+	id := strings.TrimSpace(identifier)
+	if id == "" {
+		return "", "", false
+	}
+	candidate := id
+	if strings.Contains(id, "://") {
+		u, err := url.Parse(id)
+		if err != nil || u.Hostname() == "" {
+			return "", "", false
+		}
+		candidate = u.Hostname()
+	} else if !strings.Contains(id, "/") {
+		candidate = stripHostPort(id)
+	}
+	if strings.Contains(candidate, "/") {
+		ip, ipNet, err := net.ParseCIDR(candidate)
+		if err != nil || ip == nil || ipNet == nil {
+			return "", "", false
+		}
+		ones, bits := ipNet.Mask.Size()
+		if ones == bits {
+			return "ip", ipNet.String(), true
+		}
+		return "cidr", ipNet.String(), true
+	}
+	ip := net.ParseIP(candidate)
+	if ip == nil {
+		return "", "", false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return "ip", v4.String() + "/32", true
+	}
+	return "ip", ip.String() + "/128", true
+}
+
 // ImportProgramScope copies a program's declared assets into one task's scope with
 // source='program'. Idempotent: an already present (kind, domain) row is skipped, so
 // re-running after a program scope refresh only adds the delta. When the program is
@@ -115,6 +154,19 @@ WHERE company_program_id=$1 ORDER BY id`, programID)
 	for _, a := range assets {
 		kind, domain, ok := programScopeToTaskScope(a.typ, a.identifier)
 		if !ok {
+			if netKind, netCIDR, netOK := programScopeToTaskScopeNet(a.typ, a.identifier); netOK && a.eligible {
+				res, err := tx.Exec(`INSERT INTO task_scope (task_id, kind, net, source, reason)
+SELECT $1, $2, $3::cidr, 'program', $4
+WHERE NOT EXISTS (
+  SELECT 1 FROM task_scope WHERE task_id=$1 AND kind=$2 AND net = $3::cidr)`,
+					taskID, netKind, netCIDR, fmt.Sprintf("declared program asset %s", a.identifier))
+				if err != nil {
+					return 0, err
+				}
+				if n, _ := res.RowsAffected(); n > 0 {
+					inserted++
+				}
+			}
 			continue
 		}
 		if !a.eligible {

@@ -13,6 +13,8 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 	"obsidra/agent"
 	"obsidra/db"
 	"obsidra/evidence"
@@ -33,6 +35,7 @@ const (
 // boundBody is one bound response body, read through the evidence store and
 // normalized for the substring check.
 type boundBody struct {
+	head      string // whitespace-normalized response status line + headers
 	text      string // whitespace-normalized text (only when !nonText)
 	truncated bool   // body was longer than verificationReadCap
 	nonText   bool   // binary or non-UTF-8 content: never claimed as a match
@@ -59,7 +62,7 @@ func decodeEvidenceBody(respHead string, raw []byte, limit int) (out []byte, tru
 		for _, v := range strings.Split(value, ",") {
 			switch v = strings.ToLower(strings.TrimSpace(v)); v {
 			case "", "identity":
-			case "gzip", "deflate":
+			case "gzip", "deflate", "br", "zstd":
 				if coding != "" {
 					return nil, false, fmt.Errorf("unsupported content-encoding: more than one compressed layer")
 				}
@@ -76,6 +79,16 @@ func decodeEvidenceBody(respHead string, raw []byte, limit int) (out []byte, tru
 	switch {
 	case coding == "gzip":
 		zr, err = gzip.NewReader(bytes.NewReader(raw))
+	case coding == "br":
+		zr = brotli.NewReader(bytes.NewReader(raw))
+	case coding == "zstd":
+		dec, zerr := zstd.NewReader(bytes.NewReader(raw))
+		if zerr != nil {
+			err = zerr
+		} else {
+			defer dec.Close()
+			zr = dec
+		}
 	case len(raw) >= 2 && raw[0]&0x0f == 8 && raw[0]>>4 <= 7 && (uint(raw[0])<<8|uint(raw[1]))%31 == 0:
 		// HTTP "deflate" is the zlib format (RFC 9110); some servers send a bare
 		// deflate stream instead, told apart by the zlib header.
@@ -109,6 +122,7 @@ func readBoundResponse(store *evidence.Store, snap db.TrafficEvidenceSnapshot) (
 		return boundBody{}, err
 	}
 	var bb boundBody
+	bb.head = normalizeEvidenceText(snap.RespHead)
 	if len(raw) > verificationReadCap {
 		bb.truncated = true
 		raw = raw[:verificationReadCap]
@@ -148,9 +162,34 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 			proofs = append(proofs, b)
 		}
 	}
+	finding, ferr := s.m.pg.GetFinding(findingID)
+	if ferr != nil || finding == nil {
+		return db.VerificationNotAssessed, "finding read error"
+	}
+	var oobHits []db.OOBHit
+	if finding.TaskID != nil && *finding.TaskID > 0 {
+		oobHits, _ = s.m.pg.ListOOBHits(ctx, *finding.TaskID, "", 0, 50)
+	}
 	if len(proofs) == 0 {
 		if ok, receiptID, rerr := s.m.pg.HasPassingReceipt(ctx, findingID); rerr == nil && ok {
 			return db.VerificationVerified, fmt.Sprintf("host-executed artifact receipt #%d", receiptID)
+		}
+		if len(oobHits) > 0 && poe >= verificationMinPOE && len(quotes) > 0 {
+			allMatch := false
+			for _, q := range quotes {
+				nq := normalizeEvidenceText(q)
+				if utf8.RuneCountInString(nq) < verificationMinQuoteRunes {
+					continue
+				}
+				if !oobHitMatchesQuote(nq, oobHits) {
+					allMatch = false
+					break
+				}
+				allMatch = true
+			}
+			if allMatch {
+				return db.VerificationVerified, "verified against recorded OOB callback hit"
+			}
 		}
 		return db.VerificationUnverified, "no proof traffic bound and no host-executed artifact receipt"
 	}
@@ -159,20 +198,9 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	// negative control a cross-tenant body can be a public resource or the caller's own echo
 	// (HACKBOT's lesson: crossing without a passing control). The baseline is a bound
 	// traffic role, so this is checkable, not prose.
-	finding, ferr := s.m.pg.GetFinding(findingID)
-	if ferr != nil || finding == nil {
-		return db.VerificationNotAssessed, "finding read error"
-	}
 	if requiresNegativeControl(db.NormalizeIntentClass(finding.VulnClass)) {
-		hasControl := false
-		for _, b := range tr.Bindings {
-			if b.Role == "baseline" {
-				hasControl = true
-				break
-			}
-		}
-		if !hasControl {
-			return db.VerificationUnverified, "access-control claim requires a baseline traffic binding (negative control)"
+		if !hasDistinctBaselineControl(tr.Bindings) {
+			return db.VerificationUnverified, "access-control claim requires a baseline traffic binding (distinct negative control)"
 		}
 	}
 	if poe < verificationMinPOE {
@@ -202,7 +230,7 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	}
 	for _, q := range checked {
 		nq := normalizeEvidenceText(q)
-		if nq != "" && quoteInBodies(nq, bodies) {
+		if nq != "" && (quoteInBodies(nq, bodies) || oobHitMatchesQuote(nq, oobHits)) {
 			continue
 		}
 		for _, bb := range bodies {
@@ -222,8 +250,71 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 
 func quoteInBodies(nq string, bodies []boundBody) bool {
 	for _, bb := range bodies {
+		if bb.head != "" && strings.Contains(bb.head, nq) {
+			return true
+		}
 		if !bb.nonText && strings.Contains(bb.text, nq) {
 			return true
+		}
+	}
+	return false
+}
+
+// oobHitMatchesQuote reports whether a normalized quote appears in any recorded
+// OOB collaborator callback hit for the task.
+func oobHitMatchesQuote(nq string, hits []db.OOBHit) bool {
+	if nq == "" || len(hits) == 0 {
+		return false
+	}
+	for _, h := range hits {
+		var hdrs strings.Builder
+		for k, v := range h.Headers {
+			hdrs.WriteString(k)
+			hdrs.WriteString(": ")
+			hdrs.WriteString(v)
+			hdrs.WriteByte(' ')
+		}
+		surface := normalizeEvidenceText(strings.Join([]string{
+			h.Token, h.Proto, h.Method, h.Host, h.Path, h.RemoteAddr, h.UserAgent, hdrs.String(), h.Body,
+		}, " "))
+		if strings.Contains(surface, nq) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasDistinctBaselineControl verifies that an access-control finding has at least
+// one baseline binding whose underlying captured traffic exchange is distinct from
+// a bound proof/verification exchange, preventing self-comparison cheating.
+func hasDistinctBaselineControl(bindings []db.FindingTrafficBinding) bool {
+	var proofTrafficIDs, baseTrafficIDs []string
+	for _, b := range bindings {
+		tid := strings.TrimSpace(b.Snapshot.SourceTrafficID)
+		if tid == "" {
+			tid = strings.TrimSpace(b.SnapshotID)
+		}
+		if tid == "" {
+			tid = strings.TrimSpace(b.Snapshot.ID)
+		}
+		switch b.Role {
+		case "proof", "verification":
+			proofTrafficIDs = append(proofTrafficIDs, tid)
+		case "baseline":
+			baseTrafficIDs = append(baseTrafficIDs, tid)
+		}
+	}
+	if len(baseTrafficIDs) == 0 {
+		return false
+	}
+	if len(proofTrafficIDs) == 0 {
+		return true
+	}
+	for _, bID := range baseTrafficIDs {
+		for _, pID := range proofTrafficIDs {
+			if bID == "" || pID == "" || bID != pID {
+				return true
+			}
 		}
 	}
 	return false

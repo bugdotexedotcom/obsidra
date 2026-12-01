@@ -1052,7 +1052,7 @@ claim that cannot be reproduced from the capture.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="xxe"` for the chain skeleton and proof bar before spending
+1. `chain-building` with `vulnclass="xxe"` for the chain skeleton and proof bar before spending
    the round.
 2. `program_intel` with `action="scope"` to confirm the host and the XML sink are in scope and the
    class is payable; `action="detail"` for the payout table when severity is contested.

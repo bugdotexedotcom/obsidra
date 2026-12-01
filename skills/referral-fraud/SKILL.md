@@ -576,7 +576,7 @@ Pass all six before filing; if one fails, record the fact and stop.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="referral-fraud"` before the first invite for the chain
+1. `chain-building` with `vulnclass="referral-fraud"` before the first invite for the chain
    skeleton and proof bar; `text` with the finding summary and `family="vulnerabilities"`, then
    follow the returned skill pointer instead of guessing endpoints.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm scope, `action="detail"`

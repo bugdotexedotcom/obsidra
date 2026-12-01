@@ -854,7 +854,7 @@ A triager accepts this class only with:
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="xpath-injection"` for the class skeleton and the proof
+1. `chain-building` with `vulnclass="xpath-injection"` for the class skeleton and the proof
    bar before the round.
 2. `program_intel` with `action="scope"`, `platform` (`hackerone` or `bugcrowd`) and `handle` to
    confirm the host and sink are in scope; `action="detail"` when severity is contested.

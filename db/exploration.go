@@ -187,6 +187,14 @@ func (d *DB) Exploration(id int64) *ExplorationStore { return &ExplorationStore{
 
 func (s *ExplorationStore) ID() int64 { return s.expID }
 
+// DB returns the underlying database handle for this ExplorationStore.
+func (s *ExplorationStore) DB() *DB {
+	if s == nil {
+		return nil
+	}
+	return s.db
+}
+
 // Root returns the exploration's description and goal.
 func (s *ExplorationStore) Root() (description, goal string, err error) {
 	var d sql.NullString
@@ -937,6 +945,15 @@ WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID).Scan(&n)
 	return n, err
 }
 
+// CountRunningIntents counts intents currently leased/running in this exploration so
+// completion gates never terminate a task while sibling workers are still executing.
+func (s *ExplorationStore) CountRunningIntents() (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID).Scan(&n)
+	return n, err
+}
+
 // GetNode returns one node of this exploration by id (nil, nil if not found).
 func (s *ExplorationStore) GetNode(id int64) (*Node, error) {
 	n, err := scanNode(s.db.QueryRow(`SELECT `+nodeCols+` FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, id, s.expID))
@@ -1379,6 +1396,10 @@ INSERT INTO activity(exploration_id, node_id, worker, kind, tool, tool_use_id, i
 VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7,NULLIF($8,''),NULLIF($9,''),$10,$11,$12,$13,$14,$15)
 RETURNING id`, s.expID, a.NodeID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool), utf8Clean(a.ToolUseID), a.IsError, utf8Clean(a.Summary), utf8Clean(a.Detail),
 		metadata, a.InputTokens, a.OutputTokens, a.CacheReadTokens, a.CacheWriteTokens, a.MainSeg).Scan(&id)
+	if err == nil && a.Kind == "tool_result" && a.IsError && strings.TrimSpace(a.ToolUseID) != "" {
+		_, _ = s.db.Exec(`UPDATE activity SET is_error = true WHERE exploration_id = $1 AND kind = 'tool_use' AND tool_use_id = $2`,
+			s.expID, utf8Clean(a.ToolUseID))
+	}
 	return id, err
 }
 

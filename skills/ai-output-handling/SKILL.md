@@ -588,7 +588,7 @@ runner is critical only when the execution reaches the host the finding claims.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with the sink's `vulnclass` (`xss`, `sql-injection`, `command-injection`,
+1. `chain-building` with the sink's `vulnclass` (`xss`, `sql-injection`, `command-injection`,
    `ssti` or `ai-output-handling`) for the chain skeleton and proof bar before testing.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the host, the AI
    feature and the class are in scope; `action="detail"` when severity is contested.

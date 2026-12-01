@@ -659,7 +659,7 @@ a hallucination is not.
 | Control | Benign or authorised counterpart | Paired `traffic_get` |
 | Effect | Key used, row returned, canary crossed, sink executed | Response bytes, `oob_hits` |
 | Meter | Concurrency, statuses, token or credit delta | Bounded burst notes |
-| Chain | The one hop from effect to impact, bounded | `attack_chain_guide`, `record_fact` |
+| Chain | The one hop from effect to impact, bounded | `chain-building`, `record_fact` |
 | Scope | Host in scope, class payable, victim class allowed | `program_intel` |
 
 A finding needs the surface, identity, control and effect; a model answer is a lead. Store
@@ -668,7 +668,7 @@ live provider key to the report.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="ai-saas"` for the archetype skeleton and proof bar;
+1. `chain-building` with `vulnclass="ai-saas"` for the archetype skeleton and proof bar;
    pass `text` when the name does not resolve.
 2. `program_intel` `action="list"` then `action="detail"` with `platform` and `handle` for scope,
    payability and AI-specific exclusions; `action="scope"` when the model host is a second asset.

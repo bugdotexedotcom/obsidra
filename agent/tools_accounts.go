@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1160,11 +1161,32 @@ func (r *accountToolRuntime) verify(ctx context.Context, in accountToolInput) (a
 			record.Email, record.Provider, match.Timeout, record.ID))
 	}
 	verification, err := account.ExtractVerificationSelected(message, in.LinkRegex, in.OTPRegex)
-	if err != nil {
-		if errors.Is(err, account.ErrAmbiguousVerification) {
-			return accountToolError("verification is ambiguous; pass subject_contains, link_regex or otp_regex to select the right value")
+	if strings.TrimSpace(in.LinkRegex) == "" && strings.TrimSpace(record.Host) != "" {
+		// When the caller omits link_regex, probe for a verification-action URL on
+		// the account's own host first so link-based confirmation mails are not
+		// skipped or shadowed by numbers in the email body.
+		hostOnly := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(record.Host), "."))
+		if h, _, splitErr := net.SplitHostPort(hostOnly); splitErr == nil && h != "" {
+			hostOnly = h
 		}
-		return accountToolError("no safe verification value could be extracted")
+		defaultHostRE := `https?://` + regexp.QuoteMeta(hostOnly) + `(?::\d+)?(?:/[^\s"'<>]*)?`
+		if linkVer, linkErr := account.ExtractVerificationSelected(message, defaultHostRE, "__no_otp_fallback__"); linkErr == nil && linkVer.Kind == account.VerificationKindLink && account.IsVerificationActionURL(linkVer.Link) {
+			verification = linkVer
+			err = nil
+		} else if errors.Is(linkErr, account.ErrAmbiguousVerification) && err != nil {
+			err = linkErr
+		}
+	}
+	if err != nil {
+		msgText := "no safe verification value could be extracted"
+		if errors.Is(err, account.ErrAmbiguousVerification) {
+			msgText = "verification is ambiguous; pass subject_contains, link_regex or otp_regex to select the right value"
+		}
+		recordAccountToolEvent(accountToolEvent{
+			Action: "verify", Target: record.Host, AccountID: record.ID, Owner: accountToolOwner(ctx, in.Owner),
+			TaskID: RunInfoFrom(ctx).TaskID, Provider: record.Provider, OK: false, Error: msgText,
+		})
+		return accountToolError(msgText)
 	}
 	// The allowlist that keeps links on the account's host was the model's own
 	// `link_regex`, so `.*` returned a link on any host - a hostile mail body chose

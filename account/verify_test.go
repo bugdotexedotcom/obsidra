@@ -654,3 +654,32 @@ func TestVerificationHTMLIsTruncatedAtTheCap(t *testing.T) {
 		t.Fatalf("link = %q", got.Link)
 	}
 }
+
+func TestExtractVerificationOTPIgnoresCopyrightFooterYear(t *testing.T) {
+	msg := verificationMessage(
+		"Your verification code is 483920.\n© 2026 Secure Example Inc. All rights reserved.",
+		`<html><body><p>Your verification code is <b>483920</b>.</p><footer>Copyright (c) 2026 Secure Example Inc.</footer></body></html>`,
+	)
+	v, err := ExtractVerification(msg, "")
+	if err != nil {
+		t.Fatalf("ExtractVerification failed on footer copyright year: %v", err)
+	}
+	if v.Kind != VerificationKindOTP || v.Value != "483920" {
+		t.Fatalf("got %+v, want OTP 483920", v)
+	}
+}
+
+func TestExtractVerificationDisambiguatesVerificationLinkFromStaticHostLinks(t *testing.T) {
+	htmlBody := `<html><body>
+		<a href="https://secure.example.com/">Home</a>
+		<p>Click below to verify your email:</p>
+		<a href="https://secure.example.com/verify?token=abc123">Confirm Email</a>
+		<footer><a href="https://secure.example.com/privacy">Privacy Policy</a> | <a href="https://secure.example.com/terms">Terms</a></footer>
+	</body></html>`
+	msg := verificationMessage("", htmlBody)
+	v, err := ExtractVerification(msg, `https://secure\.example\.com(?:/[^\s"'<>]*)?`)
+	if err != nil {
+		t.Fatalf("ExtractVerification failed to disambiguate verification link from static links: %v", err)
+	}
+	assertExtractedLink(t, v, msg.ID, verifyLinkOK)
+}

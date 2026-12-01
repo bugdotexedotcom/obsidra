@@ -446,7 +446,7 @@ without two processor references; a unit claim without the settled minor-unit am
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="payment-abuse"` for the chain skeleton and proof bar; use
+1. `chain-building` with `vulnclass="payment-abuse"` for the chain skeleton and proof bar; use
    `"business-logic"`, `"coupon-abuse"` or `"race-condition"` when the round targets the rail-side
    primitive rather than settlement.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the storefront and

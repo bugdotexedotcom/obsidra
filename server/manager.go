@@ -1511,9 +1511,12 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 		timeout = t.TimeoutSeconds
 	}
 	m.mu.RUnlock()
-	dl, err := m.pg.StampFirstRun(n, timeout)
-	if err != nil {
-		return 0, err
+	var dl *time.Time
+	if m.pg != nil {
+		dl, err = m.pg.StampFirstRun(n, timeout)
+		if err != nil {
+			return 0, err
+		}
 	}
 	var dlUnix int64
 	if dl != nil {

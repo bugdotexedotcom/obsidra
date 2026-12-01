@@ -276,7 +276,7 @@ A storage dump is a credential. Treat replay as a separate, authorized step: sam
 - Redact customer data and anything identifying a real person or tenant. Host and node names may be truncated after the region and role token (for example `eu1-node-01.prod` keeps the region and the role and can lose the account id).
 - Stop once execution is proven: no persistence, no new accounts, no scheduled jobs, no web shell, no reverse shell. The research reached a reverse shell and backend secrets; read that as impact evidence, not as a to-do. Reproducing it is out of scope here.
 - Write the chain as the sequence you actually executed, one step per evidence line, with `report_finding`, `bind_finding_traffic` and the token redacted. Do not claim the RCE from a console screenshot alone: the command output is the proof, the console rendering is context.
-- Record the primitive with `record_fact`, and use `attack_chain_guide` to check the chain shape before writing the report.
+- Record the primitive with `record_fact`, and use `chain-building` to check the chain shape before writing the report.
 
 **Inference and out-of-scope notes**:
 

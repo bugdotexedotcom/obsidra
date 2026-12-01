@@ -64,6 +64,9 @@ func (s *Server) toolReconRun(opts recon.Options) actool.CoreTool {
 				}
 				return actool.Errorf(runErr.Error()), nil
 			}
+			if taskID != nil && *taskID > 0 && s != nil && s.m != nil && s.m.PG() != nil {
+				_, _ = s.m.PG().SyncReconObservationsToCanonical(ctx, *taskID)
+			}
 			result, err := jsonResult(run)
 			if runErr != nil {
 				result.IsError = true

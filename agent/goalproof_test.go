@@ -59,3 +59,65 @@ func TestProofGateMessagesAreActionable(t *testing.T) {
 		}
 	}
 }
+
+func TestProofGateVerdictAllowsExhaustedClassGoalWhenSurfaceCoveredAndDrained(t *testing.T) {
+	fullCov := &db.Coverage{Enabled: true, Denominator: 20, Tested: 20, Pct: pct(100)}
+	partialCov := &db.Coverage{Enabled: true, Denominator: 20, Tested: 8, Pct: pct(40)}
+
+	// Exhaustive negative closure of a class goal must be accepted once all intents
+	// have drained and in-scope coverage is complete.
+	if got := proofGateVerdictWithExhaustion("rce", db.KindFact, "", fullCov, 0, true, 0); got != "" {
+		t.Fatalf("expected exhausted class goal with full coverage and 0 active intents to pass, got %q", got)
+	}
+	// Must refuse if active/running intents remain.
+	if got := proofGateVerdictWithExhaustion("rce", db.KindFact, "", fullCov, 0, true, 1); !strings.Contains(got, "intent") {
+		t.Fatalf("expected active intents to block negative class-goal exhaustion, got %q", got)
+	}
+	// Must refuse if coverage is incomplete.
+	if got := proofGateVerdictWithExhaustion("rce", db.KindFact, "", partialCov, 0, true, 0); !strings.Contains(got, "untested") && !strings.Contains(got, "coverage") {
+		t.Fatalf("expected partial coverage to block negative class-goal exhaustion, got %q", got)
+	}
+}
+
+func TestCheckFindingMeetsGoalBarRejectsLowInfoAndUnderSeverityFindings(t *testing.T) {
+	// 1. Low/info findings must never close a hunting goal (reproduces Task 1962 Goal 9203 bug).
+	if issue := checkFindingMeetsGoalBar(
+		"Find high-impact, reproducible vulnerabilities in the ESPC training website (training.espc.com)",
+		"A verified, fully reproducible finding on training.espc.com",
+		"", "", "low", "info-disclosure",
+	); issue == "" {
+		t.Fatal("expected low-severity info-disclosure finding to be rejected for prove_goal")
+	}
+
+	// 2. Medium finding must be rejected when goal demands "high-impact" or "high-severity".
+	if issue := checkFindingMeetsGoalBar(
+		"Find high-impact vulnerabilities in training.espc.com",
+		"", "", "", "medium", "xss",
+	); issue == "" {
+		t.Fatal("expected medium-severity finding to be rejected when goal demands high-impact")
+	}
+
+	// 3. High or critical finding satisfies a "high-impact" goal.
+	if issue := checkFindingMeetsGoalBar(
+		"Find high-impact vulnerabilities in training.espc.com",
+		"", "", "", "high", "idor",
+	); issue != "" {
+		t.Fatalf("expected high-severity IDOR finding to satisfy high-impact goal, got %q", issue)
+	}
+
+	// 4. Critical-only goal rejects high-severity finding.
+	if issue := checkFindingMeetsGoalBar(
+		"Find critical-severity vulnerabilities in the SEMS UAT environment",
+		"", "", "", "high", "sqli",
+	); issue == "" {
+		t.Fatal("expected high-severity finding to be rejected when goal requires critical-severity")
+	}
+
+	// 5. Class-specific goal rejects mismatched finding class.
+	if issue := checkFindingMeetsGoalBar(
+		"Find and prove an RCE vulnerability",
+		"", "", "rce", "critical", "info-disclosure",
+	); issue == "" {
+		t.Fatal("expected info-disclosure finding to be rejected for an RCE class goal")
+	}
+}

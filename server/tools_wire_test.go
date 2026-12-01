@@ -143,3 +143,23 @@ func TestBoundAccountToolInjectedForWorker(t *testing.T) {
 		t.Fatal("obsidra_test_account leaked to an unbound agent")
 	}
 }
+
+// TestBuildDomainRegExcludesTasklessExplorationOnlyTools verifies that the
+// server-level fallback registry (which carries a nil ExplorationStore and
+// taskID=0) never exposes exploration-only tools like add_hint that would fail
+// 100% of the time when injected into a session without a task ToolSet.
+func TestBuildDomainRegExcludesTasklessExplorationOnlyTools(t *testing.T) {
+	reg := buildDomainReg(&db.AssetStore{})
+	if reg == nil {
+		t.Fatal("buildDomainReg returned nil for non-nil AssetStore")
+	}
+	if _, bad := reg["add_hint"]; bad {
+		t.Fatal("buildDomainReg exposed taskless add_hint handler with nil ExplorationStore")
+	}
+	if _, ok := reg["obsidra_test_account"]; !ok {
+		t.Fatal("buildDomainReg dropped non-exploration tool obsidra_test_account")
+	}
+	if _, ok := reg["list_assets"]; !ok {
+		t.Fatal("buildDomainReg dropped asset tool list_assets")
+	}
+}

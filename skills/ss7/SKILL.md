@@ -534,7 +534,7 @@ Start.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="ss7"` before the first request: the chain skeleton and proof
+1. `chain-building` with `vulnclass="ss7"` before the first request: the chain skeleton and proof
    bar; `family="telecom"` lists the sibling skills that own the adjacent surfaces.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the telecom asset is in
    scope and bounty eligible, and `action="detail"` for asset samples. It does not return policy text,

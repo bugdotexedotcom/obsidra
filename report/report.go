@@ -23,6 +23,9 @@ type Input struct {
 	// func renders the finding's model-authored prose only, which is what reports
 	// produced before evidence binding existed look like.
 	Evidence func(*db.Node) []CapturedExchange
+	// StandaloneReport returns the detailed triage report (findings.report) written
+	// by update_finding_report for a finding node, when available.
+	StandaloneReport func(*db.Node) string
 }
 
 type findingView struct {
@@ -114,6 +117,11 @@ func Markdown(in Input) string {
 			if f.Remediation != "" {
 				fmt.Fprintf(&b, "**Remediation:**\n\n%s\n\n", f.Remediation)
 			}
+			if in.StandaloneReport != nil {
+				if sr := sanitizeEmbeddedReportHeadings(strings.TrimSpace(in.StandaloneReport(rf.node))); sr != "" && sr != "# report" {
+					fmt.Fprintf(&b, "**Triage Report:**\n\n%s\n\n", sr)
+				}
+			}
 			// Every finding either carries captured traffic or says it does not. The
 			// gate turns that disclosure into a warning rather than silently passing
 			// model prose off as replayable proof.
@@ -137,4 +145,24 @@ func nz(s, d string) string {
 		return d
 	}
 	return s
+}
+
+// sanitizeEmbeddedReportHeadings demotes ATX headings (#, ##, ###) inside an
+// embedded standalone finding report to bold section labels so they cannot
+// collide with Gate's top-level "## Findings" / "### N. [SEV] Title" parser.
+func sanitizeEmbeddedReportHeadings(md string) string {
+	if md == "" || md == "# report" {
+		return ""
+	}
+	lines := strings.Split(strings.ReplaceAll(md, "\r\n", "\n"), "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "#") {
+			title := strings.TrimSpace(strings.TrimLeft(trimmed, "#"))
+			if title != "" {
+				lines[i] = "**" + title + "**"
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
 }

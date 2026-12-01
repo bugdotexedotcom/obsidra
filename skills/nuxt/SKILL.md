@@ -50,7 +50,7 @@ differences are the bypass surface.
   and with each role's token: the frontend gate (route guard) means
   nothing to a direct request — the classic Nuxt bypass shape.
 - Two-account differentials on id-carrying endpoints (the standard BOLA
-  battery via `attack_chain_guide` idor).
+  battery via `chain-building` idor).
 
 ### Middleware split
 - Route middleware that runs `process.client`-only logic (guards written

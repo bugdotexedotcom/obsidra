@@ -31,11 +31,14 @@ func (s *Server) startTrafficDiscoveryLoop(ctx context.Context) {
 		}
 		last := time.Now().Add(-24 * time.Hour)
 		for {
-			promoted, skipped := s.promoteCapturedEndpoints(ctx, last)
+			cycleStart := time.Now()
+			promoted, skipped, ok := s.promoteCapturedEndpointsWithStatus(ctx, last)
 			if promoted > 0 || skipped > 0 {
 				log.Printf("[discovery] traffic surface promotion: %d endpoint(s) upserted, %d candidate(s) outside active task scope", promoted, skipped)
 			}
-			last = time.Now()
+			if ok {
+				last = cycleStart
+			}
 			select {
 			case <-ctx.Done():
 				return
@@ -46,24 +49,29 @@ func (s *Server) startTrafficDiscoveryLoop(ctx context.Context) {
 }
 
 // promoteCapturedEndpoints reads parameterized exchanges captured since `since`
-// and upserts them as endpoint assets attached to a matching active task.
+// and upserts them as endpoint assets attached to every matching active task.
 func (s *Server) promoteCapturedEndpoints(ctx context.Context, since time.Time) (promoted, skipped int) {
+	promoted, skipped, _ = s.promoteCapturedEndpointsWithStatus(ctx, since)
+	return promoted, skipped
+}
+
+func (s *Server) promoteCapturedEndpointsWithStatus(ctx context.Context, since time.Time) (promoted, skipped int, ok bool) {
 	if s == nil || s.m == nil {
-		return 0, 0
+		return 0, 0, false
 	}
 	tr := s.m.Traffic()
 	as := s.m.Assets()
 	if tr == nil || as == nil || s.m.pg == nil {
-		return 0, 0
+		return 0, 0, false
 	}
 	candidates, err := tr.CapturedEndpoints(ctx, since, 50000)
 	if err != nil {
 		log.Printf("[discovery] captured endpoint read: %v", err)
-		return 0, 0
+		return 0, 0, false
 	}
 	scopes := s.trafficDiscoveryScopes(ctx)
 	if len(scopes) == 0 {
-		return 0, len(candidates)
+		return 0, len(candidates), true
 	}
 	for _, c := range candidates {
 		tasks := captureCandidateTasks(c, scopes)
@@ -71,19 +79,69 @@ func (s *Server) promoteCapturedEndpoints(ctx context.Context, since time.Time) 
 			skipped++
 			continue
 		}
-		if _, err := as.UpsertEndpoint(db.UpsertEndpointReq{
-			URL:    c.URL,
-			Method: c.Method,
-			Params: c.Params,
-			TaskID: tasks[0],
-		}); err != nil {
-			log.Printf("[discovery] upsert %s %s: %v", c.Method, c.URL, err)
+		if !upsertCandidateAcrossTasksWithCanonical(
+			c,
+			tasks,
+			func(req db.UpsertEndpointReq) (int64, error) {
+				return as.UpsertEndpoint(req)
+			},
+			func(taskID int64, assetID *int64, rawURL, method string, params []map[string]any) error {
+				_, cerr := s.m.pg.IngestCanonicalEndpoint(ctx, taskID, assetID, rawURL, method, "traffic", params)
+				return cerr
+			},
+		) {
 			skipped++
 			continue
 		}
 		promoted++
 	}
-	return promoted, skipped
+	return promoted, skipped, true
+}
+
+// upsertCandidateAcrossTasks attaches a discovered endpoint candidate to every
+// active task whose authorized scope covers the host, rather than only tasks[0].
+func upsertCandidateAcrossTasks(c traffic.CapturedEndpoint, tasks []int64, upsert func(db.UpsertEndpointReq) error) bool {
+	return upsertCandidateAcrossTasksWithCanonical(
+		c,
+		tasks,
+		func(req db.UpsertEndpointReq) (int64, error) {
+			return 0, upsert(req)
+		},
+		nil,
+	)
+}
+
+func upsertCandidateAcrossTasksWithCanonical(
+	c traffic.CapturedEndpoint,
+	tasks []int64,
+	upsert func(db.UpsertEndpointReq) (int64, error),
+	ingestCanonical func(taskID int64, assetID *int64, rawURL, method string, params []map[string]any) error,
+) bool {
+	anyOK := false
+	for _, taskID := range tasks {
+		assetID, err := upsert(db.UpsertEndpointReq{
+			URL:    c.URL,
+			Method: c.Method,
+			Params: c.Params,
+			TaskID: taskID,
+		})
+		if err != nil {
+			log.Printf("[discovery] upsert %s %s for task %d: %v", c.Method, c.URL, taskID, err)
+			continue
+		}
+		if ingestCanonical != nil {
+			var aidPtr *int64
+			if assetID > 0 {
+				aid := assetID
+				aidPtr = &aid
+			}
+			if cerr := ingestCanonical(taskID, aidPtr, c.URL, c.Method, c.Params); cerr != nil {
+				log.Printf("[discovery] canonical ingest %s %s for task %d: %v", c.Method, c.URL, taskID, cerr)
+			}
+		}
+		anyOK = true
+	}
+	return anyOK
 }
 
 // trafficDiscoveryScopes returns the authorized scope rows of non-terminal tasks.

@@ -22,13 +22,35 @@ import (
 //
 // An empty verdict means the proof is acceptable.
 func proofGateVerdict(goalVulnClass, evidenceKind, findingStatus string, coverage *db.Coverage, minCoveragePct float64) string {
+	return proofGateVerdictWithExhaustion(goalVulnClass, evidenceKind, findingStatus, coverage, minCoveragePct, false, 0)
+}
+
+// proofGateVerdictWithExhaustion evaluates whether an evidence node may close a goal.
+// When exhausted is false (default), a class goal requires a deliverable confirmed
+// finding. When exhausted is true, a class goal may be closed with a negative-summary
+// fact only if no open/running intents remain and in-scope coverage is complete.
+func proofGateVerdictWithExhaustion(goalVulnClass, evidenceKind, findingStatus string, coverage *db.Coverage, minCoveragePct float64, exhausted bool, activeIntents int) string {
 	goalClass := strings.TrimSpace(goalVulnClass)
 	if evidenceKind == db.KindFinding {
 		if findingStatus != "" && !db.DeliverableFindingStatus(findingStatus) {
 			return fmt.Sprintf("the finding behind this proof is %s, so it cannot prove a goal; record the result as a fact and keep hunting, or have an operator release the finding", findingStatus)
 		}
 	} else if goalClass != "" {
-		return fmt.Sprintf("this goal is about %q, so it needs a confirmed finding as evidence, not a %s; if the class was not reached, record that as a fact and leave the goal open", goalClass, evidenceKind)
+		if !exhausted {
+			return fmt.Sprintf("this goal is about %q, so it needs a confirmed finding as evidence, not a %s; if the class was not reached, record that as a fact and leave the goal open (or pass exhausted=true once all intents drain and scope coverage is complete)", goalClass, evidenceKind)
+		}
+		if activeIntents > 0 {
+			return fmt.Sprintf("%d open or running intent(s) are still active; wait for them to finish before closing class goal %q as exhausted", activeIntents, goalClass)
+		}
+		if coverage == nil || coverage.Denominator <= 0 || coverage.Tested < coverage.Denominator {
+			untested := 0
+			denom := 0
+			if coverage != nil {
+				denom = coverage.Denominator
+				untested = coverage.Denominator - coverage.Tested
+			}
+			return fmt.Sprintf("cannot close class goal %q as exhausted while coverage is incomplete (%d of %d in-scope assets untested); test the remaining surface first", goalClass, untested, denom)
+		}
 	}
 	if minCoveragePct > 0 && coverage != nil && coverage.Pct != nil {
 		if pct := *coverage.Pct; pct+0.05 < minCoveragePct {
@@ -39,11 +61,62 @@ func proofGateVerdict(goalVulnClass, evidenceKind, findingStatus string, coverag
 	return ""
 }
 
-// goalProofRequirements is the part of a goal payload the proof gate reads. Both fields are
-// optional: a goal without a class and without a quota behaves exactly as before.
+// goalProofRequirements is the part of a goal payload the proof gate reads.
 type goalProofRequirements struct {
-	VulnClass      string  `json:"vulnclass"`
-	CoverageMinPct float64 `json:"coverage_min_pct"`
+	Text            string  `json:"text"`
+	SuccessCriteria string  `json:"success_criteria"`
+	VulnClass       string  `json:"vulnclass"`
+	MinSeverity     string  `json:"min_severity"`
+	CoverageMinPct  float64 `json:"coverage_min_pct"`
+}
+
+var goalSevRank = map[string]int{
+	"info":          1,
+	"informational": 1,
+	"low":           1,
+	"medium":        2,
+	"high":          3,
+	"critical":      4,
+}
+
+// checkFindingMeetsGoalBar verifies that a finding used to prove a goal meets the
+// goal's minimum severity bar and class requirement. In bug-bounty hunting, low/info
+// findings (e.g. username enumeration or exposed package.json) are stepping-stone
+// leads, never campaign-ending goal proofs.
+func checkFindingMeetsGoalBar(goalText, successCriteria, goalMinSev, goalVulnClass, findingSeverity, findingVulnClass string) string {
+	sev := strings.ToLower(strings.TrimSpace(findingSeverity))
+	fClass := db.NormalizeIntentClass(findingVulnClass)
+	gClass := db.NormalizeIntentClass(goalVulnClass)
+
+	if gClass != "" && fClass != "" && gClass != fClass {
+		return fmt.Sprintf("this goal requires vulnerability class %q, but the evidence finding is %q; prove it with a confirmed %q finding instead", gClass, fClass, gClass)
+	}
+	if sev == "" {
+		return ""
+	}
+	combinedGoal := strings.ToLower(goalText + " " + successCriteria)
+	allowsLow := strings.Contains(combinedGoal, "low-severity") || strings.Contains(combinedGoal, "low severity") || strings.Contains(combinedGoal, "informational")
+	if (sev == "low" || sev == "info" || sev == "informational") && !allowsLow {
+		return fmt.Sprintf("a %s-severity finding (%s) cannot mark a hunting goal met: low/informational findings are stepping-stone leads, not goal-closing impact; keep the goal open and either chain/escalate this finding into a medium/high/critical exploit or continue hunting the target surface", sev, fClass)
+	}
+
+	requiredSev := strings.ToLower(strings.TrimSpace(goalMinSev))
+	if requiredSev == "" {
+		hasCrit := strings.Contains(combinedGoal, "critical-severity") || strings.Contains(combinedGoal, "critical severity") || strings.Contains(combinedGoal, "critical-impact") || strings.Contains(combinedGoal, "critical impact")
+		hasHigh := strings.Contains(combinedGoal, "high-impact") || strings.Contains(combinedGoal, "high impact") || strings.Contains(combinedGoal, "high-severity") || strings.Contains(combinedGoal, "high severity")
+		switch {
+		case hasCrit && !hasHigh:
+			requiredSev = "critical"
+		case hasHigh:
+			requiredSev = "high"
+		}
+	}
+	if requiredRank := goalSevRank[requiredSev]; requiredRank > 0 {
+		if gotRank := goalSevRank[sev]; gotRank > 0 && gotRank < requiredRank {
+			return fmt.Sprintf("this goal requires at least %s-severity impact, but the evidence finding is %s-severity (%s); escalate the finding into a higher-impact chain or keep hunting for a %s+ vulnerability before calling prove_goal", requiredSev, sev, fClass, requiredSev)
+		}
+	}
+	return ""
 }
 
 // completionBlockReason is the exhaustive-hunt completion gate. Bug bounty does not end
@@ -52,8 +125,15 @@ type goalProofRequirements struct {
 // only at a completion point (last goal, or goal_met), so ordinary per-goal proofs are
 // unaffected.
 func completionBlockReason(openIntents int, coverage *db.Coverage, coverageDisabled bool) string {
+	return completionBlockReasonWithRunning(openIntents, 0, coverage, coverageDisabled)
+}
+
+func completionBlockReasonWithRunning(openIntents, runningIntents int, coverage *db.Coverage, coverageDisabled bool) string {
 	if openIntents > 0 {
 		return fmt.Sprintf("%d open intent(s) are still pending; dispatch or close them before ending the task", openIntents)
+	}
+	if runningIntents > 0 {
+		return fmt.Sprintf("%d running intent(s) are still executing; wait for active workers to finish before ending the task", runningIntents)
 	}
 	if !coverageDisabled && coverage != nil && coverage.Denominator > 0 && coverage.Tested < coverage.Denominator {
 		return fmt.Sprintf("coverage is open: %d of %d in-scope assets are untested; test them (list_untested_assets) or record why they are unreachable before ending the task", coverage.Denominator-coverage.Tested, coverage.Denominator)

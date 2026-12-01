@@ -122,7 +122,7 @@ partner-anyone), with severity from the terminal roles' permissions.
 
 ## Chains
 
-Per `attack_chain_guide` (auth-bypass → cloud): CI/entry identity → this
+Per `chain-building` (auth-bypass → cloud): CI/entry identity → this
 federation bridge → `cloud-identity-chain` walk → provider surfaces. Audience
 absent → cross-service token replay chains with `request-signing-replay`
 thinking (token audience discipline is the same class everywhere).

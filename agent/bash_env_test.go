@@ -25,10 +25,8 @@ func TestProxyEnvExportsBrowserUserAgent(t *testing.T) {
 	if ua != obsidraUA {
 		t.Fatalf("two different identities in one run: %q vs %q", ua, obsidraUA)
 	}
-	for _, want := range []string{"Mozilla/5.0", "AppleWebKit"} {
-		if !strings.Contains(ua, want) {
-			t.Fatalf("UA %q is not browser-shaped", ua)
-		}
+	if !strings.Contains(ua, "Mozilla/5.0") || (!strings.Contains(ua, "AppleWebKit") && !strings.Contains(ua, "Gecko/")) {
+		t.Fatalf("UA %q is not browser-shaped", ua)
 	}
 	// Proxy entries still appear when a proxy is configured.
 	proxied := proxyEnv("127.0.0.1:8788", "")

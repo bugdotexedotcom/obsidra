@@ -631,7 +631,7 @@ client-side DOM change, a canned `id` sample.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="expression-language-injection"` for the
+1. `chain-building` with `vulnclass="expression-language-injection"` for the
    class skeleton and proof bar; `vulnclass="ssti"` for a template renderer;
    `text` when a name does not resolve.
 2. `program_intel` `action="scope"` with `platform` and `handle` for scope and

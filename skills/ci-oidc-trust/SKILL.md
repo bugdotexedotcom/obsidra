@@ -124,7 +124,7 @@ org-wildcarded.
 
 ## Chains
 
-Per `attack_chain_guide` (auth-bypass → cloud): fork PR → pwn-request →
+Per `chain-building` (auth-bypass → cloud): fork PR → pwn-request →
 `cloud-identity-chain` role walk → `aws`/`azure` skill surfaces for
 post-assumption actions (each gated by the engagement's cloud scope).
 

@@ -112,7 +112,7 @@ the finding; the control is B's uncached equivalent.
 
 `/api/users/[id]`-style handlers resolve the id with no framework ownership
 check. Standard two-principal A/B differential with own-id control; chain per
-`attack_chain_guide` (idor) into PATCH/DELETE/export siblings and batch
+`chain-building` (idor) into PATCH/DELETE/export siblings and batch
 endpoints.
 
 ### RSC payload exposure

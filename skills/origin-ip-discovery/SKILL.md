@@ -310,7 +310,7 @@ Do not stop because one source was empty. Do not re-mine a source already mined;
 | Host and SNI differential mechanics on a shared balancer | `recon-vhost-fuzzing` |
 | The origin hostname must become an asset with a note | `surface-mapping` (`insert_assets`: `ip` with `bound_domains`, then `service`) |
 | A candidate failed validation and a rerun must not repeat it | `record_fact` with the rejection reason |
-| The mounted chain needs its next step | `attack_chain_guide`; `skill_search` if the platform has no loaded skill |
+| The mounted chain needs its next step | `chain-building`; `skill_search` if the platform has no loaded skill |
 
 Register with `insert_assets` only the confirmed origin, write one `record_fact` per phase with sources and rejected candidates, and raise `report_finding` only when the differential exists. Hand the follow-up to the planner with `add_hint`. A candidate that failed belongs in a fact, not in the asset store.
 

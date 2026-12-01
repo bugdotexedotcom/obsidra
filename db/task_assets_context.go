@@ -48,8 +48,25 @@ target AS (
 tested AS (
   SELECT DISTINCT ea.asset_id
   FROM exploration_anchors ea
-  JOIN exploration_nodes en ON en.id=ea.node_id AND en.kind='fact'
+  JOIN exploration_nodes en ON en.id=ea.node_id
+    AND (en.kind IN ('fact','finding') OR (en.kind='intent' AND en.state IN ('done','exhausted')))
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
+  UNION
+  SELECT DISTINCT cr.asset_id
+  FROM canonical_routes cr
+  JOIN context_tasks ctx ON ctx.task_id=cr.task_id
+  WHERE cr.asset_id IS NOT NULL AND cr.provenance_sources @> '["traffic"]'::jsonb
+  UNION
+  SELECT DISTINCT a.id
+  FROM assets a
+  JOIN surface_verdict sv ON (
+    sv.surface = a.domain
+    OR sv.surface LIKE a.domain || '/%'
+    OR COALESCE(a.url,'') LIKE '%' || sv.surface || '%'
+  )
+  JOIN context_tasks ctx ON ctx.task_id=sv.task_id
+  WHERE a.type='endpoint' AND COALESCE(a.domain,'') <> ''
+    AND sv.verdict IN ('verified','not_confirmed','blocked','out_of_budget')
 )`
 
 // scopeTargetCTE selects every asset that BELONGS to the current task's (and its

@@ -654,7 +654,7 @@ A fabricated traffic id is worse than no binding.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="http-request-smuggling"` for the chain skeleton and proof bar.
+1. `chain-building` with `vulnclass="http-request-smuggling"` for the chain skeleton and proof bar.
 2. `program_intel` with `action="scope"` to confirm every host and port is in scope and the class is
    payable; `action="detail"` when severity is contested.
 3. `traffic_search` with `host` and `body_contains` (a framing header, the marker, an origin error

@@ -609,7 +609,7 @@ decision is `triage-validity`; both files, not this one, decide what the measure
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="model-extraction"` for the class skeleton (map the
+1. `chain-building` with `vulnclass="model-extraction"` for the class skeleton (map the
    behavior-exposing endpoints, prove meaningful extraction, state what was extracted and its
    impact) before spending the budget.
 2. `program_intel` with `action="scope"`, `platform` and `handle` for the model-related asset

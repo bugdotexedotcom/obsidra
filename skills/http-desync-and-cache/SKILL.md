@@ -519,7 +519,7 @@ finding itself.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="http-request-smuggling"` for the chain skeleton and proof bar;
+1. `chain-building` with `vulnclass="http-request-smuggling"` for the chain skeleton and proof bar;
    pass `text` with the feature description when a name does not resolve.
 2. `program_intel` `action="scope"` with `platform` and `handle` to confirm every host and port is in
    scope and the class is payable; `action="detail"` when severity or policy is contested.

@@ -1057,7 +1057,7 @@ access.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="broken-function-level-authorization"` before the first
+1. `chain-building` with `vulnclass="broken-function-level-authorization"` before the first
    request, for the chain skeleton and the proof bar; fall back to `text` with the action description
    when the name does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the host and the class
@@ -1084,7 +1084,7 @@ access.
    `evidence_version` actually read.
 8. `list_findings` or `list_task_findings` before filing to confirm the action is not already
    reported under another route or transport; one root cause, one finding.
-9. For chain escalation, `attack_chain_guide` on the second class, then `update_finding_escalation`
+9. For chain escalation, `chain-building` on the second class, then `update_finding_escalation`
    and `confirm_finding_escalation` with the demonstrated chain; `honeypot_check` before a broad
    action sweep on an unfamiliar host.
 

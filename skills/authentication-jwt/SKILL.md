@@ -1426,7 +1426,7 @@ that changed only the client's rendering; a single unpaced timing measurement on
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="authentication-jwt"` before the first request, for the chain
+1. `chain-building` with `vulnclass="authentication-jwt"` before the first request, for the chain
    skeleton and the proof bar this class expects; use `family="vulnerabilities"` or `text` when the
    name does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the host is in scope and
@@ -1454,7 +1454,7 @@ that changed only the client's rendering; a single unpaced timing measurement on
    `evidence_version` actually read.
 8. `list_findings` or `list_task_findings` before filing to confirm the root cause is not already
    reported under another route or verb; one root cause, one finding.
-9. For chain escalation, `attack_chain_guide` again on the second class, then
+9. For chain escalation, `chain-building` again on the second class, then
    `update_finding_escalation` and `confirm_finding_escalation` with the demonstrated chain, and
    `honeypot_check` before a long OTP or credential loop on an unfamiliar host.
 

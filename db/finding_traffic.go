@@ -320,6 +320,15 @@ func (d *DB) EditFindingTraffic(ctx context.Context, findingID, bindingID, versi
 			if n == 0 {
 				return ErrEvidenceNotFound
 			}
+			// Removing or changing the role of a bound evidence snapshot invalidates any
+			// prior verification verdict so a finding whose proof was removed or downgraded
+			// cannot pass triage on a stale verified status.
+			if remove || role != nil {
+				if _, err := tx.Exec(`UPDATE findings SET verification_status=$2, verification_note='evidence bindings modified since last verification' WHERE id=$1 AND verification_status=$3`,
+					findingID, VerificationNotAssessed, VerificationVerified); err != nil {
+					return err
+				}
+			}
 		}
 		return bumpEvidenceVersionTx(tx, findingID)
 	})

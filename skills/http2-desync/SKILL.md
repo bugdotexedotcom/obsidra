@@ -111,7 +111,7 @@ WAF/inspection for the whole connection.
 
 ## Chains
 
-Per `attack_chain_guide` (request smuggling): desync → victim request carries
+Per `chain-building` (request smuggling): desync → victim request carries
 your headers → auth-bypass or cache poisoning. Host/authority split →
 internal routing to origin-only paths. HPACK response confusion →
 `cache-poisoning`.

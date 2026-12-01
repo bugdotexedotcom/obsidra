@@ -4405,6 +4405,29 @@ func (s *Server) reportInput(ctx context.Context, t *Task) report.Input {
 	return report.Input{
 		Title: t.Description, Goal: t.Goal, GeneratedAt: time.Now(),
 		AssetCounts: counts, Findings: findings, Evidence: s.reportEvidence(ctx, t),
+		StandaloneReport: s.reportStandaloneFindingReport(t),
+	}
+}
+
+func (s *Server) reportStandaloneFindingReport(t *Task) func(*db.Node) string {
+	if s == nil || s.m == nil || s.m.pg == nil || t == nil {
+		return nil
+	}
+	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
+	meta, _ := s.m.pg.FindingMetaByNodeID(taskID)
+	return func(node *db.Node) string {
+		if node == nil {
+			return ""
+		}
+		m, ok := meta[node.ID]
+		if !ok || m.ID == 0 {
+			return ""
+		}
+		f, err := s.m.pg.GetFinding(m.ID)
+		if err != nil || f == nil {
+			return ""
+		}
+		return f.Report
 	}
 }
 

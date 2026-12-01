@@ -657,7 +657,7 @@ report.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="ai-agent-security"` for the class menu and the proof bar;
+1. `chain-building` with `vulnclass="ai-agent-security"` for the class menu and the proof bar;
    follow its pointer to the specialist skill once the surface is known.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the AI host is in scope
    and `eligible_for_submission`; `action="detail"` for the severity cap. Policy text is not returned
@@ -749,7 +749,7 @@ not install a fuzzer to answer a question one canary answers.
 - Rendering: `ai-output-handling`; tool output: `tool-response-smuggling`.
 - Authority: `ai-authorization`, `ai-database-access`; MCP: `mcp-plugin-injection`.
 - Persistence: `agent-memory-context-exploitation`, `rag-poisoning`.
-- Product-level AI SaaS checks: `ai-saas`; chain skeleton: `attack_chain_guide`; coverage and stops:
+- Product-level AI SaaS checks: `ai-saas`; chain skeleton: `chain-building`; coverage and stops:
   `coverage-and-stops`.
 
 ## Summary

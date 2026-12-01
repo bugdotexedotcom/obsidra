@@ -293,7 +293,7 @@ Stop when any of these is true, and record which one:
    is observed only for what the transcript shows.
 4. Report with `report_finding`, then bind exchanges with `bind_finding_traffic` using the roles
    baseline, proof and verification. When the recovered bytes are one hop in a chain, open
-   `attack_chain_guide` and hand back to the class owner for exploitation.
+   `chain-building` and hand back to the class owner for exploitation.
 
 ## Corpus Basis
 

@@ -445,7 +445,7 @@ bit with no stated consequence.
 - `record_fact` for the calibration table, the header audit and the branch verdict, with
   `confidence` observed or inferred and `asset_ids` for the target URL; `hunt_memory` before
   repeating a dead channel.
-- `attack_chain_guide` for the chain shape; `bind_finding_traffic` with the false-state run as
+- `chain-building` for the chain shape; `bind_finding_traffic` with the false-state run as
   `baseline` and the true-state run as `proof`; `report_finding`; `update_finding_report` for the
   browser and channel coverage.
 

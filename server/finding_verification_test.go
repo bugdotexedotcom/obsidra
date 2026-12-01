@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 	actool "obsidra-sdk/tool"
 	"obsidra/db"
 )
@@ -33,6 +36,86 @@ func TestShortQuoteCapsAtSixtyRunes(t *testing.T) {
 	long := strings.Repeat("é", 100)
 	if got := []rune(shortQuote(long)); len(got) != verificationNoteQuoteLen {
 		t.Fatalf("shortQuote kept %d runes, want %d", len(got), verificationNoteQuoteLen)
+	}
+}
+
+func TestQuoteInBodiesMatchesResponseHeadersForRedirectAndHeaderFindings(t *testing.T) {
+	bodies := []boundBody{
+		{
+			head:    normalizeEvidenceText("HTTP/1.1 302 Found\r\nLocation: https://attacker.example/oauth-callback\r\nContent-Length: 0\r\n"),
+			text:    "",
+			nonText: false,
+		},
+	}
+	quote := normalizeEvidenceText("Location: https://attacker.example/oauth-callback")
+	if !quoteInBodies(quote, bodies) {
+		t.Fatal("quoteInBodies failed to match decisive response header in 302 redirect with empty body")
+	}
+}
+
+func TestOOBHitMatchesQuoteAndDistinctBaselineControl(t *testing.T) {
+	hits := []db.OOBHit{
+		{
+			ID:         7,
+			Token:      "9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c",
+			Proto:      "http",
+			Method:     "GET",
+			Host:       "9f8e7d6c5b4a3f2e1d0c9b8a7f6e5d4c.oast.example",
+			Path:       "/ssrf-canary",
+			RemoteAddr: "198.51.100.42:54321",
+			UserAgent:  "Java/17.0.2",
+		},
+	}
+	if !oobHitMatchesQuote(normalizeEvidenceText("198.51.100.42:54321 Java/17.0.2"), hits) {
+		t.Fatal("oobHitMatchesQuote failed to match recorded OOB callback metadata")
+	}
+	if oobHitMatchesQuote(normalizeEvidenceText("192.0.2.99 unrelated"), hits) {
+		t.Fatal("oobHitMatchesQuote matched unrelated quote")
+	}
+
+	// Same-exchange proof and baseline must be rejected as a self-comparison.
+	sameBindings := []db.FindingTrafficBinding{
+		{Role: "proof", SnapshotID: "snap-1", Snapshot: db.TrafficEvidenceSnapshot{ID: "snap-1", SourceTrafficID: "ex-100"}},
+		{Role: "baseline", SnapshotID: "snap-2", Snapshot: db.TrafficEvidenceSnapshot{ID: "snap-2", SourceTrafficID: "ex-100"}},
+	}
+	if hasDistinctBaselineControl(sameBindings) {
+		t.Fatal("hasDistinctBaselineControl accepted identical SourceTrafficID for proof and baseline")
+	}
+
+	distinctBindings := []db.FindingTrafficBinding{
+		{Role: "proof", SnapshotID: "snap-1", Snapshot: db.TrafficEvidenceSnapshot{ID: "snap-1", SourceTrafficID: "ex-100"}},
+		{Role: "baseline", SnapshotID: "snap-2", Snapshot: db.TrafficEvidenceSnapshot{ID: "snap-2", SourceTrafficID: "ex-101"}},
+	}
+	if !hasDistinctBaselineControl(distinctBindings) {
+		t.Fatal("hasDistinctBaselineControl rejected distinct proof and baseline exchanges")
+	}
+}
+
+func TestDecodeEvidenceBodySupportsBrotliAndZstd(t *testing.T) {
+	want := "secret_canary_value_for_verification_12345"
+
+	var brBuf bytes.Buffer
+	bw := brotli.NewWriter(&brBuf)
+	if _, err := bw.Write([]byte(want)); err != nil {
+		t.Fatal(err)
+	}
+	if err := bw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	gotBr, truncBr, err := decodeEvidenceBody("HTTP/1.1 200 OK\r\nContent-Encoding: br\r\n", brBuf.Bytes(), verificationReadCap)
+	if err != nil || truncBr || string(gotBr) != want {
+		t.Fatalf("brotli decodeEvidenceBody = (%q, %v, %v), want (%q, false, nil)", string(gotBr), truncBr, err, want)
+	}
+
+	zw, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	zBytes := zw.EncodeAll([]byte(want), nil)
+	_ = zw.Close()
+	gotZstd, truncZstd, err := decodeEvidenceBody("HTTP/1.1 200 OK\r\nContent-Encoding: zstd\r\n", zBytes, verificationReadCap)
+	if err != nil || truncZstd || string(gotZstd) != want {
+		t.Fatalf("zstd decodeEvidenceBody = (%q, %v, %v), want (%q, false, nil)", string(gotZstd), truncZstd, err, want)
 	}
 }
 

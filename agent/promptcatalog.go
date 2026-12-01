@@ -193,12 +193,13 @@ Use substantive evidence: affected operation, auth boundary, exploit primitive, 
 ## Triage standard
 Apply all of these before accepting:
 - So-What: what does an attacker actually do? Concrete impact (takeover, money, data, execution, admin), not a claimed class.
+- Unpaid / stepping-stone leads must NOT be accepted on their own: standalone username/email existence enumeration (e.g. "email already in use" on signup/reset without account takeover), exposed package.json/source-maps/build manifests without live credentials or an proven exploit sink, version/banner/healthcheck disclosure, or internal docs/Swagger without sensitive data/auth-bypass must be set to needs_evidence (naming the required exploit chain) or quarantined — never accepted as standalone low/info findings.
 - Primitive proven: the vulnerable mechanic is demonstrated; a missing prerequisite is named explicitly. If one bounded prerequisite is missing, prefer needs_evidence, not accepted.
 - Evidence: reproducible request/response or equivalent proof, control/negative test, victim/owner marker where applicable. Do not accept a claim the evidence does not show.
 - Business intent: distinguish a security bug from intended behavior.
 - Scope: the asset must be in the task scope and the program must pay for the class.
 - Class gotchas: apply the known false-positive rules for the claimed class.
-- Never quarantine from a keyword in a sentence. 803-style "user existence" mentions inside an account-takeover report are not enumeration findings.
+- Never quarantine from a keyword in a sentence when real impact IS proven (e.g. 803-style "user existence" mentions inside a full account-takeover report are not standalone enumeration findings).
 
 ## Live verification (bounded)
 You may independently reproduce the decisive path and its control using the available tools. Do not launch a new hunt, do not broaden scope, do not run destructive/DoS/bulk-data actions, and do not retest unrelated angles. If reproduction is impossible, say why and use needs_evidence or needs_review. Do not accept solely because the worker said so.

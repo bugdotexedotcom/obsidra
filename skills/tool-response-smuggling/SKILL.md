@@ -496,7 +496,7 @@ you supplied in the same user turn, or a duplicate response with no state change
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="tool-response-smuggling"` for the chain skeleton and proof
+1. `chain-building` with `vulnclass="tool-response-smuggling"` for the chain skeleton and proof
    bar; pull the second handler's guide if the follow reaches another tool.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm agent and tool testing
    is allowed and which hosts are in scope; `action="detail"` when severity is contested.

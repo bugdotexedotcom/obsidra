@@ -1002,14 +1002,13 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			log.Printf("[planner] task %s planning failed: %v", t.ID, err)
 		case met:
 			log.Printf("[planner] task %s judged the goals reached: %s", t.ID, reason)
-			// All goals reached → persist the task state as done (the frontend DTO shows this terminal state first).
-			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
+			// All goals reached → persist the task state as done via first-terminal-writer CAS
+			// so a concurrent timeout settlement is never overwritten.
+			if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
 				log.Printf("[planner] task %s failed to persist completion: %v", t.ID, err)
+			} else if won {
+				e.cancelExec(t.ID, agent.AbortGoalMet)
 			}
-			// Task judged complete → cancel the running workers at once: whatever intents they hold no longer matter.
-			// The next worker loop iteration hits the terminal gate and claims no new intent; the cancelled batch goes through the "task already complete" branch
-			// below and is recorded as stopped (not blocked).
-			e.cancelExec(t.ID, agent.AbortGoalMet)
 		default:
 			log.Printf("[planner] task %s planning finished", t.ID)
 		}

@@ -32,3 +32,13 @@ func TestCompletionBlockReason(t *testing.T) {
 		t.Fatalf("empty denominator (scope not anchored) should not invent a failure, got %q", got)
 	}
 }
+
+func TestCompletionBlockReasonBlocksWhileRunningIntentsRemain(t *testing.T) {
+	done := &db.Coverage{Denominator: 10, Tested: 10, Pct: gatePct(1)}
+	if got := completionBlockReasonWithRunning(0, 2, done, false); got == "" {
+		t.Fatal("running sibling intents must block completion so active workers are not cancelled prematurely")
+	}
+	if got := completionBlockReasonWithRunning(0, 0, done, false); got != "" {
+		t.Fatalf("0 open and 0 running intents with full coverage should allow completion, got %q", got)
+	}
+}

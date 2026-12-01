@@ -590,7 +590,7 @@ with no ledger read; value created but never read back. State the frequency and 
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="payment-abuse"` before the first probe for the chain skeleton
+1. `chain-building` with `vulnclass="payment-abuse"` before the first probe for the chain skeleton
    and proof bar; `text` with the finding summary when the class does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` confirms each host is in scope;
    `action="detail"` gives the summary. It returns no policy text, so financial-action and sandbox

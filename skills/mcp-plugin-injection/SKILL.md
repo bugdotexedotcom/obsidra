@@ -630,7 +630,7 @@ config or manifest that selected the server: the bug is often a trusted file it 
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="mcp-plugin-injection"` for the chain skeleton and proof
+1. `chain-building` with `vulnclass="mcp-plugin-injection"` for the chain skeleton and proof
    bar; the follow often crosses into `agent-tool-abuse`'s ladder, so pull that guide too.
 2. `program_intel` with `action="scope"`, `platform` (`hackerone` or `bugcrowd`) and `handle` to
    confirm MCP and agent-infrastructure testing are allowed; `action="detail"` when severity is

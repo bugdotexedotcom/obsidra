@@ -111,7 +111,7 @@ directives give hijack primitives even without script execution.
 
 ## Chains
 
-Per `attack_chain_guide` (xss): CSP bypass → stored/reflected injection →
+Per `chain-building` (xss): CSP bypass → stored/reflected injection →
 victim-session actions. Nonce leak → `mutation-xss` mXSS payload that carries
 the nonce attribute through the parser. Upload gadget → `insecure-file-uploads`
 chain into same-origin content.

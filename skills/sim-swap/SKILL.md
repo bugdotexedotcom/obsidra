@@ -735,7 +735,7 @@ protected store.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="sim-swap"` before the first request. It returns the
+1. `chain-building` with `vulnclass="sim-swap"` before the first request. It returns the
    chain skeleton and the proof bar for this class; `family="telecom"` shows the sibling skills
    that own the adjacent surfaces (SMS, voice, eSIM provisioning, signaling).
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the carrier,

@@ -493,7 +493,7 @@ A chain row needs a demonstrated postcondition; framing without impact is not a 
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="clickjacking"` before the first request; fall back to
+1. `chain-building` with `vulnclass="clickjacking"` before the first request; fall back to
    `family="vulnerabilities"` or `text` when the name does not resolve.
 2. `program_intel` with `action="scope"` to confirm the host and class in scope; `action="detail"` when
    the policy bounds account testing or excludes UI redressing.

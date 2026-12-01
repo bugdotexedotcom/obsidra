@@ -556,7 +556,7 @@ three decimals in the report body and keep the full value in the fact.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="location-services"` before the first locate for the
+1. `chain-building` with `vulnclass="location-services"` before the first locate for the
    chain skeleton and proof bar; `text` when the name does not resolve, `family="telecom"` for
    the sibling skills.
 2. `program_intel` with `action="scope"`, `platform` and `handle` for in-scope location assets

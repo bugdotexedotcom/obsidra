@@ -748,7 +748,7 @@ evidence.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="race-condition"` before the first request, for the
+1. `chain-building` with `vulnclass="race-condition"` before the first request, for the
    chain skeleton and the proof bar; `text` matching when the name does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the host is in scope
    and the class is payable; `action="detail"` when the policy bounds state change, account

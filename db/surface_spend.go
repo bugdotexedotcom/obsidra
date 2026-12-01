@@ -4,7 +4,7 @@ import "fmt"
 
 // AutoOutOfBudgetIntents is how many intents one surface may consume without a
 // verified finding before it is closed as out_of_budget. A var so tests can shrink it.
-var AutoOutOfBudgetIntents = 8
+var AutoOutOfBudgetIntents = 32
 
 // RecordSurfaceIntentSpend adds one intent to a surface's spend and closes the surface
 // as out_of_budget once the threshold is reached, unless a verdict already exists.

@@ -818,7 +818,7 @@ without a cross-session read, and a public page presented as a leak.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="web-cache-deception"` for the chain skeleton and the proof
+1. `chain-building` with `vulnclass="web-cache-deception"` for the chain skeleton and the proof
    bar before spending a round.
 2. `program_intel` with `action="scope"` and the platform and handle to confirm every host in the
    sweep is in scope; `action="detail"` when severity is contested.

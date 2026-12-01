@@ -487,7 +487,7 @@ needs met is not a finding.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="crlf-injection"` for the chain skeleton and proof bar.
+1. `chain-building` with `vulnclass="crlf-injection"` for the chain skeleton and proof bar.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm host and class are in
    scope and payable; `action="detail"` when severity is contested or header issues are capped.
 3. `traffic_search` with `host` and `body_contains` (marker, `Set-Cookie`, the parameter) to find a

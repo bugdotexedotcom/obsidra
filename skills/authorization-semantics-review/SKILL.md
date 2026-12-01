@@ -248,7 +248,7 @@ route with no deny control, a reflected payload, a scanner assertion.
   what was tested.
 - `program_intel` for scope facts and limits, `service_intel` for the product fingerprint that default-configuration
   predicates are matched to, `honeypot_check` before trusting an easy allow on an odd service.
-- `hunt_memory` before repeating a dead direction; `attack_chain_guide` for the chain shape; `record_fact` for the
+- `hunt_memory` before repeating a dead direction; `chain-building` for the chain shape; `record_fact` for the
   predicate sentence and control results with `confidence` observed or inferred; `report_finding`,
   `bind_finding_traffic`, `update_finding_report` for the finding.
 

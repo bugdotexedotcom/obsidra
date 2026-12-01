@@ -824,7 +824,7 @@ the cookie and the profile page it unlocks.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="ldap-injection"` for the class skeleton and the proof bar
+1. `chain-building` with `vulnclass="ldap-injection"` for the class skeleton and the proof bar
    before spending the round.
 2. `program_intel` with `action="scope"`, `platform` (`hackerone` or `bugcrowd`) and `handle` to
    confirm the host is in scope and authentication testing is allowed; `action="detail"` when

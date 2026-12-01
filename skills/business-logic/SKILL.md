@@ -566,7 +566,7 @@ hit, never invented volume.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="business-logic"` before the first probe for the chain
+1. `chain-building` with `vulnclass="business-logic"` before the first probe for the chain
    skeleton and proof bar; `text` with the finding summary, `family="vulnerabilities"` for siblings.
 2. `program_intel` with `action="scope"`, `platform` and `handle` confirms each host is in scope;
    `action="detail"` gives the summary. It returns no policy text, so authorization for financial

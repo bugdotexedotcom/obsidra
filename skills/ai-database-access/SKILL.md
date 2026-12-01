@@ -574,7 +574,7 @@ tool call. Both are hypotheses until the store's output appears.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="ai-database-access"` for the chain skeleton and the proof
+1. `chain-building` with `vulnclass="ai-database-access"` for the chain skeleton and the proof
    bar; when the chain reaches a tool handler, pull that handler's guide too.
 2. `program_intel` with `action="scope"`, `platform` (`hackerone` or `bugcrowd`) and `handle` to
    confirm AI and data-access testing are allowed; `action="detail"` when severity is contested.

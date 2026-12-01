@@ -577,7 +577,7 @@ Pushback and the answer:
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="nosql-injection"` for the chain skeleton and the proof bar.
+1. `chain-building` with `vulnclass="nosql-injection"` for the chain skeleton and the proof bar.
 2. `program_intel` with `action="scope"`, `platform` (`hackerone` or `bugcrowd`) and `handle` to
    confirm the host and class are in scope; `action="detail"` when severity is contested.
 3. `traffic_search` with `host`, `contains` (`login`, `reset`, `/graphql`) and `body_contains`

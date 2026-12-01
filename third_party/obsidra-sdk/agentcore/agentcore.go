@@ -334,6 +334,9 @@ func NewSession(opts Options) *Session {
 	// or by setting Options.DisableBackgroundTasks for this session only.
 	if !tool.BackgroundTasksDisabled() && !opts.DisableBackgroundTasks {
 		if mgr, err := tool.NewManager(s.sessionID); err == nil {
+			if opts.ToolOutputDir != "" {
+				mgr.SetArchiveDir(opts.ToolOutputDir)
+			}
 			s.tasks = mgr
 			tools = append(tools, tool.NewTaskOutput(), tool.NewTaskStop(), tool.NewTaskList(), tool.NewMonitor())
 		}

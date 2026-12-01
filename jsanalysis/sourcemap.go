@@ -28,6 +28,7 @@ type sourceMapResult struct {
 	url       string
 	recovered bool
 	sources   []string
+	content   []byte
 	warnings  []string
 	degraded  bool
 }
@@ -64,7 +65,7 @@ func analyzeSourceMap(body []byte, opts Options, resolver referenceResolver) sou
 	out.reference = reference
 	if strings.HasPrefix(reference, "data:") {
 		out.url = reference
-		sources, err := decodeInlineSourceMap(reference)
+		sources, content, err := decodeInlineSourceMap(reference)
 		if err != nil {
 			out.warnings = append(out.warnings, "The inline source map could not be parsed, so original sources were not recovered.")
 			out.degraded = true
@@ -72,6 +73,7 @@ func analyzeSourceMap(body []byte, opts Options, resolver referenceResolver) sou
 		}
 		out.recovered = true
 		out.sources = sources
+		out.content = content
 		return out
 	}
 	kind := classifyReference(reference)
@@ -83,7 +85,7 @@ func analyzeSourceMap(body []byte, opts Options, resolver referenceResolver) sou
 	if strings.TrimSpace(opts.Workspace) == "" {
 		return out
 	}
-	sources, ok, warning := recoverLocalSourceMap(reference, strings.TrimSpace(opts.Workspace))
+	sources, content, ok, warning := recoverLocalSourceMap(reference, strings.TrimSpace(opts.Workspace))
 	if warning != "" {
 		out.warnings = append(out.warnings, warning)
 		out.degraded = true
@@ -92,6 +94,7 @@ func analyzeSourceMap(body []byte, opts Options, resolver referenceResolver) sou
 	if ok {
 		out.recovered = true
 		out.sources = sources
+		out.content = content
 	}
 	return out
 }
@@ -99,26 +102,26 @@ func analyzeSourceMap(body []byte, opts Options, resolver referenceResolver) sou
 // recoverLocalSourceMap reads a workspace-local source map. It returns a
 // warning when the reference or the local layout is unsafe; a plain missing
 // file is not a warning because recovery is opportunistic.
-func recoverLocalSourceMap(reference, workspace string) (sources []string, ok bool, warning string) {
+func recoverLocalSourceMap(reference, workspace string) (sources []string, content []byte, ok bool, warning string) {
 	if urlSchemePattern.MatchString(reference) || strings.HasPrefix(reference, "//") {
 		// Remote references stay candidates; no local file can satisfy them.
-		return nil, false, ""
+		return nil, nil, false, ""
 	}
 	if strings.HasPrefix(reference, "/") || strings.ContainsAny(reference, "\\\x00") {
-		return nil, false, "The source map reference is not path-local, so local recovery was skipped."
+		return nil, nil, false, "The source map reference is not path-local, so local recovery was skipped."
 	}
 	for _, segment := range strings.Split(reference, "/") {
 		if segment == ".." || segment == "" {
-			return nil, false, "The source map reference escapes the workspace, so local recovery was skipped."
+			return nil, nil, false, "The source map reference escapes the workspace, so local recovery was skipped."
 		}
 	}
 	root, err := os.Lstat(workspace)
 	if err != nil || !root.IsDir() || root.Mode()&os.ModeSymlink != 0 {
-		return nil, false, "The source map workspace is not a trusted directory, so recovery was refused."
+		return nil, nil, false, "The source map workspace is not a trusted directory, so recovery was refused."
 	}
 	clean := filepath.Clean(filepath.FromSlash(reference))
 	if clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) || filepath.IsAbs(clean) {
-		return nil, false, "The source map reference escapes the workspace, so local recovery was skipped."
+		return nil, nil, false, "The source map reference escapes the workspace, so local recovery was skipped."
 	}
 	current := workspace
 	components := strings.Split(clean, string(filepath.Separator))
@@ -128,47 +131,49 @@ func recoverLocalSourceMap(reference, workspace string) (sources []string, ok bo
 		info, err := os.Lstat(current)
 		if err != nil {
 			if os.IsNotExist(err) && i == len(components)-1 {
-				return nil, false, ""
+				return nil, nil, false, ""
 			}
-			return nil, false, "The local source map could not be inspected, so recovery was skipped."
+			return nil, nil, false, "The local source map could not be inspected, so recovery was skipped."
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			if i == len(components)-1 {
-				return nil, false, "The local source map is a symlink, so recovery was refused."
+				return nil, nil, false, "The local source map is a symlink, so recovery was refused."
 			}
-			return nil, false, "The local source map path crosses a symlink, so recovery was refused."
+			return nil, nil, false, "The local source map path crosses a symlink, so recovery was refused."
 		}
 		if i < len(components)-1 && !info.IsDir() {
-			return nil, false, "The local source map path crosses a non-directory, so recovery was refused."
+			return nil, nil, false, "The local source map path crosses a non-directory, so recovery was refused."
 		}
 		if i == len(components)-1 {
 			final = info
 		}
 	}
 	if final == nil || !final.Mode().IsRegular() {
-		return nil, false, "The local source map is not a regular file, so recovery was refused."
+		return nil, nil, false, "The local source map is not a regular file, so recovery was refused."
 	}
 	if final.Size() > maxSourceMapBytes {
-		return nil, false, "The local source map exceeds the recovery size limit, so it was not read."
+		return nil, nil, false, "The local source map exceeds the recovery size limit, so it was not read."
 	}
 	raw, err := os.ReadFile(filepath.Join(workspace, clean))
 	if err != nil {
-		return nil, false, "The local source map could not be read, so recovery was skipped."
+		return nil, nil, false, "The local source map could not be read, so recovery was skipped."
 	}
-	sources, err = parseSourceMapSources(raw)
+	sources, content, err = parseSourceMapSources(raw)
 	if err != nil {
-		return nil, false, "The local source map could not be parsed, so original sources were not recovered."
+		return nil, nil, false, "The local source map could not be parsed, so original sources were not recovered."
 	}
-	return sources, true, ""
+	return sources, content, true, ""
 }
 
-// parseSourceMapSources extracts the bounded original source names.
-func parseSourceMapSources(raw []byte) ([]string, error) {
+// parseSourceMapSources extracts the bounded original source names and embedded
+// sourcesContent bodies so endpoints and call sites in unminified sources can be mined.
+func parseSourceMapSources(raw []byte) ([]string, []byte, error) {
 	var document struct {
-		Sources []string `json:"sources"`
+		Sources        []string `json:"sources"`
+		SourcesContent []string `json:"sourcesContent"`
 	}
 	if err := json.Unmarshal(raw, &document); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	out := make([]string, 0, min(len(document.Sources), maxSourceMapSources))
 	for _, source := range document.Sources {
@@ -181,20 +186,38 @@ func parseSourceMapSources(raw []byte) ([]string, error) {
 			break
 		}
 	}
-	return out, nil
+	var contentBuf strings.Builder
+	for i, srcBody := range document.SourcesContent {
+		if i >= maxSourceMapSources || contentBuf.Len() >= maxSourceMapBytes {
+			break
+		}
+		srcBody = strings.TrimSpace(srcBody)
+		if srcBody == "" {
+			continue
+		}
+		rem := maxSourceMapBytes - contentBuf.Len()
+		if len(srcBody) > rem {
+			srcBody = srcBody[:rem]
+		}
+		if contentBuf.Len() > 0 {
+			contentBuf.WriteByte('\n')
+		}
+		contentBuf.WriteString(srcBody)
+	}
+	return out, []byte(contentBuf.String()), nil
 }
 
-func decodeInlineSourceMap(reference string) ([]string, error) {
+func decodeInlineSourceMap(reference string) ([]string, []byte, error) {
 	comma := strings.Index(reference, ",")
 	if comma < 0 {
-		return nil, errors.New("jsanalysis: data source map has no payload")
+		return nil, nil, errors.New("jsanalysis: data source map has no payload")
 	}
 	payload := reference[comma+1:]
 	var raw []byte
 	if strings.Contains(reference[:comma], ";base64") {
 		decoded, err := base64.StdEncoding.DecodeString(payload)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		raw = decoded
 	} else {
@@ -204,7 +227,7 @@ func decodeInlineSourceMap(reference string) ([]string, error) {
 		raw = []byte(payload)
 	}
 	if len(raw) > maxSourceMapBytes {
-		return nil, errors.New("jsanalysis: data source map exceeds the recovery size limit")
+		return nil, nil, errors.New("jsanalysis: data source map exceeds the recovery size limit")
 	}
 	return parseSourceMapSources(raw)
 }

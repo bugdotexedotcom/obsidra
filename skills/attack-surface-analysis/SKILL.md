@@ -339,7 +339,7 @@ bar, class.
  "class": "BOLA", "assets": [412, 419], "source": "traffic row plus 4c9a.js:1", "cost": 1}
 ```
 
-`attack_chain_guide` supplies the chain skeleton and proof bar once the intent is
+`chain-building` supplies the chain skeleton and proof bar once the intent is
 claimed. An intent without an evidence bar is a wish; without a surface, a topic.
 
 Registration recap, one batch per merge, ids used, facts after:

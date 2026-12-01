@@ -375,7 +375,7 @@ your own account.
   introspection dump on an odd host.
 - `record_fact` for the fingerprint, schema snapshot hash and branch verdict with `confidence`
   observed or inferred; `hunt_memory` before repeating a dead branch.
-- `attack_chain_guide` for the chain shape; `bind_finding_traffic` with the denial as `baseline`
+- `chain-building` for the chain shape; `bind_finding_traffic` with the denial as `baseline`
   and the allow as `proof`; `report_finding`; `update_finding_report` for the coverage matrix.
 
 ## Stop Rules

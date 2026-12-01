@@ -834,7 +834,7 @@ body: mask the number to the last four digits and keep the raw value in the evid
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="voice-otp-bypass"` before the first request. It returns
+1. `chain-building` with `vulnclass="voice-otp-bypass"` before the first request. It returns
    the chain skeleton and the proof bar for this class; use `text` when the name does not
    resolve, and `family="telecom"` to see the sibling skills that own adjacent surfaces.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the voice channel

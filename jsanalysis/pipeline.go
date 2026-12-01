@@ -114,6 +114,20 @@ func Analyze(file File, body []byte, opts Options) (result Result, err error) {
 	sourceMap := analyzeSourceMap(body, opts, resolver)
 	warnings = append(warnings, sourceMap.warnings...)
 	degraded = degraded || sourceMap.degraded
+	if len(sourceMap.content) > 0 {
+		smExtract := extractCandidates(sourceMap.content, file.URL, resolver, filter)
+		seenCand := make(map[string]bool, len(extraction.candidates))
+		for _, c := range extraction.candidates {
+			seenCand[c.Method+"|"+c.URL] = true
+		}
+		for _, c := range smExtract.candidates {
+			key := c.Method + "|" + c.URL
+			if !seenCand[key] {
+				seenCand[key] = true
+				extraction.candidates = append(extraction.candidates, c)
+			}
+		}
+	}
 
 	status := db.JSStatusAnalyzed
 	if degraded {

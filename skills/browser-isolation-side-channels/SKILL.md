@@ -104,7 +104,7 @@ or as the amplifier of another finding.
 
 ## Chains
 
-Per `attack_chain_guide` (info-disclosure / business-logic): existence oracle
+Per `chain-building` (info-disclosure / business-logic): existence oracle
 → user enumeration → `broken-authentication` reporting; result-count oracle →
 query inference; COOP-absent handle → full XS-Leak suites on modern engines.
 

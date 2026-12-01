@@ -179,7 +179,7 @@ handoff, and it is cheap to do from one benign request and one probe.
 
 ```bash
 # in-image: curl, python3, jq
-# platform: attack_chain_guide(vulnclass="command-injection") for the chain skeleton and proof bar
+# platform: chain-building(vulnclass="command-injection") for the chain skeleton and proof bar
 # platform: program_intel(action="scope", platform="<platform>", handle="<handle>") for scope and rules
 BASE=https://app.example
 WORK=/tmp/cmdi; mkdir -p "$WORK"; cd "$WORK" || exit 1
@@ -841,7 +841,7 @@ command that the wrapper never ran.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="command-injection"` before the first payload, for the chain
+1. `chain-building` with `vulnclass="command-injection"` before the first payload, for the chain
    skeleton and the proof bar; fall back to `text` with the feature description when the name does
    not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the host and the class
@@ -874,7 +874,7 @@ command that the wrapper never ran.
 10. `list_findings` or `list_task_findings` before filing to confirm the same sink is not already
     reported; one root cause, one finding, with sibling parameters as variants.
 11. `honeypot_check` before escalating on an unfamiliar host or before a broad command sweep;
-    `attack_chain_guide` on the escalation class, then `update_finding_escalation` and
+    `chain-building` on the escalation class, then `update_finding_escalation` and
     `confirm_finding_escalation` when the chain reaches infrastructure or credentials.
 
 ## Corpus basis

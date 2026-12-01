@@ -1446,3 +1446,38 @@ func TestAccountImportAcceptsADefaultProviderAddressWithoutTaskOptIn(t *testing.
 		t.Fatalf("stored provider/email = %q / %q", stored.Provider, stored.Email)
 	}
 }
+
+// In live campaigns, 154/221 verify failures occurred because workers called verify
+// without link_regex on HTML confirmation emails (which skipped link extraction and
+// hit ErrNoVerification or footer-year ErrAmbiguousVerification). When link_regex is
+// omitted and the message has a single confirmation link on the account's own host,
+// verify must extract it automatically.
+func TestAccountVerifyExtractsHostLinkWhenLinkRegexOmitted(t *testing.T) {
+	vault := newFakeAccountVault(account.Account{
+		ID:       "acc-link-default",
+		Host:     "target.example",
+		Provider: "mailtm",
+		Email:    "agent@mail.example",
+		Status:   "pending_verification",
+	})
+	mailbox := &fakeAccountMailbox{
+		msg: account.Message{
+			ID:      "msg-html-1",
+			To:      []string{"agent@mail.example"},
+			Subject: "Confirm your account",
+			HTML: `<html><body>
+				<a href="https://target.example/">Home</a>
+				<a href="https://target.example/auth/verify?token=xyz987654">Verify Account</a>
+				<footer>© 2026 Target Corp. <a href="https://target.example/privacy">Privacy</a></footer>
+			</body></html>`,
+		},
+	}
+	coreTool := newAccountToolForTest(vault, mailbox, time.Now)
+	result := callAccountTool(t, coreTool, `{"action":"verify","id":"acc-link-default","reveal":true}`)
+	if result.IsError {
+		t.Fatalf("verify without link_regex failed on host verification link: %s", result.Flatten())
+	}
+	if !strings.Contains(result.Flatten(), "https://target.example/auth/verify?token=xyz987654") {
+		t.Fatalf("verify output missing extracted link: %s", result.Flatten())
+	}
+}

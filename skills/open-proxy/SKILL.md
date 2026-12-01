@@ -539,7 +539,7 @@ but whose value you did not need.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="open-proxy"` for the chain skeleton and proof bar; pass `text`
+1. `chain-building` with `vulnclass="open-proxy"` for the chain skeleton and proof bar; pass `text`
    with the feature description when the name does not resolve.
 2. `program_intel` `action="scope"` with `platform` and `handle` to confirm every host, port and
    internal-probing question is in scope and payable; `action="detail"` when policy bounds reach.

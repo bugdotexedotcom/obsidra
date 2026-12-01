@@ -949,7 +949,7 @@ never executed, and any extraction that cannot be reproduced from the capture.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="sql-injection"` for the chain skeleton and proof bar before spending the round.
+1. `chain-building` with `vulnclass="sql-injection"` for the chain skeleton and proof bar before spending the round.
 2. `program_intel` with `action="scope"` (platform plus handle) to confirm the host and parameter are in scope and the class is payable; `action="detail"` for the payout table when severity is contested.
 3. `traffic_search` with `host`, `contains` and `body_contains` to find the request that reached the sink; `traffic_get` with the row `id` for the raw pair. Reuse before re-sending.
 4. `obsidra_test_account` with `action="plan"` then `action="register"` when the sink is authenticated; two identities so extraction proves another principal's data rather than your own.

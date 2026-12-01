@@ -118,7 +118,7 @@ bypassing DLP/intercept; internal topology disclosure from candidate lines.
 
 ## Chains
 
-Per `attack_chain_guide` (ssrf / auth-bypass): TURN open relay → internal
+Per `chain-building` (ssrf / auth-bypass): TURN open relay → internal
 reach; candidate injection → `webrtc-srtp-identity` substitution → full peer
 impersonation; data channel shadow egress → `business-logic` action replay
 where HTTP auth is bypassed channel-side.

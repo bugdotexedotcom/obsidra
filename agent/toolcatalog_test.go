@@ -106,3 +106,17 @@ func TestToolCatalogsAdvertiseUniqueNames(t *testing.T) {
 		}
 	}
 }
+
+func TestWorkerToolsIncludesAddHint(t *testing.T) {
+	ts := NewToolSet(nil, "worker")
+	found := false
+	for _, tool := range ts.WorkerTools() {
+		if tool.Name() == "add_hint" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatal("WorkerTools() does not include add_hint; workers fall back to taskless domainReg injection")
+	}
+}

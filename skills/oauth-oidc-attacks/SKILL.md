@@ -541,7 +541,7 @@ token, an assumed DPoP implementation, UI-only screenshots, and browser delivery
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="oauth"` before the first request for the class skeleton and
+1. `chain-building` with `vulnclass="oauth"` before the first request for the class skeleton and
    proof bar; `family="protocols"` or `text` when the name does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm host and class are in
    scope and payable; `action="detail"` when policy bounds account, SSO or OAuth testing.

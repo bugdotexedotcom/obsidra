@@ -75,7 +75,7 @@ Neither target-facing branch is harmless: publishing writes to a public registry
 proof touches someone's namespace. Read the policy first.
 
 ```bash
-# platform: attack_chain_guide(vulnclass="supply-chain") for the chain skeleton and proof bar;
+# platform: chain-building(vulnclass="supply-chain") for the chain skeleton and proof bar;
 #   fall back to family="vulnerabilities" or text="<artifact description>" when the name misses.
 # platform: program_intel(action="scope", platform="hackerone|bugcrowd", handle="<handle>")
 #   then action="detail": most programs forbid registry writes and third-party interference.
@@ -558,7 +558,7 @@ bypass is `cicd-security`'s Test 10.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="supply-chain"` before the first artifact check, for the
+1. `chain-building` with `vulnclass="supply-chain"` before the first artifact check, for the
    chain skeleton and the proof bar; fall back to `family="vulnerabilities"` or `text` with the
    artifact description when the name does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the repository,

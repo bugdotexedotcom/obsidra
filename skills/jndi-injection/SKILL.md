@@ -628,7 +628,7 @@ alone, a DNS hit on a domain that a mail gateway prefetched, a canned
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="jndi-injection"` for the class skeleton
+1. `chain-building` with `vulnclass="jndi-injection"` for the class skeleton
    and proof bar; `text` when the name does not resolve.
 2. `program_intel` `action="scope"` with `platform` and `handle` for scope and
    out-of-band rules; `action="detail"` when the policy bounds callbacks.

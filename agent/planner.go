@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"obsidra-sdk/agentcore"
 	"obsidra-sdk/llm"
@@ -18,7 +19,8 @@ import (
 	"obsidra/uapool"
 )
 
-// Planner is the event-driven LLM planner (docs §4.3): each time the asset or
+const defaultPlannerRoundTimeout = 5 * time.Minute
+
 // exploration graph changes (debounced), it reads the exploration route, queries
 // assets, judges whether the task goal is met, and emits 0..N exploration intents
 // into the frontier. It is the sole intent generator.
@@ -34,7 +36,7 @@ type Planner struct {
 	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
-	uaSuffix        string // program-required User-Agent suffix (e.g. "(h1)")
+	uaSuffix          string                                 // program-required User-Agent suffix (e.g. "(h1)")
 	egressProxies     []string                               // per-task egress proxy pool (empty = instance-wide pool)
 	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
 	workDir           string                                 // shared work dir (surfaced in prompt as artifact-output target)
@@ -130,16 +132,47 @@ func (p *Planner) SetConstraintInject(fn func() bool) { p.injectConstraints = fn
 func (p *Planner) wantConstraints() bool { return p.injectConstraints == nil || p.injectConstraints() }
 
 // todoFor returns the task's persistent planning todo store, creating it on first
-// use. Shared across all of this task's planner wake-ups.
-func (p *Planner) todoFor(expID int64) *actool.TodoStore {
+// use and hydrating from PostgreSQL when ts is available. Shared across all of this
+// task's planner wake-ups and resilient to process restarts or agent cache eviction.
+func (p *Planner) todoFor(expID int64, ts ...*db.ExplorationStore) *actool.TodoStore {
 	p.todoMu.Lock()
 	defer p.todoMu.Unlock()
 	s := p.todos[expID]
 	if s == nil {
 		s = actool.NewTodoStore()
+		if expID > 0 && len(ts) > 0 && ts[0] != nil && ts[0].DB() != nil {
+			if raw, ok, err := ts[0].DB().GetSetting(plannerTodoSettingKey(expID)); err == nil && ok {
+				restorePlannerTodos(s, raw)
+			}
+		}
 		p.todos[expID] = s
 	}
 	return s
+}
+
+func plannerTodoSettingKey(expID int64) string {
+	return fmt.Sprintf("planner_todos_exp_%d", expID)
+}
+
+func marshalPlannerTodos(items []actool.Todo) string {
+	if len(items) == 0 {
+		return ""
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
+}
+
+func restorePlannerTodos(store *actool.TodoStore, raw string) {
+	if store == nil || strings.TrimSpace(raw) == "" {
+		return
+	}
+	var items []actool.Todo
+	if json.Unmarshal([]byte(raw), &items) == nil && len(items) > 0 {
+		store.Set(items)
+	}
 }
 
 // SetKillWork wires the engine's per-work terminate callback so the planner's
@@ -429,20 +462,27 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.SetCoverageEnabled(as == nil || as.CoverageEnabled(taskID))
 	tsx.killWork = p.killWork   // enable kill_work tool (nil = unavailable)
 	tsx.steerWork = p.steerWork // enable steer_work tool (nil = unavailable)
-	if origin, _ := ts.OriginFactID(); origin > 0 {
-		tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
+	if ts != nil {
+		if origin, _ := ts.OriginFactID(); origin > 0 {
+			tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
+		}
 	}
 	// Domain tools + the base default tool set (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash)
 	// When the asset coverage feature is off, drop add_task_scope/list_untested_assets (they never enter the prompt).
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
-	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	expID := explorationID(ts)
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: expID})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
 	// The key situation (recently finished intents + the prefetched full graph) now goes into [this round's user input] (see input below), leaving only the static planning body in system.
 	// Moving it out keeps system stable every round, which helps caching; the cost is that if a single round grows long the situation may get
 	// compacted away (planner rounds are usually short, so the risk is low). situational is concatenated into input below.
-	handoff, _ := ts.PlannerHandoff()
-	overview := tsx.graphOverviewData()
+	var handoff string
+	var overview map[string]any
+	if ts != nil {
+		handoff, _ = ts.PlannerHandoff()
+		overview = tsx.graphOverviewData()
+	}
 	situational := renderTriggers(ts, triggers) + renderGraphOverview(overview) + renderPlannerHandoff(handoff)
 	// Task-level deadline / endgame mode (injected through ctx, see taskclock.go). In the endgame round, the task-timeout
 	// planner wrap-up prompt is concatenated into this round's user input as [this round's operating instruction] (along with situational), so it only makes the final
@@ -467,13 +507,13 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if p.lessonsBlock != "" {
 		sysBody += "\n\n" + frameLessonsBlock(p.lessonsBlock)
 	}
-	if p.wantConstraints() {
+	if p.wantConstraints() && ts != nil {
 		sysBody += constraintBlock(ts) // operation constraints (if any) injected into the system prompt to frame the exploration boundary
 	}
 	system, boundary := deferredSystem(sysBody, def)
-	// The planner has no wall-clock budget of its own; when there is a deadline, clamp MaxDuration to the remaining time so a running planning round
-	// wraps up when the task is due (timeout→task-timeout prompt, steps→per-run prompt).
-	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, 0)
+	// Bound each planning round to defaultPlannerRoundTimeout (5m) so a hung LLM
+	// stream cannot freeze the planner for hours when the task has no global deadline.
+	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, defaultPlannerRoundTimeout)
 	settle := wrapupSettlement("planner", nil)
 	if tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("planner", nil, clamped)
@@ -503,13 +543,13 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
 		WebSearchProxy:        p.webSearch.Proxy,
 		BashEnv:               withUASuffix(proxyEnv(p.proxyAddr, p.proxyCACert), p.uaSuffix), // Bash subcommands use the proxy and trust the CA by default
-		WorkingDir:            taskDir,                              // this task's working directory <workDir>/tasks/<taskID>
+		WorkingDir:            taskDir,                                                        // this task's working directory <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:           maxDur,     // 0 = unlimited; with a deadline = time remaining to the deadline
 		Compaction:            compactionConfig(p.compactionWindow()),
 		// Planning todos shared across wake-ups: they keep serial chains across rounds (the session is new, the store is not).
-		Todos: p.todoFor(ts.ID()),
+		Todos: p.todoFor(expID, ts),
 		// Budget exhausted for [this round], in steps → the SDK runs wrap-up: land the conclusions already worked out this round (the add_intent that should be dispatched,
 		// the prove_goal that can be proven, serial chains noted in TodoWrite) rather than stopping planning - the planner will keep being woken afterwards.
 		// When clamped (pinched by the task deadline) it switches to PromptByReason (see wrapupSettlementForTask).
@@ -519,10 +559,10 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	if p.tx != nil { // persist raw LLM conversation; one accumulating file per task's planner
 		opts.Transcript = p.tx
-		opts.SessionID = fmt.Sprintf("exp%d-planner", ts.ID())
+		opts.SessionID = fmt.Sprintf("exp%d-planner", expID)
 	}
 	// Experimental feature: when on, noa takes over context compression (archives consolidated under <workDir>/noa/<SessionID>, persisted).
-	noaSession := fmt.Sprintf("exp%d-planner", ts.ID())
+	noaSession := fmt.Sprintf("exp%d-planner", expID)
 	enableNoa(&opts, p.noaEnabledFn, p.workDir, noaSession, noaWarn(noaSession))
 	// The situation (recently finished intents + the full graph) is now concatenated into this round's user input (see input below). The user message also carries the
 	// instructions + cross-wake-up todos (a todo is the model's own planning scratchpad, regenerable, so it belongs in user).
@@ -533,21 +573,32 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		lead = "**This is a scheduled patrol (heartbeat) / no-concrete-change signal** wake-up - the graph may have no new changes. Incidentally review the running intents: for those with no progress for a long time or drifting, correct them with steer_work; for a wholly wrong direction, cut losses with kill_work; then judge the goals and decide whether to add directions:"
 		// On a heartbeat/no-change wake-up, if the whole graph has no open or running intent → exploration has stalled (no worker running and
 		// no queued direction). Tell the planner explicitly and force it to add new directions this round, instead of reviewing running intents and spinning a round.
-		if active, err := ts.HasActiveIntent(); err == nil && !active {
-			lead = "**This is a scheduled patrol (heartbeat)** wake-up, and there is currently **no open or running intent at all** - no worker is running and no direction is queued, so exploration has stalled. You **must** produce one or more new intents this round that advance toward the goal and **do not duplicate** the intents already in the graph (producing 0 intents is not allowed); first judge from the situation below whether the goal is already achieved, and if not, add directions immediately:"
+		if ts != nil {
+			if active, err := ts.HasActiveIntent(); err == nil && !active {
+				lead = "**This is a scheduled patrol (heartbeat)** wake-up, and there is currently **no open or running intent at all** - no worker is running and no direction is queued, so exploration has stalled. You **must** produce one or more new intents this round that advance toward the goal and **do not duplicate** the intents already in the graph (producing 0 intents is not allowed); first judge from the situation below whether the goal is already achieved, and if not, add directions immediately:"
+			}
 		}
 	}
-	input := lead + situational + "\n\nFrom the situation above, judge the goals. When a goal is [truly achieved] (the target result is obtained/the target vulnerability is confirmed), mark them one by one with prove_goal. **Hard floor: whenever the goal is not yet achieved and there is currently no open or running intent (frontier_open=0 and running_intents empty), this round must produce at least one intent that advances toward the goal - there is no running work to wait for and no queued direction, so producing 0 intents = the task stalls. Only when open/running intents are already advancing it, or the goal is achieved, may this round produce no new intent.**" +
+	input := lead + situational + "\n\nFrom the situation above, judge the goals. When a goal is [truly achieved] (the target result is obtained/the target vulnerability is confirmed), mark them one by one with prove_goal; when a goal's entire in-scope surface has been exhaustively tested (or is hard-blocked by missing operator credentials / unscoped hosts) with no vulnerability found, close that goal with prove_goal(goal_id, evidence_id, reason, exhausted=true). **Parallel worker utilization & Hard floor: the engine runs 8 workers in parallel. Whenever frontier_open + len(running_intents) < 4 and there are still uncovered in-scope routes, canonical inputs, or hypotheses that do not depend on running work, dispatch multiple parallel intents (targeting 4–6 active workers across distinct routes/classes) rather than waiting behind a single running worker. Whenever frontier_open=0 and running_intents is empty while open goals remain, you must either close the exhausted/blocked goals with prove_goal(exhausted=true) or produce at least one new intent.**" +
 		renderPlannerTodos(opts.Todos.List())
 	// MaxDuration now interrupts a running tool at the wall-clock deadline and wraps up in place (on a live ctx), so a hung single round no longer
 	// bypasses wrap-up and no external hard-ctx backstop is needed. ctx carries only pause / kill / shutdown.
 	ctx, _ = WithSkillUseTracker(ctx)
-	_, _, err = captureRun(ctx, opts, input,
+	roundText, _, err := captureRun(ctx, opts, input,
 		func(r db.Activity) {
 			if emit != nil {
 				r.Worker = "planner" // planner activity has no intent_id (it generates them)
 				emit(r)
 			}
 		})
-	return tsx.GoalMet, tsx.Reason, err
+	if expID > 0 && ts != nil && ts.DB() != nil && opts.Todos != nil {
+		if raw := marshalPlannerTodos(opts.Todos.List()); raw != "" {
+			_ = ts.DB().SetSetting(plannerTodoSettingKey(expID), raw)
+		}
+	}
+	reason = tsx.Reason
+	if reason == "" {
+		reason = strings.TrimSpace(roundText)
+	}
+	return tsx.GoalMet, reason, err
 }

@@ -166,7 +166,7 @@ the microscope; the findings live on the API side.
 
 ## Chains
 
-Per `attack_chain_guide` per class: captured signing input →
+Per `chain-building` per class: captured signing input →
 `request-signing-replay`; observed token storage → `mobile-local-storage` →
 export/backup leak classes; unpinned endpoint → direct API testing
 (`mobile-api`); plaintext pre-encryption → `cryptographic-weaknesses` when

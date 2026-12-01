@@ -687,7 +687,7 @@ a callback log are enough.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="csv-injection"` for the class skeleton
+1. `chain-building` with `vulnclass="csv-injection"` for the class skeleton
    and proof bar; `text` when the name does not resolve.
 2. `program_intel` `action="list"` then `action="detail"` with `platform` and
    `handle` to confirm the export host is in scope, the class is payable, and

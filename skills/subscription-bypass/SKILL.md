@@ -596,7 +596,7 @@ request after the change; a dunning claim with no policy end stated.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="subscription-bypass"` before the first probe for the chain
+1. `chain-building` with `vulnclass="subscription-bypass"` before the first probe for the chain
    skeleton and proof bar; `text` with the finding summary and `family="vulnerabilities"`, then
    follow the returned skill pointer instead of guessing endpoints.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm scope, `action="detail"`

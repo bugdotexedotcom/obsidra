@@ -107,3 +107,18 @@ func TestTaskLifecycleSnapshotConcurrentConsistency(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStampFirstRunStampsUnboundedTimeoutZeroTasks(t *testing.T) {
+	task := &Task{ID: "1955", TimeoutSeconds: 0}
+	m := &Manager{tasks: map[string]*Task{"1955": task}}
+	e := &Engine{m: m}
+
+	e.stampFirstRun(task)
+	snap := task.lifecycleSnapshot()
+	if snap.FirstRunAt == 0 {
+		t.Fatal("stampFirstRun skipped stamping FirstRunAt when TimeoutSeconds == 0")
+	}
+	if snap.DeadlineAt != 0 {
+		t.Fatalf("DeadlineAt = %d, want 0 for unbounded task", snap.DeadlineAt)
+	}
+}

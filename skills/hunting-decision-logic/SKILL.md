@@ -269,7 +269,7 @@ the impact class the program pays for. One report, because one control failure e
 
 Owners, by artefact: `state-machine-traversal` (state machine), `invariant-extraction` and
 `blackbox-invariant-discovery`, `assumption-ledger` (assumption record), the class skill reached by
-`attack_chain_guide` then `Skill`, `race-conditions` and `invariant-fuzzing`,
+`chain-building` then `Skill`, `race-conditions` and `invariant-fuzzing`,
 `prerequisite-validation` (`held`, `blocked`), `proof-of-impact` (harm), `chain-building` (the
 finding-type map), `duplicate-convergence` (identity), `research-provenance` (source grading),
 `program-intelligence` (payout, `max_severity`), `research-pivots` and `coverage-and-stops` (pivots,

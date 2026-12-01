@@ -867,7 +867,7 @@ that shows a variable name; and any secret value copied out of a log or artifact
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="cicd-security"` before the first request, for the chain
+1. `chain-building` with `vulnclass="cicd-security"` before the first request, for the chain
    skeleton and the proof bar; use `family="vulnerabilities"` or `text` when the name does not
    resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the repository, the

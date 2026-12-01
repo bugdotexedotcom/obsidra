@@ -1,0 +1,590 @@
+package db
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"sort"
+	"strings"
+	"time"
+)
+
+// CanonicalRoute is one authoritative (task, authority, method, path_template) row.
+type CanonicalRoute struct {
+	ID                int64     `json:"id"`
+	TaskID            int64     `json:"task_id"`
+	AssetID           *int64    `json:"asset_id,omitempty"`
+	Authority         string    `json:"authority"`
+	Method            string    `json:"method"`
+	PathTemplate      string    `json:"path_template"`
+	ContentType       string    `json:"content_type,omitempty"`
+	AuthScheme        string    `json:"auth_scheme"`
+	ProvenanceSources []string  `json:"provenance_sources,omitempty"`
+	FirstExchangeID   string    `json:"first_exchange_id,omitempty"`
+	SeenCount         int64     `json:"seen_count"`
+	FirstSeenAt       time.Time `json:"first_seen_at"`
+	LastSeenAt        time.Time `json:"last_seen_at"`
+}
+
+// CanonicalInput is one distinct parameter vector on a CanonicalRoute.
+type CanonicalInput struct {
+	ID            int64     `json:"id"`
+	TaskID        int64     `json:"task_id"`
+	RouteID       int64     `json:"route_id"`
+	Location      string    `json:"location"` // path|query|header|cookie|json_path|form|multipart|graphql_arg|xml_path
+	ParamName     string    `json:"param_name"`
+	InferredType  string    `json:"inferred_type"` // string|int|uuid|float|bool|json|jwt|file|unknown
+	IsObjectID    bool      `json:"is_object_id"`
+	IsStateToken  bool      `json:"is_state_token"`
+	TestedClasses []string  `json:"tested_classes,omitempty"`
+	FirstSeenAt   time.Time `json:"first_seen_at"`
+	LastSeenAt    time.Time `json:"last_seen_at"`
+}
+
+// TestPrincipal represents an authenticated (or role-labeled) identity in a task's pool.
+type TestPrincipal struct {
+	ID             int64             `json:"id"`
+	TaskID         int64             `json:"task_id"`
+	VaultAccountID string            `json:"vault_account_id,omitempty"`
+	RoleLabel      string            `json:"role_label"`
+	TenantLabel    string            `json:"tenant_label"`
+	PrivilegeRank  int               `json:"privilege_rank"`
+	AuthHeaders    map[string]string `json:"auth_headers,omitempty"`
+	SessionStatus  string            `json:"session_status"`
+}
+
+// ObservedObject tracks a concrete resource ID owned by a specific principal/tenant.
+type ObservedObject struct {
+	ID               int64  `json:"id"`
+	TaskID           int64  `json:"task_id"`
+	ObjectType       string `json:"object_type"`
+	ObjectIdentifier string `json:"object_identifier"`
+	OwnerPrincipalID *int64 `json:"owner_principal_id,omitempty"`
+	TenantLabel      string `json:"tenant_label"`
+	SourceRouteID    *int64 `json:"source_route_id,omitempty"`
+	SourceExchangeID string `json:"source_exchange_id,omitempty"`
+	WorkflowState    string `json:"workflow_state"`
+}
+
+// AuthMatrixCell is one (route x object x actor x relation) cell in the authorization matrix.
+type AuthMatrixCell struct {
+	ID                 int64    `json:"id"`
+	TaskID             int64    `json:"task_id"`
+	RouteID            int64    `json:"route_id"`
+	ObjectID           *int64   `json:"object_id,omitempty"`
+	ActorPrincipalID   *int64   `json:"actor_principal_id,omitempty"`
+	Relation           string   `json:"relation"` // owner|same_tenant_peer|cross_tenant|lower_role|higher_role|unauthenticated
+	BaselineExchangeID string   `json:"baseline_exchange_id,omitempty"`
+	ProbeExchangeID    string   `json:"probe_exchange_id,omitempty"`
+	ProbeStatus        int      `json:"probe_status"`
+	SimilarityScore    *float64 `json:"similarity_score,omitempty"`
+	Verdict            string   `json:"verdict"` // untested|enforced|anomaly_candidate|confirmed_bypass|blocked_env
+	IntentID           *int64   `json:"intent_id,omitempty"`
+}
+
+// Hypothesis is a durable, structured vulnerability lead in the hypotheses table.
+type Hypothesis struct {
+	ID                     int64   `json:"id"`
+	TaskID                 int64   `json:"task_id"`
+	ExplorationID          int64   `json:"exploration_id"`
+	ParentIntentID         *int64  `json:"parent_intent_id,omitempty"`
+	ClaimedIntentID        *int64  `json:"claimed_intent_id,omitempty"`
+	RouteID                *int64  `json:"route_id,omitempty"`
+	InputID                *int64  `json:"input_id,omitempty"`
+	MatrixCellID           *int64  `json:"matrix_cell_id,omitempty"`
+	VulnClass              string  `json:"vuln_class"`
+	PreconditionExchangeID string  `json:"precondition_exchange_id,omitempty"`
+	RequiredPrincipals     []int64 `json:"required_principals,omitempty"`
+	ClaimSummary           string  `json:"claim_summary"`
+	Confidence             float64 `json:"confidence"`
+	State                  string  `json:"state"`          // proposed|queued|testing|confirmed|refuted|blocked
+	TerminalCause          string  `json:"terminal_cause"` // clean_negative|waf_filtered|auth_expired|rate_limited|tool_error|budget_exhausted|finding_filed
+}
+
+// ObservationRow maps to the observations table (schema.sql §H).
+type ObservationRow struct {
+	TaskID        int64
+	ExplorationID int64
+	IntentID      int64
+	Worker        string
+	Host          string
+	Method        string
+	URLTemplate   string
+	Status        int
+	StatusClass   string
+	ContentType   string
+	Shape         string
+	BodyHash      string
+	Tier          string
+	AssetID       int64
+	FactNodeID    int64
+}
+
+// DeriveCanonicalRouteAndInputs decomposes an endpoint URL and its captured parameter
+// metadata into a canonical authority, path template, and typed input vectors across
+// path placeholders, query keys, JSON body paths, form fields, headers, cookies, and GraphQL args.
+func DeriveCanonicalRouteAndInputs(rawURL, method string, params []map[string]any) (authority, pathTemplate string, inputs []CanonicalInput) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return "", "", nil
+	}
+	authority = utf8Clean(strings.ToLower(u.Host))
+	pathTemplate = utf8Clean(u.Path)
+	if pathTemplate == "" {
+		pathTemplate = "/"
+	}
+	seen := map[string]bool{}
+	addInput := func(in CanonicalInput) {
+		key := in.Location + "|" + in.ParamName
+		if in.ParamName == "" || seen[key] {
+			return
+		}
+		seen[key] = true
+		inputs = append(inputs, in)
+	}
+
+	// Extract path-parameter slots from normalized segments such as /{id}, /{uuid}, /{hex}, /{token}.
+	segs := strings.Split(strings.Trim(pathTemplate, "/"), "/")
+	for i, seg := range segs {
+		if !strings.HasPrefix(seg, "{") || !strings.HasSuffix(seg, "}") {
+			continue
+		}
+		prefix := fmt.Sprintf("seg%d", i)
+		if i > 0 && !strings.HasPrefix(segs[i-1], "{") && segs[i-1] != "" {
+			prefix = segs[i-1]
+		}
+		inferred := "string"
+		switch seg {
+		case "{id}", "{int}":
+			inferred = "int"
+		case "{uuid}":
+			inferred = "uuid"
+		}
+		addInput(CanonicalInput{
+			Location:     "path",
+			ParamName:    prefix + "." + seg,
+			InferredType: inferred,
+			IsObjectID:   true,
+		})
+	}
+
+	for _, p := range params {
+		name := utf8Clean(strings.TrimSpace(fmt.Sprint(p["name"])))
+		if name == "" || name == "<nil>" {
+			continue
+		}
+		loc := normalizeCanonicalLocation(strings.TrimSpace(fmt.Sprint(p["location"])))
+		isObj, isState, inferred := classifyParamSemantics(name)
+		addInput(CanonicalInput{
+			Location:     loc,
+			ParamName:    name,
+			InferredType: inferred,
+			IsObjectID:   isObj,
+			IsStateToken: isState,
+		})
+	}
+	return authority, pathTemplate, inputs
+}
+
+func normalizeCanonicalLocation(loc string) string {
+	switch strings.ToLower(loc) {
+	case "path", "path_param":
+		return "path"
+	case "query":
+		return "query"
+	case "header":
+		return "header"
+	case "cookie":
+		return "cookie"
+	case "json", "json_path", "body":
+		return "json_path"
+	case "form", "urlencoded":
+		return "form"
+	case "multipart":
+		return "multipart"
+	case "graphql", "graphql_arg":
+		return "graphql_arg"
+	case "xml", "xml_path":
+		return "xml_path"
+	default:
+		return "query"
+	}
+}
+
+func classifyParamSemantics(name string) (isObjectID, isStateToken bool, inferredType string) {
+	lower := strings.ToLower(name)
+	if idx := strings.LastIndex(lower, "."); idx >= 0 {
+		lower = lower[idx+1:]
+	}
+	inferredType = "string"
+	if strings.Contains(lower, "uuid") || strings.Contains(lower, "guid") {
+		inferredType = "uuid"
+		isObjectID = true
+	}
+	if lower == "id" || strings.HasSuffix(lower, "_id") || strings.HasSuffix(lower, "id") && len(lower) > 2 && (strings.Contains(lower, "user") || strings.Contains(lower, "account") || strings.Contains(lower, "org") || strings.Contains(lower, "tenant") || strings.Contains(lower, "order") || strings.Contains(lower, "invoice") || strings.Contains(lower, "doc") || strings.Contains(lower, "project")) {
+		isObjectID = true
+		if inferredType == "string" {
+			inferredType = "int"
+		}
+	}
+	if strings.Contains(lower, "csrf") || strings.Contains(lower, "xsrf") || strings.Contains(lower, "nonce") || lower == "state" || strings.HasSuffix(lower, "_token") {
+		isStateToken = true
+	}
+	if strings.Contains(lower, "amount") || strings.Contains(lower, "price") || strings.Contains(lower, "count") || strings.Contains(lower, "limit") {
+		inferredType = "int"
+	}
+	return isObjectID, isStateToken, inferredType
+}
+
+// PlanAuthMatrixCells generates the deterministic authorization test matrix for one
+// route, optional target object, and pool of principals.
+func PlanAuthMatrixCells(route CanonicalRoute, obj *ObservedObject, principals []TestPrincipal) []AuthMatrixCell {
+	var cells []AuthMatrixCell
+	var objIDPtr *int64
+	var ownerID int64
+	ownerTenant := "default"
+	ownerRank := 10
+	if obj != nil {
+		id := obj.ID
+		objIDPtr = &id
+		ownerTenant = obj.TenantLabel
+		if obj.OwnerPrincipalID != nil {
+			ownerID = *obj.OwnerPrincipalID
+		}
+	}
+	for _, p := range principals {
+		if p.ID == ownerID {
+			ownerRank = p.PrivilegeRank
+			if ownerTenant == "" {
+				ownerTenant = p.TenantLabel
+			}
+			break
+		}
+	}
+
+	seenRel := map[string]bool{}
+	addCell := func(actorID *int64, rel string) {
+		key := fmt.Sprintf("%v|%s", actorID, rel)
+		if seenRel[key] {
+			return
+		}
+		seenRel[key] = true
+		cells = append(cells, AuthMatrixCell{
+			TaskID:           route.TaskID,
+			RouteID:          route.ID,
+			ObjectID:         objIDPtr,
+			ActorPrincipalID: actorID,
+			Relation:         rel,
+			Verdict:          "untested",
+		})
+	}
+
+	for i := range principals {
+		p := principals[i]
+		if p.SessionStatus != "" && p.SessionStatus != "active" {
+			continue
+		}
+		pid := p.ID
+		switch {
+		case ownerID > 0 && p.ID == ownerID:
+			addCell(&pid, "owner")
+		case p.TenantLabel != ownerTenant:
+			addCell(&pid, "cross_tenant")
+		case p.PrivilegeRank < ownerRank:
+			addCell(&pid, "lower_role")
+		case p.PrivilegeRank > ownerRank:
+			addCell(&pid, "higher_role")
+		default:
+			addCell(&pid, "same_tenant_peer")
+		}
+	}
+	addCell(nil, "unauthenticated")
+	return cells
+}
+
+// DifferentialEvaluation is the result of comparing an owner baseline, a negative
+// control (nonexistent ID / unauthenticated error), and a cross-principal probe.
+type DifferentialEvaluation struct {
+	Verdict           string   `json:"verdict"` // enforced|anomaly_candidate|blocked_env
+	SimilarityScore   float64  `json:"similarity_score"`
+	MatchedCanaryKeys []string `json:"matched_canary_keys,omitempty"`
+}
+
+// EvaluateDifferentialVerdict performs the Tier-1 structural response comparison.
+// Unlike a naive status-code or substring check, it compares the probe against BOTH
+// the victim owner baseline and the negative control so soft-404s (HTTP 200 error JSON)
+// are classified as enforced rather than false-positive IDORs.
+func EvaluateDifferentialVerdict(baselineStatus int, baselineBody []byte, negControlStatus int, negControlBody []byte, probeStatus int, probeBody []byte) DifferentialEvaluation {
+	if probeStatus == 401 || probeStatus == 403 || probeStatus == 404 || probeStatus == 410 || (probeStatus >= 300 && probeStatus < 400) {
+		return DifferentialEvaluation{Verdict: "enforced", SimilarityScore: 0}
+	}
+	if probeStatus == 429 || probeStatus >= 500 || probeStatus == 0 {
+		return DifferentialEvaluation{Verdict: "blocked_env", SimilarityScore: 0}
+	}
+
+	baseKV := flattenJSONLeafValues(baselineBody)
+	negKV := flattenJSONLeafValues(negControlBody)
+	probeKV := flattenJSONLeafValues(probeBody)
+
+	if len(baseKV) > 0 && len(probeKV) > 0 {
+		var canaryTotal int
+		var matched []string
+		for k, baseVal := range baseKV {
+			if negVal, inNeg := negKV[k]; inNeg && negVal == baseVal {
+				continue // shared boilerplate key/value present in error response too
+			}
+			canaryTotal++
+			if probeVal, ok := probeKV[k]; ok && probeVal == baseVal {
+				matched = append(matched, k)
+			}
+		}
+		sort.Strings(matched)
+		if canaryTotal == 0 {
+			return DifferentialEvaluation{Verdict: "enforced", SimilarityScore: 0}
+		}
+		score := float64(len(matched)) / float64(canaryTotal)
+		if len(matched) > 0 && score >= 0.5 {
+			return DifferentialEvaluation{
+				Verdict:           "anomaly_candidate",
+				SimilarityScore:   score,
+				MatchedCanaryKeys: matched,
+			}
+		}
+		return DifferentialEvaluation{Verdict: "enforced", SimilarityScore: score}
+	}
+
+	// Fallback for non-JSON responses: compare normalized text against negative control vs baseline.
+	baseStr := strings.TrimSpace(string(baselineBody))
+	negStr := strings.TrimSpace(string(negControlBody))
+	probeStr := strings.TrimSpace(string(probeBody))
+	if probeStr == "" || probeStr == negStr {
+		return DifferentialEvaluation{Verdict: "enforced", SimilarityScore: 0}
+	}
+	if baseStr != "" && probeStr == baseStr {
+		return DifferentialEvaluation{Verdict: "anomaly_candidate", SimilarityScore: 1.0}
+	}
+	return DifferentialEvaluation{Verdict: "enforced", SimilarityScore: 0}
+}
+
+func flattenJSONLeafValues(raw []byte) map[string]string {
+	var obj map[string]any
+	if len(raw) == 0 || json.Unmarshal(raw, &obj) != nil || len(obj) == 0 {
+		return nil
+	}
+	out := map[string]string{}
+	var walk func(prefix string, m map[string]any, depth int)
+	walk = func(prefix string, m map[string]any, depth int) {
+		if depth > 4 {
+			return
+		}
+		for k, v := range m {
+			full := k
+			if prefix != "" {
+				full = prefix + "." + k
+			}
+			if sub, ok := v.(map[string]any); ok {
+				walk(full, sub, depth+1)
+				continue
+			}
+			val := fmt.Sprint(v)
+			if val != "" && val != "<nil>" {
+				out[full] = val
+			}
+		}
+	}
+	walk("", obj, 0)
+	return out
+}
+
+// IngestCanonicalEndpoint upserts one canonical_routes row and all derived
+// canonical_inputs rows for a task.
+func (d *DB) IngestCanonicalEndpoint(ctx context.Context, taskID int64, assetID *int64, rawURL, method, source string, params []map[string]any) (int64, error) {
+	if d == nil || taskID <= 0 {
+		return 0, nil
+	}
+	authority, pathTpl, inputs := DeriveCanonicalRouteAndInputs(rawURL, method, params)
+	if authority == "" || pathTpl == "" {
+		return 0, nil
+	}
+	method = strings.ToUpper(strings.TrimSpace(method))
+	if method == "" {
+		method = "GET"
+	}
+	srcJSON, _ := json.Marshal([]string{source})
+	var routeID int64
+	err := d.QueryRowContext(ctx, `
+INSERT INTO canonical_routes(task_id, asset_id, authority, method, path_template, provenance_sources)
+VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+ON CONFLICT (task_id, authority, method, path_template) DO UPDATE
+SET asset_id = COALESCE(EXCLUDED.asset_id, canonical_routes.asset_id),
+    seen_count = canonical_routes.seen_count + 1,
+    last_seen_at = now()
+RETURNING id`, taskID, assetID, authority, method, pathTpl, string(srcJSON)).Scan(&routeID)
+	if err != nil {
+		return 0, err
+	}
+	for _, in := range inputs {
+		_, _ = d.ExecContext(ctx, `
+INSERT INTO canonical_inputs(task_id, route_id, location, param_name, inferred_type, is_object_id, is_state_token)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+ON CONFLICT (route_id, location, param_name) DO UPDATE
+SET is_object_id = canonical_inputs.is_object_id OR EXCLUDED.is_object_id,
+    is_state_token = canonical_inputs.is_state_token OR EXCLUDED.is_state_token,
+    last_seen_at = now()`,
+			taskID, routeID, in.Location, in.ParamName, in.InferredType, in.IsObjectID, in.IsStateToken)
+	}
+	return routeID, nil
+}
+
+// RecordObservation writes a deduplicated per-response observation into the
+// observations table (schema.sql §H).
+func (d *DB) RecordObservation(ctx context.Context, obs ObservationRow) error {
+	if d == nil || obs.TaskID <= 0 || obs.Host == "" || obs.URLTemplate == "" {
+		return nil
+	}
+	_, err := d.ExecContext(ctx, `
+INSERT INTO observations(task_id, exploration_id, intent_id, worker, host, method, url_template, status, status_class, content_type, shape, body_hash, tier, asset_id, fact_node_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+ON CONFLICT (task_id, host, method, url_template, status, (md5(shape))) DO NOTHING`,
+		obs.TaskID, obs.ExplorationID, obs.IntentID, utf8Clean(obs.Worker),
+		utf8Clean(obs.Host), utf8Clean(obs.Method), utf8Clean(obs.URLTemplate),
+		obs.Status, utf8Clean(obs.StatusClass), utf8Clean(obs.ContentType),
+		utf8Clean(obs.Shape), utf8Clean(obs.BodyHash), utf8Clean(obs.Tier),
+		obs.AssetID, obs.FactNodeID)
+	return err
+}
+
+// ProposeHypothesis persists a structured vulnerability lead in the hypotheses ledger.
+func (d *DB) ProposeHypothesis(ctx context.Context, h Hypothesis) (int64, error) {
+	if d == nil || h.TaskID <= 0 || h.ExplorationID <= 0 {
+		return 0, fmt.Errorf("propose_hypothesis requires an active task and exploration context")
+	}
+	state := strings.TrimSpace(h.State)
+	if state == "" {
+		state = "proposed"
+	}
+	conf := h.Confidence
+	if conf <= 0 || conf > 1 {
+		conf = 0.5
+	}
+	principals := h.RequiredPrincipals
+	if principals == nil {
+		principals = []int64{}
+	}
+	var id int64
+	err := d.QueryRowContext(ctx, `
+INSERT INTO hypotheses(task_id, exploration_id, parent_intent_id, claimed_intent_id, route_id, input_id, matrix_cell_id, vuln_class, precondition_exchange_id, required_principals, claim_summary, confidence, state, terminal_cause)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+RETURNING id`,
+		h.TaskID, h.ExplorationID, h.ParentIntentID, h.ClaimedIntentID,
+		h.RouteID, h.InputID, h.MatrixCellID, utf8Clean(h.VulnClass),
+		utf8Clean(h.PreconditionExchangeID), principals, utf8Clean(h.ClaimSummary),
+		conf, state, utf8Clean(h.TerminalCause)).Scan(&id)
+	return id, err
+}
+
+// ListTaskCanonicalSurface returns the canonical routes, inputs, and active hypotheses
+// for a task so the planner and workers can inspect the structured denominator.
+func (d *DB) ListTaskCanonicalSurface(ctx context.Context, taskID int64, limit int) (routes []CanonicalRoute, inputs []CanonicalInput, hypotheses []Hypothesis, err error) {
+	if d == nil || taskID <= 0 {
+		return nil, nil, nil, nil
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rRows, err := d.QueryContext(ctx, `
+SELECT id, task_id, asset_id, authority, method, path_template, content_type, auth_scheme, seen_count, first_seen_at, last_seen_at
+FROM canonical_routes WHERE task_id = $1 ORDER BY last_seen_at DESC, id DESC LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	defer rRows.Close()
+	for rRows.Next() {
+		var r CanonicalRoute
+		if err := rRows.Scan(&r.ID, &r.TaskID, &r.AssetID, &r.Authority, &r.Method, &r.PathTemplate, &r.ContentType, &r.AuthScheme, &r.SeenCount, &r.FirstSeenAt, &r.LastSeenAt); err != nil {
+			return nil, nil, nil, err
+		}
+		routes = append(routes, r)
+	}
+
+	iRows, err := d.QueryContext(ctx, `
+SELECT id, task_id, route_id, location, param_name, inferred_type, is_object_id, is_state_token, first_seen_at, last_seen_at
+FROM canonical_inputs WHERE task_id = $1 ORDER BY is_object_id DESC, id DESC LIMIT $2`, taskID, limit*2)
+	if err != nil {
+		return routes, nil, nil, err
+	}
+	defer iRows.Close()
+	for iRows.Next() {
+		var in CanonicalInput
+		if err := iRows.Scan(&in.ID, &in.TaskID, &in.RouteID, &in.Location, &in.ParamName, &in.InferredType, &in.IsObjectID, &in.IsStateToken, &in.FirstSeenAt, &in.LastSeenAt); err != nil {
+			return routes, nil, nil, err
+		}
+		inputs = append(inputs, in)
+	}
+
+	hRows, err := d.QueryContext(ctx, `
+SELECT id, task_id, exploration_id, parent_intent_id, route_id, input_id, vuln_class, precondition_exchange_id, claim_summary, confidence, state, terminal_cause
+FROM hypotheses WHERE task_id = $1 ORDER BY confidence DESC, id DESC LIMIT $2`, taskID, limit)
+	if err != nil {
+		return routes, inputs, nil, err
+	}
+	defer hRows.Close()
+	for hRows.Next() {
+		var h Hypothesis
+		if err := hRows.Scan(&h.ID, &h.TaskID, &h.ExplorationID, &h.ParentIntentID, &h.RouteID, &h.InputID, &h.VulnClass, &h.PreconditionExchangeID, &h.ClaimSummary, &h.Confidence, &h.State, &h.TerminalCause); err != nil {
+			return routes, inputs, nil, err
+		}
+		hypotheses = append(hypotheses, h)
+	}
+	return routes, inputs, hypotheses, nil
+}
+
+// SyncReconObservationsToCanonical promotes a task's recon_observations (including
+// archive and JS endpoints whose HTTP verb was not statically proven) into
+// canonical_routes and canonical_inputs so they enter the structured denominator.
+func (d *DB) SyncReconObservationsToCanonical(ctx context.Context, taskID int64) (int, error) {
+	if d == nil || taskID <= 0 {
+		return 0, nil
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT canonical, COALESCE(NULLIF(method,''), 'GET'), promoted_asset_id
+FROM recon_observations
+WHERE task_id = $1 AND kind = 'endpoint' AND canonical <> ''
+ORDER BY id DESC LIMIT 1000`, taskID)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	type item struct {
+		canonical string
+		method    string
+		assetID   *int64
+	}
+	var items []item
+	for rows.Next() {
+		var it item
+		if err := rows.Scan(&it.canonical, &it.method, &it.assetID); err != nil {
+			return 0, err
+		}
+		items = append(items, it)
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	synced := 0
+	for _, it := range items {
+		var queryParams []map[string]any
+		if u, err := url.Parse(it.canonical); err == nil {
+			for k := range u.Query() {
+				if k = strings.TrimSpace(k); k != "" {
+					queryParams = append(queryParams, map[string]any{"name": k, "location": "query"})
+				}
+			}
+		}
+		if _, err := d.IngestCanonicalEndpoint(ctx, taskID, it.assetID, it.canonical, it.method, "recon_observation", queryParams); err == nil {
+			synced++
+		}
+	}
+	return synced, nil
+}

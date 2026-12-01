@@ -452,7 +452,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	tools := []actool.CoreTool{
 		// list_findings is kept: check this task's confirmed vulnerabilities before reporting, to avoid reporting the same one twice.
 		t.listFindings(),
-		t.addFinding(), t.recordFact(),
+		t.addFinding(), t.recordFact(), t.addHint(),
 		// asset management (handlers guard nil store internally).
 		// add_company_scope is not given to worker: defining company asset scope is the job of planning/main-control/Auto; the worker only executes exploration.
 		t.insertAssets(), t.listAssets(),
@@ -472,6 +472,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.mapSurface(),
 		// probe_gateway: record whether a gateway/dependency surface is gated or absent.
 		t.probeGateway(),
+		// canonical surface & hypothesis ledger (v41): structured route/input denominator and durable leads.
+		t.canonicalSurfaceMatrix(), t.proposeHypothesis(),
 		// The following tools are still [not given] to worker and are left to planner/main (reading context and cross-work review are planning duties;
 		// the worker only executes and writes back a single intent): list_facts / list_companies / list_worker_traces.
 	}

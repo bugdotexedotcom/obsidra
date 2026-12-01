@@ -65,19 +65,19 @@ func TestNormalizeIntentClass(t *testing.T) {
 // Derivation from the summary is what fills the class when the planner forgets it.
 func TestIntentClassFromSummary(t *testing.T) {
 	cases := map[string]string{
-		"Test the image importer for SSRF against internal metadata": "ssrf",
-		"Probe /api/orders/{id} for IDOR by swapping the object id":  "idor",
-		"Look for SQL injection in the product search parameter":     "sqli",
-		"Check whether the login flow allows an auth bypass via JWT alg=none": "jwt-weakness",
-		"Try stored XSS in the admin comment field":                  "xss",
-		"Test GraphQL introspection against the gateway":             "graphql",
-		"Look for an open redirect in the return url parameter":     "open-redirect",
-		"Check for directory traversal in the file download":        "path-traversal",
-		"Test coupon stacking business logic on checkout":           "business-logic",
+		"Test the image importer for SSRF against internal metadata":             "ssrf",
+		"Probe /api/orders/{id} for IDOR by swapping the object id":              "idor",
+		"Look for SQL injection in the product search parameter":                 "sqli",
+		"Check whether the login flow allows an auth bypass via JWT alg=none":    "jwt-weakness",
+		"Try stored XSS in the admin comment field":                              "xss",
+		"Test GraphQL introspection against the gateway":                         "graphql",
+		"Look for an open redirect in the return url parameter":                  "open-redirect",
+		"Check for directory traversal in the file download":                     "path-traversal",
+		"Test coupon stacking business logic on checkout":                        "business-logic",
 		"Probe the password reset for a race condition with concurrent requests": "race-condition",
-		"Check whether the dangling CNAME allows a subdomain takeover": "subdomain-takeover",
-		"Look for CSRF on the email change form":                    "csrf",
-		"Search the JS bundle for information disclosure":           "info-disclosure",
+		"Check whether the dangling CNAME allows a subdomain takeover":           "subdomain-takeover",
+		"Look for CSRF on the email change form":                                 "csrf",
+		"Search the JS bundle for information disclosure":                        "info-disclosure",
 		// No class name: must stay unknown, never invent one.
 		"Map the login page and enumerate endpoints": "",
 		"": "",
@@ -146,8 +146,8 @@ func TestIntentClassCompliance(t *testing.T) {
 // only part of the way: two unlucky rounds must not teach the wrong lesson.
 func TestLearnClassPriors(t *testing.T) {
 	base := map[string]classPrior{
-		"sqli":       {3000, 0.20},
-		"idor":       {3000, 0.30},
+		"sqli":            {3000, 0.20},
+		"idor":            {3000, 0.30},
 		"info-disclosure": {600, 0.40},
 	}
 	observed := map[string]ClassOutcome{
@@ -266,5 +266,23 @@ func TestIntentValueOfUsesLearnedPriors(t *testing.T) {
 	restored := IntentValueOf(IntentValueInput{Class: "sqli"})
 	if restored.Likelihood != base.Likelihood {
 		t.Fatalf("after reset likelihood = %v, want the base %v", restored.Likelihood, base.Likelihood)
+	}
+}
+
+func TestIsEvaluatedIntentAttemptExcludesCancelledStoppedIntentsWithoutFindings(t *testing.T) {
+	if !isEvaluatedIntentAttempt("done", false) {
+		t.Fatal("done intent must count as an evaluated attempt")
+	}
+	if !isEvaluatedIntentAttempt("exhausted", false) {
+		t.Fatal("exhausted intent must count as an evaluated attempt")
+	}
+	if isEvaluatedIntentAttempt("stopped", false) {
+		t.Fatal("cancelled/stopped intent without a finding must not count as a failed class attempt")
+	}
+	if !isEvaluatedIntentAttempt("stopped", true) {
+		t.Fatal("stopped intent that already yielded a surviving finding must count")
+	}
+	if isEvaluatedIntentAttempt("blocked", false) || isEvaluatedIntentAttempt("open", false) || isEvaluatedIntentAttempt("running", false) {
+		t.Fatal("blocked/open/running intent must not count as an evaluated attempt")
 	}
 }

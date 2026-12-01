@@ -125,6 +125,9 @@ type ToolSet struct {
 	// the planner having to spot it folded into the graph overview. Wired for the main
 	// agent + cross-task orchestration; nil elsewhere → falls back to the bare notify.
 	notifyHint func(texts []string)
+	// expOnly tracks domain tools built via readExpTool / writeExpTool that
+	// unconditionally require a non-nil ExplorationStore.
+	expOnly map[string]bool
 }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
@@ -342,11 +345,25 @@ func writeTool(name, desc string, schema map[string]any, run func(context.Contex
 // and tool handlers run on the harness's own goroutine, so the panic is out of
 // reach of every recover() in the server and kills the whole process.
 func (t *ToolSet) readExpTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
+	if t.expOnly == nil {
+		t.expOnly = map[string]bool{}
+	}
+	t.expOnly[name] = true
 	return readTool(name, desc, schema, t.needExploration(name, run))
 }
 
 func (t *ToolSet) writeExpTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
+	if t.expOnly == nil {
+		t.expOnly = map[string]bool{}
+	}
+	t.expOnly[name] = true
 	return writeTool(name, desc, schema, t.needExploration(name, run))
+}
+
+// RequiresExploration reports whether a domain tool on this ToolSet requires a
+// task-bound ExplorationStore and therefore cannot execute in a task-less context.
+func (t *ToolSet) RequiresExploration(name string) bool {
+	return t != nil && t.expOnly[name]
 }
 
 // needExploration wraps a handler so it only runs with an exploration store.
@@ -461,7 +478,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			out["surface_verdicts"] = map[string]any{
 				"total": total,
 				"items": verdicts,
-				"note":  "Closed surfaces from set_surface_verdict: verified / not_confirmed / blocked / out_of_budget. Do not emit new intents for them unless the access state from graph_overview changed or new evidence appears; spend the round on open surfaces instead.",
+				"note":  "Closed surfaces from set_surface_verdict: verified / not_confirmed / blocked / out_of_budget. A not_confirmed verdict on one specific attack mechanic (e.g. HTTP desync or SSTI) closes only that specific mechanic on that route — it does NOT block testing distinct vulnerability classes (e.g. IDOR/BOLA, auth-bypass, business-logic, mass-assignment) or newly discovered parameterized inputs in canonical_surface_backlog.",
 			}
 		}
 	}
@@ -576,9 +593,25 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		if len(findingList) >= findingListCap {
 			break
 		}
+		triageStatus := ""
+		if st, found, serr := t.ts.FindingStatusForNode(n.ID); serr == nil && found {
+			triageStatus = st
+			if st == db.FindingQuarantined || st == db.FindingFalsePositive || st == db.FindingIgnored {
+				continue
+			}
+		}
 		var fp map[string]any
 		_ = json.Unmarshal(n.Payload, &fp)
 		m := map[string]any{"id": n.ID, "summary": fp["summary"]}
+		if sev, ok := fp["severity"].(string); ok && sev != "" {
+			m["severity"] = sev
+		}
+		if vc, ok := fp["vulnclass"].(string); ok && vc != "" {
+			m["vulnclass"] = vc
+		}
+		if triageStatus != "" {
+			m["triage_status"] = triageStatus
+		}
 		if from := factFrom[n.ID]; from > 0 {
 			m["from_intent"] = from // which intent produced this vulnerability
 		}
@@ -650,12 +683,19 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 					m["denominator"] = cov.Denominator
 					m["tested"] = cov.Tested
 					m["by_type"] = cov.ByType
-					m["note"] = "coverage: asset test coverage (including endpoints and other related assets), a rough estimate for reference only: it covers the scope and fact anchors of the current task and its directly linked tasks; the linked scope is read-only. Container-style assets/large enumerations make it low - do not take it to mean testing is done; use add_task_scope to add to this task's scope and list_untested_assets to see untested assets [usually do not call list_untested_assets, just keep advancing the task];"
+					m["note"] = "coverage: asset test coverage (including endpoints and other related assets) across the scope of the current task and its directly linked tasks; call list_untested_assets or canonical_surface_matrix to inspect untested endpoints and parameterized inputs and dispatch parallel intents across distinct routes and vulnerability classes;"
 					if cov.Denominator == 0 {
 						m["pct"] = nil
 						m["status"] = "scope not anchored"
 					} else {
 						m["pct"] = cov.Pct
+					}
+				}
+				if t.ts.DB() != nil {
+					if routes, inputs, hyps, cerr := t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 50); cerr == nil {
+						if backlog := buildCanonicalSurfaceBacklog(routes, inputs, hyps); backlog != nil {
+							out["canonical_surface_backlog"] = backlog
+						}
 					}
 				}
 				// scope: the task's own scope rows (its boundary and the filter
@@ -1370,6 +1410,13 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if it.Grounded {
 		payload["grounded"] = true
 	}
+	if t.ts != nil && class != "" && len(anchors) > 0 && it.EscalationFindingID <= 0 {
+		if existing, lerr := t.ts.ListByKind(db.KindIntent, 150); lerr == nil {
+			if dupID, isDup := isDuplicateActiveIntent(class, it.Summary, anchors, it.EscalationFindingID, existing); isDup {
+				return 0, fmt.Errorf("duplicate of active intent #%d (%s on the same asset_ids is already open or running); wait for it to settle or target a distinct asset/class", dupID, class)
+			}
+		}
+	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
 		return 0, err
@@ -1469,10 +1516,13 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 // plus untested in-scope assets (when coverage is enabled). It returns "" when the task may
 // complete.
 func (t *ToolSet) completionBlock() string {
-	open := 0
+	open, running := 0, 0
 	if t.ts != nil {
 		if n, err := t.ts.CountOpenIntents(); err == nil {
 			open = n
+		}
+		if n, err := t.ts.CountRunningIntents(); err == nil {
+			running = n
 		}
 	}
 	var cov *db.Coverage
@@ -1481,21 +1531,23 @@ func (t *ToolSet) completionBlock() string {
 			cov = c
 		}
 	}
-	return completionBlockReason(open, cov, t.coverageDisabled)
+	return completionBlockReasonWithRunning(open, running, cov, t.coverageDisabled)
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "Call this when you judge that a finding/fact proves a goal achieved: link the evidence node to the goal node and mark the goal met.",
+	return t.writeExpTool("prove_goal", "Call this when you judge that a finding/fact proves a goal achieved (or exhausted=true when a class goal has been exhaustively tested across the full scope with no vulnerability found): link the evidence node to the goal node and mark the goal met.",
 		obj(map[string]any{
 			"goal_id":     idp("goal node id"),
 			"evidence_id": idp("id of the finding/fact node that proves it"),
 			"reason":      str("why this evidence satisfies the goal"),
+			"exhausted":   map[string]any{"type": "boolean", "description": "Optional: set true when closing a class-specific goal with a negative-summary fact after all open/running intents have finished and in-scope coverage is complete."},
 		}, "goal_id", "evidence_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				GoalID     json.RawMessage `json:"goal_id"`
 				EvidenceID json.RawMessage `json:"evidence_id"`
 				Reason     string          `json:"reason"`
+				Exhausted  bool            `json:"exhausted"`
 			}
 			_ = json.Unmarshal(in, &a)
 			goal, ev := pid(a.GoalID), pid(a.EvidenceID)
@@ -1519,19 +1571,44 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				_ = json.Unmarshal(goalNode.Payload, &reqs)
 			}
 			findingStatus := ""
+			findingSeverity := ""
+			findingVulnClass := ""
 			if evidenceNode.Kind == db.KindFinding {
 				if st, found, serr := t.ts.FindingStatusForNode(ev); serr == nil && found {
 					findingStatus = st
 				}
+				var ep struct {
+					Severity  string `json:"severity"`
+					VulnClass string `json:"vulnclass"`
+				}
+				if len(evidenceNode.Payload) > 0 {
+					_ = json.Unmarshal(evidenceNode.Payload, &ep)
+					findingSeverity = ep.Severity
+					findingVulnClass = ep.VulnClass
+				}
 			}
 			var cov *db.Coverage
-			if reqs.CoverageMinPct > 0 && t.as != nil && t.taskID > 0 {
+			if (reqs.CoverageMinPct > 0 || a.Exhausted) && t.as != nil && t.taskID > 0 {
 				if c, cerr := t.as.TaskCoverageWithSources(t.taskID); cerr == nil {
 					cov = c
 				}
 			}
-			if issue := proofGateVerdict(reqs.VulnClass, evidenceNode.Kind, findingStatus, cov, reqs.CoverageMinPct); issue != "" {
+			activeIntents := 0
+			if a.Exhausted && t.ts != nil {
+				if n, err := t.ts.CountOpenIntents(); err == nil {
+					activeIntents += n
+				}
+				if n, err := t.ts.CountRunningIntents(); err == nil {
+					activeIntents += n
+				}
+			}
+			if issue := proofGateVerdictWithExhaustion(reqs.VulnClass, evidenceNode.Kind, findingStatus, cov, reqs.CoverageMinPct, a.Exhausted, activeIntents); issue != "" {
 				return actool.Errorf("goal not proven: " + issue), nil
+			}
+			if evidenceNode.Kind == db.KindFinding {
+				if sevIssue := checkFindingMeetsGoalBar(reqs.Text, reqs.SuccessCriteria, reqs.MinSeverity, reqs.VulnClass, findingSeverity, findingVulnClass); sevIssue != "" {
+					return actool.Errorf("goal not proven: " + sevIssue), nil
+				}
 			}
 			// Completion gate: refuse the proof if it would mark the LAST goal while real
 			// hunting work remains (open intents or untested in-scope assets). A bug-bounty
@@ -1779,12 +1856,22 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		}
 	}
 	// a fact is its OWN node kind (distinct from a vuln finding).
-	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, pidList(it.AssetIDs))
+	anchors := pidList(it.AssetIDs)
+	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, anchors)
 	if err != nil {
 		return 0, err
 	}
 	if intent > 0 {
 		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
+	}
+	if t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
+		var primaryAsset int64
+		if len(anchors) > 0 {
+			primaryAsset = anchors[0]
+		}
+		if obs, ok := extractObservationFromFact(t.taskID, t.ts.ID(), intent, id, t.worker, it.Summary, it.Detail, primaryAsset); ok {
+			_ = t.ts.DB().RecordObservation(context.Background(), obs)
+		}
 	}
 	t.writes.Facts++
 	return id, nil
@@ -2565,6 +2652,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets: look up untested assets in this task's scope on demand (type + paging) and decide whether to test more.
 		t.listUntestedAssets(),
+		// canonical surface & hypothesis ledger (v41): structured route/input denominator and durable leads.
+		t.canonicalSurfaceMatrix(), t.proposeHypothesis(),
 	}
 	// Cross-task memory and out-of-band proof: what earlier tasks learned about these
 	// hosts, and the collaborator that proves a blind class the planner files itself.

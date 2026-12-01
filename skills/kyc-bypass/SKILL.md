@@ -587,7 +587,7 @@ test tenant; a duplicate identity with no capability change; a document only its
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="kyc-bypass"` before the first probe for the chain skeleton and
+1. `chain-building` with `vulnclass="kyc-bypass"` before the first probe for the chain skeleton and
    proof bar; `text` with the finding summary when the class does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` confirms the target and its
    verification flow are in scope; `action="detail"` gives the summary. No policy text is returned, so

@@ -410,7 +410,22 @@ tested AS (
   SELECT DISTINCT ea.asset_id
   FROM exploration_anchors ea
   JOIN exploration_nodes en ON en.id = ea.node_id
-  WHERE en.exploration_id = $2 AND en.kind = 'fact'
+  WHERE en.exploration_id = $2
+    AND (en.kind IN ('fact','finding') OR (en.kind='intent' AND en.state IN ('done','exhausted')))
+  UNION
+  SELECT DISTINCT cr.asset_id
+  FROM canonical_routes cr
+  WHERE cr.task_id = $1 AND cr.asset_id IS NOT NULL AND cr.provenance_sources @> '["traffic"]'::jsonb
+  UNION
+  SELECT DISTINCT a.id
+  FROM assets a
+  JOIN surface_verdict sv ON sv.task_id = $1 AND (
+    sv.surface = a.domain
+    OR sv.surface LIKE a.domain || '/%'
+    OR COALESCE(a.url,'') LIKE '%' || sv.surface || '%'
+  )
+  WHERE a.type='endpoint' AND COALESCE(a.domain,'') <> ''
+    AND sv.verdict IN ('verified','not_confirmed','blocked','out_of_budget')
 )`
 
 // ObservedTemplateCount reports distinct (host, method, template) request shapes
@@ -421,13 +436,25 @@ func (d *DB) ObservedTemplateCount(expID int64) int {
 		return 0
 	}
 	var n int
-	_ = d.QueryRow(`SELECT count(DISTINCT concat(
-  COALESCE((regexp_match(payload->>'detail','host=([^ ]+)'))[1],''),'|',
-  COALESCE((regexp_match(payload->>'detail','method=([A-Z]+)'))[1],''),'|',
-  COALESCE((regexp_match(payload->>'detail','template=([^ ]+)'))[1],'')
-))
-FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='fact' AND COALESCE(payload->>'detail','') LIKE 'host=%'`, expID).Scan(&n)
+	_ = d.QueryRow(`SELECT count(DISTINCT tpl) FROM (
+  SELECT concat(
+    COALESCE((regexp_match(payload->>'detail','host=([^ ]+)'))[1],''),'|',
+    COALESCE((regexp_match(payload->>'detail','method=([A-Z]+)'))[1],''),'|',
+    COALESCE((regexp_match(payload->>'detail','template=([^ ]+)'))[1],'')
+  ) AS tpl
+  FROM exploration_nodes
+  WHERE exploration_id=$1 AND kind='fact' AND COALESCE(payload->>'detail','') LIKE 'host=%'
+  UNION
+  SELECT concat(host,'|',method,'|',url_template) AS tpl
+  FROM observations
+  WHERE exploration_id=$1 AND host<>'' AND url_template<>''
+  UNION
+  SELECT concat(COALESCE(a.domain, a.root_domain, ''),'|',COALESCE(NULLIF(a.method,''),'GET'),'|',a.url) AS tpl
+  FROM exploration_anchors ea
+  JOIN exploration_nodes en ON en.id = ea.node_id
+  JOIN assets a ON a.id = ea.asset_id
+  WHERE en.exploration_id=$1 AND en.kind='fact' AND a.type='endpoint' AND COALESCE(a.url,'')<>''
+) shapes WHERE tpl <> '||'`, expID).Scan(&n)
 	return n
 }
 

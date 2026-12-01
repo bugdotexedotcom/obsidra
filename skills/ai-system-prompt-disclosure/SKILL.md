@@ -694,7 +694,7 @@ not a report.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="ai-system-prompt-disclosure"` for the
+1. `chain-building` with `vulnclass="ai-system-prompt-disclosure"` for the
    class skeleton and proof bar; `text` when the name does not resolve.
 2. `program_intel` `action="list"` then `action="detail"` with `platform` and
    `handle` for scope and whether AI testing is accepted; `action="scope"` when

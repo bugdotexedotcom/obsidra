@@ -276,5 +276,5 @@ A PDF renderer takes `url=` and echoes the fetched body in its 500 page.
 - Platform tools: `program_intel` for the credential-use rule, `recon_run` and `js_pipeline` for
   provider hints, `traffic_search`, `traffic_get` and `traffic_blob` for hop transcripts,
   `record_fact` and `list_facts` for role, account and expiry, `bind_finding_traffic`,
-  `report_finding`, `attack_chain_guide`, `oob_create` and `oob_hits` for the blind first hop,
+  `report_finding`, `chain-building`, `oob_create` and `oob_hits` for the blind first hop,
   `honeypot_check` before trusting a decoy, `add_intent` and `node_detail`.

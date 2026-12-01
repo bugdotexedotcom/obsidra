@@ -108,7 +108,7 @@ Ground rules:
 
 ```bash
 # in-image: curl, python3, jq
-# platform: attack_chain_guide(vulnclass="dependency-confusion") for the chain skeleton and proof bar
+# platform: chain-building(vulnclass="dependency-confusion") for the chain skeleton and proof bar
 # platform: program_intel(action="scope", platform="<platform>", handle="<handle>") -> in-scope assets
 # platform: program_intel(action="detail", ...) -> policy and severity rows when the class is contested
 WORK=/tmp/depconf; mkdir -p "$WORK"; cd "$WORK" || exit 1
@@ -1039,7 +1039,7 @@ without reading them.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="dependency-confusion"` before the first request, for the
+1. `chain-building` with `vulnclass="dependency-confusion"` before the first request, for the
    chain skeleton and the proof bar; fall back to `text` with the artifact description when the
    name does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the organisation and the
@@ -1079,7 +1079,7 @@ without reading them.
 10. `list_findings` or `list_task_findings` before filing to confirm the same package or registry
     fallthrough is not already reported; one root cause, one finding, with the second package name
     as a variant.
-11. For the escalation to CI or cloud, `attack_chain_guide` on `supply-chain`, then
+11. For the escalation to CI or cloud, `chain-building` on `supply-chain`, then
     `update_finding_escalation` and `confirm_finding_escalation` with the demonstrated chain;
     `honeypot_check` before publishing against an unfamiliar build system.
 

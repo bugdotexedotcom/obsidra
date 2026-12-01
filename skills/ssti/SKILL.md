@@ -706,7 +706,7 @@ a client-side DOM change, a canned `id` output that matches a sample.
 
 - `program_intel` first for scope, host limits and the reporting rules that bound payloads
   and mailbox creation.
-- `attack_chain_guide` with `vulnclass="ssti"` for the chain skeleton and the proof bar the
+- `chain-building` with `vulnclass="ssti"` for the chain skeleton and the proof bar the
   current intent is graded against.
 - `obsidra_test_account` for any sink that needs an account or a mailbox: `plan`, `register`,
   `verify`, `email_check`, then `release_lease`. One account per worker; use it for the

@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	mproxy "github.com/lqqyt2423/go-mitmproxy/proxy"
 )
 
 // TestNextExchangeIDsUnique pins the capture-integrity requirement: exchange ids
@@ -162,5 +164,89 @@ func TestCapturedEndpointsKeepsPluginSlugsAndDropsChallengeNoise(t *testing.T) {
 	}
 	if challenge {
 		t.Fatalf("CDN challenge route promoted: %+v", got)
+	}
+}
+
+func TestCapturedEndpointsExtractsJSONAndFormBodyParams(t *testing.T) {
+	tr, _ := openTraffic(t)
+	tr.record(newFlow(
+		"api.example.com",
+		"POST",
+		"/v1/transfer",
+		[]byte(`{"amount":100,"recipient":{"account_id":"acc_2"}}`),
+		[]byte(`{"ok":true}`),
+	))
+	tr.record(newFlow(
+		"api.example.com",
+		"POST",
+		"/v1/profile",
+		[]byte("display_name=alice&bio=researcher"),
+		[]byte(`{"ok":true}`),
+		func(f *mproxy.Flow) {
+			f.Request.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		},
+	))
+
+	got, err := tr.CapturedEndpoints(context.Background(), time.Now().Add(-time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byURL := map[string]CapturedEndpoint{}
+	for _, e := range got {
+		byURL[e.URL] = e
+	}
+
+	transfer, ok := byURL["http://api.example.com/v1/transfer"]
+	if !ok {
+		t.Fatalf("POST /v1/transfer missing from %+v", got)
+	}
+	jsonParams := map[string]string{}
+	for _, p := range transfer.Params {
+		jsonParams[p["name"].(string)] = p["location"].(string)
+	}
+	if jsonParams["amount"] != "json" || jsonParams["recipient.account_id"] != "json" {
+		t.Fatalf("POST /v1/transfer params = %+v, want json params amount and recipient.account_id", transfer.Params)
+	}
+
+	profile, ok := byURL["http://api.example.com/v1/profile"]
+	if !ok {
+		t.Fatalf("POST /v1/profile missing from %+v", got)
+	}
+	formParams := map[string]string{}
+	for _, p := range profile.Params {
+		formParams[p["name"].(string)] = p["location"].(string)
+	}
+	if formParams["display_name"] != "form" || formParams["bio"] != "form" {
+		t.Fatalf("POST /v1/profile params = %+v, want form params display_name and bio", profile.Params)
+	}
+}
+
+func TestCapturedEndpointsSkips404And500FuzzMissesAndDoesNotPercentEncodeTemplateBraces(t *testing.T) {
+	tr, _ := openTraffic(t)
+	tr.record(newFlow("api.example.com", "GET", "/property/edinburgh-flat/12345", nil, []byte(`{"ok":true}`)))
+	tr.record(newFlow("api.example.com", "GET", "/.git/HEAD", nil, []byte(`not found`), func(f *mproxy.Flow) {
+		f.Response.StatusCode = 404
+	}))
+	tr.record(newFlow("api.example.com", "GET", "/nonexistent-ffuf-probe", nil, []byte(`not found`), func(f *mproxy.Flow) {
+		f.Response.StatusCode = 404
+	}))
+	tr.record(newFlow("api.example.com", "GET", "/server-crash", nil, []byte(`error`), func(f *mproxy.Flow) {
+		f.Response.StatusCode = 500
+	}))
+
+	got, err := tr.CapturedEndpoints(context.Background(), time.Now().Add(-time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range got {
+		if strings.Contains(e.URL, "%7B") || strings.Contains(e.URL, "%7D") {
+			t.Fatalf("endpoint URL percent-encoded template braces: %q", e.URL)
+		}
+		if strings.Contains(e.URL, ".git/HEAD") || strings.Contains(e.URL, "nonexistent-ffuf-probe") || strings.Contains(e.URL, "server-crash") {
+			t.Fatalf("CapturedEndpoints promoted a 404/500 fuzz miss into endpoint assets: %+v", e)
+		}
+	}
+	if len(got) != 1 || got[0].URL != "http://api.example.com/property/edinburgh-flat/{id}" {
+		t.Fatalf("got endpoints = %+v, want only http://api.example.com/property/edinburgh-flat/{id}", got)
 	}
 }

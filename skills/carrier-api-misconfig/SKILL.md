@@ -576,7 +576,7 @@ in the report body.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="carrier-api-misconfig"` before the first request for the
+1. `chain-building` with `vulnclass="carrier-api-misconfig"` before the first request for the
    chain skeleton and proof bar; `family="telecom"` lists the sibling skills.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm each API host and
    asset type is in scope, then `action="detail"` for the scope summary and samples. It never

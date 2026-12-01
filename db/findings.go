@@ -10,6 +10,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"obsidra/notify"
 )
 
 // DBFinding is a row in the standalone findings table. It persists across task
@@ -963,12 +965,51 @@ duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_a
 			ev.NewValue = strconv.FormatInt(duplicateOf, 10)
 		}
 		_ = d.AppendFindingEvent(ev)
+		if current != status {
+			d.emitFindingTriageStatusNotification(id, current, status)
+		}
 	}
 	if duplicateOf > 0 && status == FindingDuplicate {
 		d.mergeDuplicateIntoCanonical(id, duplicateOf)
 		d.attachDuplicateCase(context.Background(), id, duplicateOf)
 	}
 	return n, nil
+}
+
+func buildFindingStatusChangeSnapshot(id, taskID int64, vulnClass, name, severity, summary string, assetIDs []int64, fromStatus, toStatus string) (notify.Snapshot, bool) {
+	if strings.TrimSpace(fromStatus) == strings.TrimSpace(toStatus) || strings.TrimSpace(toStatus) == "" {
+		return notify.Snapshot{}, false
+	}
+	return notify.Snapshot{
+		Kind:       notify.EventFindingStatusChanged,
+		FindingID:  id,
+		TaskID:     taskID,
+		VulnClass:  vulnClass,
+		Name:       name,
+		Severity:   severity,
+		Summary:    summary,
+		AssetIDs:   assetIDs,
+		FromStatus: fromStatus,
+		ToStatus:   toStatus,
+	}, true
+}
+
+func (d *DB) emitFindingTriageStatusNotification(id int64, fromStatus, toStatus string) {
+	if d == nil || fromStatus == toStatus {
+		return
+	}
+	var vulnClass, name, severity, summary string
+	var taskID sql.NullInt64
+	var rawAssets []byte
+	if err := d.QueryRow(`SELECT vulnclass, COALESCE(name,''), severity, summary, task_id, COALESCE(asset_ids,'[]'::jsonb) FROM findings WHERE id=$1`, id).
+		Scan(&vulnClass, &name, &severity, &summary, &taskID, &rawAssets); err != nil {
+		return
+	}
+	var assets []int64
+	_ = json.Unmarshal(rawAssets, &assets)
+	if snap, ok := buildFindingStatusChangeSnapshot(id, taskID.Int64, vulnClass, name, severity, summary, assets, fromStatus, toStatus); ok {
+		_, _ = d.AddNotificationEvent(context.Background(), notify.EventFindingStatusChanged, id, snap)
+	}
 }
 
 // mergeDuplicateIntoCanonical carries the stronger material of a duplicate into the
@@ -1035,6 +1076,21 @@ summary=$6, evidence=$7, severity=$8, verification_status=$9, verification_note=
 WHERE id=$1`, canonicalID, c.desc, c.impact, c.remediation, c.report, c.summary, c.evidence,
 		c.severity, c.verification, c.verificationNote, c.poe); err != nil {
 		return
+	}
+	// Preserve proof attribution when consolidating duplicates: copy any bound traffic
+	// snapshots from the duplicate onto the canonical finding so an inherited verified
+	// status never sits on a canonical row with zero proof traffic bindings.
+	if res, err := d.Exec(`
+INSERT INTO finding_traffic_bindings(finding_id, snapshot_id, role, note, position)
+SELECT $2, b.snapshot_id, b.role, b.note,
+       COALESCE((SELECT MAX(position)+1 FROM finding_traffic_bindings WHERE finding_id=$2), 0) +
+       ROW_NUMBER() OVER (ORDER BY b.position, b.id) - 1
+FROM finding_traffic_bindings b
+WHERE b.finding_id = $1
+ON CONFLICT (finding_id, snapshot_id) DO NOTHING`, dupID, canonicalID); err == nil {
+		if n, rerr := res.RowsAffected(); rerr == nil && n > 0 {
+			_, _ = d.Exec(`UPDATE findings SET evidence_version = evidence_version + 1 WHERE id = $1`, canonicalID)
+		}
 	}
 }
 

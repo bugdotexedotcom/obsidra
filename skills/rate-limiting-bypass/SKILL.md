@@ -513,7 +513,7 @@ Start: a protected primitive returns 429, 403, captcha, or a delay.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="rate-limiting-bypass"` for the chain skeleton and proof bar.
+1. `chain-building` with `vulnclass="rate-limiting-bypass"` for the chain skeleton and proof bar.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the host is in scope and
    authentication testing is not excluded; `action="detail"` when severity is contested.
 3. `traffic_search` with `host` and `body_contains` (the 429 body, `Retry-After`, the path) to find

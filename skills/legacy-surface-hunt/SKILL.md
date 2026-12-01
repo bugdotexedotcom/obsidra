@@ -160,7 +160,7 @@ run `retired-endpoint-drift`. An old path answering is surface, not a
 missing control.
 
 Then ask what capability it adds: a data class the new path filters, an action it refuses, a
-credential strength it rejects, a tenant boundary it enforces. `attack_chain_guide` with
+credential strength it rejects, a tenant boundary it enforces. `chain-building` with
 `vulnclass=retired-endpoint` returns the class chain and verify bar. Report only when the pair
 reproduces; bind both requests and name the missing control.
 

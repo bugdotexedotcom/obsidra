@@ -580,7 +580,7 @@ typed into the conversation, or a 429 that proves the control worked.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="ai-input-validation"` for the chain skeleton and proof
+1. `chain-building` with `vulnclass="ai-input-validation"` for the chain skeleton and proof
    bar; pull the reached handler's guide when the follow reaches a tool.
 2. `program_intel` with `action="scope"`, the `platform` and the `handle` to confirm the AI
    endpoint is in scope and prompt and load testing allowed; `action="detail"` when contested.

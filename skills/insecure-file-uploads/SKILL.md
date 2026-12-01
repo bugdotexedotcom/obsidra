@@ -1028,7 +1028,7 @@ actually observed.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="insecure-file-uploads"` for the chain shape and the proof bar before spending the round.
+1. `chain-building` with `vulnclass="insecure-file-uploads"` for the chain shape and the proof bar before spending the round.
 2. `program_intel` with `action="scope"` (platform plus handle) to confirm the upload host and storage domain are in scope; `action="detail"` when the payout table decides how far to take a storage finding.
 3. `traffic_search` with `host` and `body_contains="multipart/form-data"` to find the upload request, and `traffic_get` with the row `id` for the raw multipart body before rebuilding it.
 4. `oob_create` with a `purpose` naming the pipeline (`SVG avatar processor SSRF`, `FFmpeg HLS file read`) and a short `ttl_minutes`; embed `url` in the payload, then `oob_hits` with `token`, `after_id` and `wait_seconds` until the callback arrives or the budget is spent.

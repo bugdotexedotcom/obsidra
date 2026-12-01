@@ -29,3 +29,56 @@ func TestCaptureCandidateTasksRoutesByAuthorizedScope(t *testing.T) {
 }
 
 func ptrInt64(v int64) *int64 { return &v }
+
+func TestUpsertCandidateAcrossTasksBindsAllMatchingTasks(t *testing.T) {
+	candidate := traffic.CapturedEndpoint{
+		URL:    "https://api.example.com/v1/orders",
+		Method: "POST",
+		Host:   "api.example.com",
+		Params: []map[string]any{{"name": "order_id", "location": "json"}},
+	}
+	var seenTasks []int64
+	ok := upsertCandidateAcrossTasks(candidate, []int64{101, 202}, func(req db.UpsertEndpointReq) error {
+		seenTasks = append(seenTasks, req.TaskID)
+		return nil
+	})
+	if !ok {
+		t.Fatal("expected upsertCandidateAcrossTasks to succeed")
+	}
+	if len(seenTasks) != 2 || seenTasks[0] != 101 || seenTasks[1] != 202 {
+		t.Fatalf("upserted task IDs = %v, want [101 202] (all matching tasks, not just tasks[0])", seenTasks)
+	}
+}
+
+func TestPromoteCandidatePopulatesCanonicalRouteAndInputs(t *testing.T) {
+	candidate := traffic.CapturedEndpoint{
+		URL:    "https://api.example.com/v2/invoices/{id}",
+		Method: "PATCH",
+		Host:   "api.example.com",
+		Params: []map[string]any{{"name": "status", "location": "json"}},
+	}
+	var canonicalTaskID, canonicalAssetID int64
+	var canonicalURL, canonicalMethod string
+	ok := upsertCandidateAcrossTasksWithCanonical(
+		candidate,
+		[]int64{303},
+		func(req db.UpsertEndpointReq) (int64, error) {
+			return 777, nil
+		},
+		func(taskID int64, assetID *int64, rawURL, method string, params []map[string]any) error {
+			canonicalTaskID = taskID
+			if assetID != nil {
+				canonicalAssetID = *assetID
+			}
+			canonicalURL = rawURL
+			canonicalMethod = method
+			return nil
+		},
+	)
+	if !ok {
+		t.Fatal("expected upsertCandidateAcrossTasksWithCanonical to succeed")
+	}
+	if canonicalTaskID != 303 || canonicalAssetID != 777 || canonicalURL != "https://api.example.com/v2/invoices/{id}" || canonicalMethod != "PATCH" {
+		t.Fatalf("canonical ingestion got task=%d asset=%d url=%q method=%q", canonicalTaskID, canonicalAssetID, canonicalURL, canonicalMethod)
+	}
+}

@@ -103,7 +103,7 @@ Auth testing writes sessions and may trigger lockouts; read the policy and use o
 own or accounts the program provides.
 
 ```bash
-# platform: attack_chain_guide(vulnclass="auth-bypass") for the chain skeleton and the proof bar;
+# platform: chain-building(vulnclass="auth-bypass") for the chain skeleton and the proof bar;
 #   fall back to family="vulnerabilities" or text="<route description>" when the name misses.
 # platform: program_intel(action="scope", platform="hackerone|bugcrowd", handle="<handle>")
 #   then action="detail": many programs exclude authentication testing or rate limiting.
@@ -565,7 +565,7 @@ curl -s -o /dev/null -w 'variant   %{http_code}\n' http://127.0.0.1:8080/admin/
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="auth-bypass"` before the first probe, for the chain
+1. `chain-building` with `vulnclass="auth-bypass"` before the first probe, for the chain
    skeleton and the proof bar; fall back to `family="vulnerabilities"` or `text` with the route
    description when the name does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the host is in scope

@@ -91,7 +91,7 @@ guessable verification codes enabling reset-code brute force.
 
 ## Chains
 
-Per `attack_chain_guide` (auth-bypass): a guessed reset code chains into a
+Per `chain-building` (auth-bypass): a guessed reset code chains into a
 password reset on the victim, then full session takeover; a predicted session
 token chains directly into impersonation; a small API-key space chains into
 `public-credential-disclosure` once keys fall. Feed the rate-limit evidence

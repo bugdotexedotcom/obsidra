@@ -99,7 +99,7 @@ egress/obfuscation pivot.
 
 ## Chains
 
-Per `attack_chain_guide` (auth-bypass): join/room IDOR → offer substitution →
+Per `chain-building` (auth-bypass): join/room IDOR → offer substitution →
 impersonated peer in a victim's session. Static credentials → TURN pivot →
 `ssrf`-style internal reach from the relay. Key reuse → recorded-traffic
 decryption (`cryptographic-weaknesses` for the key-management angle).

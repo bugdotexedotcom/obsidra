@@ -534,7 +534,7 @@ you inferred without a redemption. No invented volume: state the demonstrated fr
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="coupon-abuse"` before the first apply for the chain skeleton
+1. `chain-building` with `vulnclass="coupon-abuse"` before the first apply for the chain skeleton
    and proof bar; `text` with the finding summary, `family="vulnerabilities"` for siblings.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the storefront is in
    scope, `action="detail"` for the scope summary. It returns no policy text, so the promotion rules

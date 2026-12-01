@@ -538,7 +538,7 @@ account.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="graphql-attacks"` for the class skeleton and proof bar; the
+1. `chain-building` with `vulnclass="graphql-attacks"` for the class skeleton and proof bar; the
    router `graphql` supplies the branch decision. `family="protocols"` if the name does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the GraphQL host and
    class are in scope and payable; `action="detail"` for the payout table and scope sample.

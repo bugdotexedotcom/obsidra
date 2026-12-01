@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	actool "obsidra-sdk/tool"
+	"obsidra/db"
 	"obsidra/jsroute"
 )
 
@@ -15,10 +16,11 @@ import (
 // The server wires it; without it map_surface is not usable (and says so).
 var SurfaceFetch func(ctx context.Context, rawURL string) (status int, contentType string, body []byte, err error)
 
-// surfaceRouteGroup is the routes one bundle host contributed.
+// surfaceRouteGroup is the routes one target host contributed.
 type surfaceRouteGroup struct {
 	Host   string
 	Routes []string
+	Specs  []jsroute.RouteSpec
 }
 
 // SurfaceSummary is what map_surface returns to the agent.
@@ -63,6 +65,7 @@ func mineSurface(ctx context.Context, pageURL string, maxBundles int,
 	scripts := jsroute.ExtractScriptURLs(body, pageURL)
 	summary.ScriptsScanned = len(scripts)
 	groups := map[string][]string{}
+	specGroups := map[string][]jsroute.RouteSpec{}
 	for _, script := range scripts {
 		if summary.BundlesFetched >= maxBundles {
 			break
@@ -87,16 +90,28 @@ func mineSurface(ctx context.Context, pageURL string, maxBundles int,
 			continue
 		}
 		summary.BundlesFetched++
-		routes := jsroute.ExtractRoutes(sbody, u.Path)
-		if len(routes) == 0 {
+		specs := jsroute.ExtractRouteSpecs(sbody, host, u.Path)
+		if len(specs) == 0 {
 			summary.Skipped = append(summary.Skipped, script+" (no routes)")
 			continue
 		}
-		groups[host] = append(groups[host], routes...)
+		keptAny := false
+		for _, sp := range specs {
+			if allow != nil && !allow(sp.Host) {
+				summary.Skipped = append(summary.Skipped, sp.Host+" (out of scope route target)")
+				continue
+			}
+			groups[sp.Host] = append(groups[sp.Host], sp.Path)
+			specGroups[sp.Host] = append(specGroups[sp.Host], sp)
+			keptAny = true
+		}
+		if !keptAny {
+			summary.Skipped = append(summary.Skipped, script+" (no in-scope routes)")
+		}
 	}
 	out := make([]surfaceRouteGroup, 0, len(groups))
 	for host, routes := range groups {
-		out = append(out, surfaceRouteGroup{Host: host, Routes: routes})
+		out = append(out, surfaceRouteGroup{Host: host, Routes: routes, Specs: specGroups[host]})
 		summary.RoutesFound += len(routes)
 	}
 	return summary, out, nil
@@ -141,7 +156,30 @@ func (t *ToolSet) mapSurface() actool.CoreTool {
 				return actool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
 			for _, g := range groups {
-				n, ierr := t.as.IngestRouteAssets(t.taskID, g.Host, g.Routes)
+				var n int
+				var ierr error
+				if len(g.Specs) > 0 {
+					for _, sp := range g.Specs {
+						rawURL := "https://" + g.Host + sp.Path
+						method := sp.Method
+						if method == "" {
+							method = "GET"
+						}
+						aid, uerr := t.as.UpsertEndpoint(db.UpsertEndpointReq{
+							URL: rawURL, Method: method, Params: sp.Params, TaskID: t.taskID,
+						})
+						if uerr != nil {
+							ierr = uerr
+							break
+						}
+						if t.ts != nil && t.ts.DB() != nil {
+							_, _ = t.ts.DB().IngestCanonicalEndpoint(ctx, t.taskID, &aid, rawURL, method, "js_bundle", sp.Params)
+						}
+						n++
+					}
+				} else {
+					n, ierr = t.as.IngestRouteAssets(t.taskID, g.Host, g.Routes)
+				}
 				if ierr != nil {
 					return actool.Errorf(fmt.Sprintf("ingest routes from %s: %v", g.Host, ierr)), nil
 				}

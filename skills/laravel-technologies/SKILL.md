@@ -92,7 +92,7 @@ Prove with a request/response showing another session's token or SQL row.
 `Route::get('/invoice/{invoice}')` with implicit binding resolves the model by
 id and hands it to the view — the ownership check is the controller's job.
 Two-principal A/B differential with own-object control is the proof; chain per
-`attack_chain_guide` (idor) into PUT/DELETE/export variants.
+`chain-building` (idor) into PUT/DELETE/export variants.
 
 ### Host-header password reset poisoning
 

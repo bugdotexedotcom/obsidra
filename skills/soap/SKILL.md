@@ -445,7 +445,7 @@ by the gateway; an OOB hit with no reachable outcome; a generic 500; a test-acco
 
 ## Platform execution path
 
-1. `attack_chain_guide` with the class matching the primitive: `vulnclass="bfla"` or `"auth-bypass"`
+1. `chain-building` with the class matching the primitive: `vulnclass="bfla"` or `"auth-bypass"`
    for operation authorization, `"idor"` for the object inside an operation, `"xxe"` for the parser
    edge, `"crlf-injection"` for the header sink; load the skill it points to.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the SOAP host is in

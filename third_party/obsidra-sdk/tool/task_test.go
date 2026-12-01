@@ -356,3 +356,32 @@ func countKey(env []string, key string) int {
 	}
 	return n
 }
+
+func TestCleanupArchivesTaskOutputsWhenArchiveDirSet(t *testing.T) {
+	m, err := NewManager("cleanup-archive-test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	archiveRoot := t.TempDir()
+	m.SetArchiveDir(archiveRoot)
+
+	task, err := m.Spawn(SpawnSpec{Command: "echo 'nuclei: critical-cve-found'"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Wait(context.Background(), task.ID, 5*time.Second)
+	tempSessionDir := filepath.Dir(m.dir)
+	m.Cleanup()
+
+	if _, err := os.Stat(tempSessionDir); !os.IsNotExist(err) {
+		t.Fatalf("temp session dir must still be removed by Cleanup: err=%v", err)
+	}
+	archivedPath := filepath.Join(archiveRoot, "bg-tasks", task.ID+".output")
+	raw, err := os.ReadFile(archivedPath)
+	if err != nil {
+		t.Fatalf("expected background task output to be preserved at %s: %v", archivedPath, err)
+	}
+	if !strings.Contains(string(raw), "nuclei: critical-cve-found") {
+		t.Fatalf("archived output = %q, want nuclei output", string(raw))
+	}
+}

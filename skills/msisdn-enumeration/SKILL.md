@@ -594,7 +594,7 @@ MSISDN in the report body beyond the authorized masked set.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="msisdn-enumeration"` before the first request for the
+1. `chain-building` with `vulnclass="msisdn-enumeration"` before the first request for the
    chain skeleton and proof bar; `family="telecom"` lists the sibling skills.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the flow host and
    asset type are in scope and bounty eligible, then `action="detail"` for the scope summary.

@@ -626,7 +626,7 @@ the report, never a live payload URL against production.
 
 ## Platform execution path
 
-1. `attack_chain_guide` `vulnclass="second-order"` for the chain skeleton and proof bar; `text`
+1. `chain-building` `vulnclass="second-order"` for the chain skeleton and proof bar; `text`
    when the name does not resolve.
 2. `program_intel` `action="list"` then `action="detail"` with `platform` and `handle` for scope,
    payability and exclusions (internal callbacks, background jobs, exports); `action="scope"` for

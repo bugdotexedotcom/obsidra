@@ -61,7 +61,7 @@ client leg.
   The classic: `default` actions handling create/update with no `locals.user`
   check.
 - Id-bearing actions with foreign ids (the BOLA battery per
-  `attack_chain_guide` idor), and cross-action confusion (action A's
+  `chain-building` idor), and cross-action confusion (action A's
   validator applied to action B's fields).
 
 ### Guard split

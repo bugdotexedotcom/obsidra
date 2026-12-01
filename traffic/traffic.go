@@ -1636,6 +1636,16 @@ func (t *Traffic) Hosts() ([]HostCount, error) {
 }
 
 // Count returns total recorded exchanges.
+// invalidateCount drops the cached exchange count after a mutation that changes
+// the row count (deletion/import). Recording is intentionally not invalidated on
+// every write: the stats number is allowed to be seconds stale, but a deletion
+// followed immediately by a Count must not report pre-deletion rows.
+func (t *Traffic) invalidateCount() {
+	t.countMu.Lock()
+	t.countAt = time.Time{}
+	t.countMu.Unlock()
+}
+
 func (t *Traffic) Count() (int, error) {
 	t.countMu.Lock()
 	if !t.countAt.IsZero() && time.Since(t.countAt) < 15*time.Second {
@@ -1832,6 +1842,9 @@ func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, err
 		return 0, fmt.Errorf("delete index row: %w", err)
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		t.invalidateCount()
+	}
 	return n, nil
 }
 

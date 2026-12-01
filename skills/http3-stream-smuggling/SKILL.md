@@ -553,7 +553,7 @@ h3; anything that disappears when connection reuse is disabled.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="request-smuggling"` for the chain skeleton and proof bar; pass
+1. `chain-building` with `vulnclass="request-smuggling"` for the chain skeleton and proof bar; pass
    `text` with the H3 or QUIC description when the name does not resolve.
 2. `program_intel` `action="scope"` with `platform` and `handle` to confirm the hosts, the UDP port and
    malformed-traffic testing are in scope and payable; `action="detail"` when policy is contested.

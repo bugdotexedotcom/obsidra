@@ -515,7 +515,7 @@ critical.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with the RAG class name for the chain skeleton and proof bar; pull the
+1. `chain-building` with the RAG class name for the chain skeleton and proof bar; pull the
    handler's guide when the retrieved text reaches a tool call.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the AI feature and the
    corpus are in scope, and `action="detail"` when severity is contested.

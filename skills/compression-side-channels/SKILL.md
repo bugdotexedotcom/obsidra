@@ -113,7 +113,7 @@ downgrades the report to the precondition hygiene set.
 
 ## Chains
 
-Per `attack_chain_guide` (info-disclosure → auth-bypass): recovered CSRF
+Per `chain-building` (info-disclosure → auth-bypass): recovered CSRF
 token → the injection point that reflected it → state-changing request as
 victim. Recovered session id → `auth-bypass`. Recovered identifier →
 `bola-systematic-enumeration`.

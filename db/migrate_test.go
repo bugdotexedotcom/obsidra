@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 )
@@ -107,3 +108,22 @@ func openSchemaTestDB(t *testing.T) *DB {
 }
 
 var _ = context.Background
+
+func TestSchemaDefinesCanonicalMatrixAndHypothesisTables(t *testing.T) {
+	if schemaVersion < 41 {
+		t.Fatalf("schemaVersion = %d, want >= 41 for canonical hunting schema", schemaVersion)
+	}
+	for _, want := range []string{
+		"CREATE TABLE IF NOT EXISTS canonical_routes",
+		"CREATE TABLE IF NOT EXISTS canonical_inputs",
+		"CREATE TABLE IF NOT EXISTS test_principals",
+		"CREATE TABLE IF NOT EXISTS observed_objects",
+		"CREATE TABLE IF NOT EXISTS auth_matrix_cells",
+		"CREATE UNIQUE INDEX IF NOT EXISTS uq_auth_matrix_cells_identity",
+		"CREATE TABLE IF NOT EXISTS hypotheses",
+	} {
+		if !strings.Contains(schemaSQL, want) {
+			t.Fatalf("schema.sql missing %q", want)
+		}
+	}
+}

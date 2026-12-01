@@ -116,7 +116,7 @@ role has write/PassRole — the escalation statement, gated per
 
 ## Chains
 
-Per `attack_chain_guide` (auth-bypass → cloud): SSRF → metadata → entry
+Per `chain-building` (auth-bypass → cloud): SSRF → metadata → entry
 identity → this walk. CI OIDC (`ci-oidc-trust`) → first role → this walk.
 Terminal role → provider surfaces (`aws`, `azure`) for scoped post-access
 enumeration.

@@ -74,6 +74,15 @@ var candidateURLFinder = regexp.MustCompile("(?i)\\bhttps?://[^\\s<>\"'\\x60(){}
 // (base64 blobs, hex tokens), which carry no word boundary around the digits.
 var otpFinder = regexp.MustCompile(`\b[0-9]{4,8}\b`)
 
+// copyrightYearFinder strips copyright year boilerplate (e.g. "© 2026",
+// "Copyright (c) 2024-2026") before scanning for OTP codes so footer years do
+// not collide with real codes or hallucinate an OTP on link-only messages.
+var copyrightYearFinder = regexp.MustCompile(`(?i)(?:©|&copy;|copyright(?:\s*\(c\))?|\(c\))\s*(?:19|20)\d{2}(?:\s*[-–—]\s*(?:19|20)\d{2})?`)
+
+// verificationActionTokenRE matches URL path or query tokens characteristic of
+// account confirmation / magic-link URLs as opposed to static navigation links.
+var verificationActionTokenRE = regexp.MustCompile(`(?i)(?:verify|confirm|activate|activation|token|code|magic|auth|validate|callback|reset| invitation|invite)`)
+
 // trailingProsePunctuation is stripped from candidate URLs found in prose.
 var trailingProsePunctuation = ".,;:!?"
 
@@ -131,9 +140,10 @@ func ExtractVerificationSelected(msg Message, linkRegex, otpRegex string) (Verif
 
 // safeLinkCandidate returns the single distinct normalized candidate URL
 // matching allow, "" when there is none, and ErrAmbiguousVerification when
-// two or more distinct candidates match.
+// two or more distinct candidates match and cannot be disambiguated between
+// a single verification-action link and static site navigation links.
 func safeLinkCandidate(msg Message, surfaces htmlSurfaces, allow *regexp.Regexp) (string, error) {
-	var found string
+	var ordered []string
 	distinct := map[string]struct{}{}
 	for _, raw := range candidateURLs(msg, surfaces) {
 		norm, ok := normalizeCandidateURL(raw)
@@ -144,12 +154,48 @@ func safeLinkCandidate(msg Message, surfaces htmlSurfaces, allow *regexp.Regexp)
 			continue
 		}
 		distinct[norm] = struct{}{}
-		if len(distinct) > 1 {
-			return "", ErrAmbiguousVerification
-		}
-		found = norm
+		ordered = append(ordered, norm)
 	}
-	return found, nil
+	if len(ordered) == 0 {
+		return "", nil
+	}
+	if len(ordered) == 1 {
+		return ordered[0], nil
+	}
+	var actionLinks []string
+	for _, u := range ordered {
+		if IsVerificationActionURL(u) {
+			actionLinks = append(actionLinks, u)
+		}
+	}
+	if len(actionLinks) == 1 {
+		return actionLinks[0], nil
+	}
+	return "", ErrAmbiguousVerification
+}
+
+// IsVerificationActionURL reports whether a normalized URL carries path or query
+// structure characteristic of a verification/confirmation link rather than static
+// homepage/footer navigation (/, /privacy, /terms, /unsubscribe, /login).
+func IsVerificationActionURL(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	lowerPath := strings.ToLower(strings.Trim(u.Path, "/"))
+	switch lowerPath {
+	case "", "privacy", "privacy-policy", "terms", "terms-of-service", "tos", "help", "support", "about", "contact", "unsubscribe", "preferences":
+		if u.RawQuery == "" {
+			return false
+		}
+	}
+	if strings.Contains(lowerPath, "unsubscribe") {
+		return false
+	}
+	if verificationActionTokenRE.MatchString(u.Path) || verificationActionTokenRE.MatchString(u.RawQuery) {
+		return true
+	}
+	return u.RawQuery != "" && len(u.RawQuery) >= 12
 }
 
 // candidateURLs collects raw URL strings from the plain-text body and from
@@ -279,6 +325,7 @@ func safeOTPCandidate(msg Message, parsed htmlSurfaces, allow *regexp.Regexp) (s
 	distinct := map[string]struct{}{}
 	for _, surface := range surfaces {
 		stripped := candidateURLFinder.ReplaceAllString(surface, " ")
+		stripped = copyrightYearFinder.ReplaceAllString(stripped, " ")
 		for _, m := range otpFinder.FindAllString(stripped, -1) {
 			if allow != nil && !allow.MatchString(m) {
 				continue

@@ -16,11 +16,123 @@ var staticExt = regexp.MustCompile(`(?i)\.(js|mjs|css|map|png|jpe?g|gif|svg|ico|
 
 // dynamicSegments normalizes ids that vary per user/data so routes dedupe.
 var (
-	segUUID = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
-	segHex  = regexp.MustCompile(`(?i)^[0-9a-f]{8,}$`)
-	segNum  = regexp.MustCompile(`^\d+$`)
-	quoted  = regexp.MustCompile("[\"'`]([^\"'`\\s]{2,300})[\"'`]")
+	segUUID      = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	segHex       = regexp.MustCompile(`(?i)^[0-9a-f]{8,}$`)
+	segNum       = regexp.MustCompile(`^\d+$`)
+	quoted       = regexp.MustCompile("[\"'`]([^\"'`\\s]{2,300})[\"'`]")
+	prefixVerbRE = regexp.MustCompile(`(?i)\.\s*(get|post|put|patch|delete|head|options)\s*\(\s*$`)
+	suffixVerbRE = regexp.MustCompile(`(?is)^\s*,\s*\{[^{}]{0,200}?\bmethod\s*:\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']`)
 )
+
+// RouteSpec preserves the authority, HTTP verb, normalized path template, and
+// query parameter names of a route extracted from a JavaScript bundle.
+type RouteSpec struct {
+	Host   string           `json:"host"`
+	Path   string           `json:"path"`
+	Method string           `json:"method"`
+	Params []map[string]any `json:"params,omitempty"`
+}
+
+// ExtractRouteSpecs extracts routes from a JS bundle while preserving cross-origin
+// authorities on absolute URLs, inferring HTTP verbs from call sites (e.g.
+// fetch(..., {method:'POST'}) or axios.patch(...)), and recording query parameter names.
+func ExtractRouteSpecs(js []byte, defaultHost, bundlePath string) []RouteSpec {
+	baseDir := path.Dir(strings.Split(bundlePath, "?")[0])
+	defHost := strings.ToLower(strings.TrimSpace(defaultHost))
+	byKey := map[string]*RouteSpec{}
+	paramSeen := map[string]map[string]bool{}
+
+	for _, idx := range quoted.FindAllSubmatchIndex(js, -1) {
+		raw := string(js[idx[2]:idx[3]])
+		host, routePath, queryKeys := normalizeRouteWithHostAndQuery(raw, defHost, baseDir)
+		if routePath == "" || host == "" {
+			continue
+		}
+		method := inferCallSiteMethod(js, idx[0], idx[1])
+		key := method + " " + host + routePath
+		spec := byKey[key]
+		if spec == nil {
+			spec = &RouteSpec{Host: host, Path: routePath, Method: method}
+			byKey[key] = spec
+			paramSeen[key] = map[string]bool{}
+		}
+		for _, qk := range queryKeys {
+			if !paramSeen[key][qk] {
+				paramSeen[key][qk] = true
+				spec.Params = append(spec.Params, map[string]any{"name": qk, "location": "query"})
+			}
+		}
+	}
+
+	out := make([]RouteSpec, 0, len(byKey))
+	for _, s := range byKey {
+		out = append(out, *s)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Host != out[j].Host {
+			return out[i].Host < out[j].Host
+		}
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		return out[i].Method < out[j].Method
+	})
+	return out
+}
+
+func inferCallSiteMethod(js []byte, matchStart, matchEnd int) string {
+	preStart := matchStart - 40
+	if preStart < 0 {
+		preStart = 0
+	}
+	if m := prefixVerbRE.FindSubmatch(js[preStart:matchStart]); len(m) == 2 {
+		return strings.ToUpper(string(m[1]))
+	}
+	sufEnd := matchEnd + 220
+	if sufEnd > len(js) {
+		sufEnd = len(js)
+	}
+	if m := suffixVerbRE.FindSubmatch(js[matchEnd:sufEnd]); len(m) == 2 {
+		return strings.ToUpper(string(m[1]))
+	}
+	return "GET"
+}
+
+func normalizeRouteWithHostAndQuery(raw, defaultHost, baseDir string) (host, normPath string, queryKeys []string) {
+	s := strings.TrimSpace(raw)
+	if s == "" || strings.ContainsAny(s, " \t\n#${}") {
+		return "", "", nil
+	}
+	host = defaultHost
+	if strings.Contains(s, "://") {
+		u, err := url.Parse(s)
+		if err != nil || u.Hostname() == "" || u.Path == "" {
+			return "", "", nil
+		}
+		host = strings.ToLower(u.Hostname())
+		for k := range u.Query() {
+			if k = strings.TrimSpace(k); k != "" {
+				queryKeys = append(queryKeys, k)
+			}
+		}
+		sort.Strings(queryKeys)
+	} else if qIdx := strings.IndexByte(s, '?'); qIdx >= 0 {
+		qPart := s[qIdx+1:]
+		if fIdx := strings.IndexByte(qPart, '#'); fIdx >= 0 {
+			qPart = qPart[:fIdx]
+		}
+		if vals, err := url.ParseQuery(qPart); err == nil {
+			for k := range vals {
+				if k = strings.TrimSpace(k); k != "" {
+					queryKeys = append(queryKeys, k)
+				}
+			}
+			sort.Strings(queryKeys)
+		}
+	}
+	normPath = normalizeRoute(raw, baseDir)
+	return host, normPath, queryKeys
+}
 
 // ExtractRoutes returns normalized absolute-path routes referenced by one JS bundle.
 // bundlePath is the bundle's request path (e.g. /DCPAdmin/app.js), used to resolve

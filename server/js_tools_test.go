@@ -42,6 +42,9 @@ type jsPipelineFixture struct {
 
 func newJSPipelineFixture(t *testing.T, withTraffic bool) *jsPipelineFixture {
 	t.Helper()
+	if _, _, err := pgdb.DSN(); err != nil {
+		t.Skipf("no database config (%v) — skipping", err)
+	}
 	manager, err := NewManager(t.TempDir(), "")
 	if err != nil {
 		t.Fatalf("open isolated js pipeline manager: %v", err)

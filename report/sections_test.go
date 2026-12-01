@@ -78,3 +78,40 @@ func TestGateAcceptsReportWithSections(t *testing.T) {
 		t.Errorf("sections present but still warned: %v", res.Warnings)
 	}
 }
+
+func TestMarkdownRendersStandaloneTriageReportAndPassesGate(t *testing.T) {
+	payload, _ := json.Marshal(map[string]any{
+		"vulnclass":   "IDOR",
+		"name":        "Cross-tenant invoice read",
+		"severity":    "high",
+		"summary":     "User A reads User B invoice.",
+		"description": "Missing tenant filter.",
+		"impact":      "Full invoice PII disclosure.",
+		"remediation": "Check tenant_id on query.",
+	})
+	node := &db.Node{ID: 42, Kind: db.KindFinding, Payload: payload}
+	in := Input{
+		Title:       "Acme Engagement",
+		Goal:        "Audit billing API",
+		GeneratedAt: time.Unix(0, 0),
+		Findings:    []*db.Node{node},
+		StandaloneReport: func(n *db.Node) string {
+			if n.ID == 42 {
+				return "# Triage Narrative\n## Root Cause\nVerified cross-tenant read on `/api/v2/invoices/99`.\n### Reproduction\n1. Send GET with User A token."
+			}
+			return ""
+		},
+	}
+	out := Markdown(in)
+	for _, want := range []string{
+		"Verified cross-tenant read on `/api/v2/invoices/99`.",
+		"1. Send GET with User A token.",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("rendered markdown missing standalone triage report content %q:\n%s", want, out)
+		}
+	}
+	if res := Gate(out); !res.OK() {
+		t.Fatalf("Gate rejected report containing standalone triage report headings: %v\n%s", res.Errors, out)
+	}
+}

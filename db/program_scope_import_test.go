@@ -183,3 +183,22 @@ func TestImportProgramScopeOpenScopeRecordsExclusions(t *testing.T) {
 		t.Fatalf("exclusions = %d, want 2", exclusions)
 	}
 }
+
+func TestProgramScopeToTaskScopeNetParsesIPAndCIDR(t *testing.T) {
+	cases := []struct {
+		assetType, identifier, wantKind, wantNet string
+		wantOK                                   bool
+	}{
+		{"CIDR", "10.0.0.0/24", "cidr", "10.0.0.0/24", true},
+		{"IP_ADDRESS", "203.0.113.42", "ip", "203.0.113.42/32", true},
+		{"URL", "http://172.24.192.55:2021/sems", "ip", "172.24.192.55/32", true},
+		{"URL", "https://www.example.com/app", "", "", false},
+		{"CIDR", "not-a-cidr/24", "", "", false},
+	}
+	for _, c := range cases {
+		kind, netStr, ok := programScopeToTaskScopeNet(c.assetType, c.identifier)
+		if ok != c.wantOK || kind != c.wantKind || netStr != c.wantNet {
+			t.Fatalf("%s %q -> (%q,%q,%v), want (%q,%q,%v)", c.assetType, c.identifier, kind, netStr, ok, c.wantKind, c.wantNet, c.wantOK)
+		}
+	}
+}

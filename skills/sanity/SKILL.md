@@ -128,7 +128,7 @@ documents" across all downstream intents.
 
 ## Chains
 
-Per `attack_chain_guide` (info-disclosure): dataset drift → user-document
+Per `chain-building` (info-disclosure): dataset drift → user-document
 read → enumeration of ids (the `_id` grammar is queryable) →
 `bola-systematic-enumeration` on the app's own endpoints using the leaked
 ids. Draft leakage chains into `business-logic` (pre-release content

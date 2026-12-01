@@ -118,6 +118,21 @@ func LearnedPriors() (map[string]classPrior, time.Time) {
 	return m, at
 }
 
+// isEvaluatedIntentAttempt reports whether an intent node state represents an
+// actual vulnerability-class test outcome. A cancelled/stopped intent that did
+// not already produce a finding was aborted before completion (e.g. task end or
+// operator cancel) and must not depress the class hit-rate prior.
+func isEvaluatedIntentAttempt(state string, yieldedFinding bool) bool {
+	switch state {
+	case "done", "exhausted":
+		return true
+	case "stopped":
+		return yieldedFinding
+	default:
+		return false
+	}
+}
+
 // priorFor resolves the prior for a class: the learned value when one was installed for it,
 // otherwise the hand-written one. The bool reports whether the learned value was used.
 func priorFor(class string) (classPrior, bool, bool) {
@@ -206,8 +221,8 @@ SELECT id, state, payload FROM exploration_nodes WHERE kind='intent'`)
 		if err := irows.Scan(&id, &state, &raw); err != nil {
 			return nil, err
 		}
-		if state != "done" && state != "exhausted" && state != "stopped" {
-			continue // open/running: no outcome yet
+		if !isEvaluatedIntentAttempt(state, yielded[id]) {
+			continue // open/running/blocked, or cancelled ('stopped') without a finding
 		}
 		payload := decodeJSONMap(raw)
 		summary, _ := payload["summary"].(string)

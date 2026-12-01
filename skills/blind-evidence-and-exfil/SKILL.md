@@ -165,7 +165,7 @@ Extract the minimum that proves the claim and stop: `whoami`, `id`, `hostname`, 
 2. Send the payloads, then `oob_hits` with `token`, `after_id` and `wait_seconds` until the hit arrives or the budget is spent.
 3. `record_fact` for the execution proof and every negative, tied to the intent, `evidence` one line long.
 4. `report_finding` with the class, a title naming endpoint and parameter, and evidence quoting the token, hit fields and timing; find exchanges with `traffic_search`, read them with `traffic_get`, set `traffic_refs` roles `baseline` and `proof`.
-5. `attack_chain_guide` when the sink is one step in a chain, and `honeypot_check` before spending exfil budget.
+5. `chain-building` when the sink is one step in a chain, and `honeypot_check` before spending exfil budget.
 
 ## Related
 

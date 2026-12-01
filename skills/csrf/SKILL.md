@@ -979,7 +979,7 @@ truncate them.
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="csrf"` before the first request, for the chain skeleton
+1. `chain-building` with `vulnclass="csrf"` before the first request, for the chain skeleton
    and the proof bar this class expects; use `family="vulnerabilities"` or `text` when the name
    does not resolve.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the host and the

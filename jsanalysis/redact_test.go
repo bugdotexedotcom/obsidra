@@ -177,3 +177,34 @@ func TestInlineSourceMapIsDetectedAtRealisticSizes(t *testing.T) {
 		t.Fatalf("recovered sources = %v, want the map's own list", sources)
 	}
 }
+
+func TestSourceMapSourcesContentExtractsHiddenEndpoints(t *testing.T) {
+	mapPayload, err := json.Marshal(map[string]any{
+		"version": 3,
+		"sources": []string{"webpack:///./src/api/admin.ts"},
+		"sourcesContent": []string{
+			`export async function exportUsers() { return fetch("https://api.example.com/v2/internal/admin/export", { method: "POST" }); }`,
+		},
+		"mappings": "AAAA",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64 := base64.StdEncoding.EncodeToString(mapPayload)
+	body := "console.log(1);\n//# sourceMappingURL=data:application/json;base64," + b64 + "\n"
+	file := testFile("https://app.example.com/bundle.js", body)
+	result, err := Analyze(file, []byte(body), Options{BaseURL: "https://app.example.com/bundle.js"})
+	if err != nil {
+		t.Fatalf("Analyze returned error: %v", err)
+	}
+	found := false
+	for _, c := range result.Candidates {
+		if c.URL == "https://api.example.com/v2/internal/admin/export" && c.Method == "POST" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("Analyze failed to extract endpoint from source map sourcesContent; got candidates=%+v", result.Candidates)
+	}
+}

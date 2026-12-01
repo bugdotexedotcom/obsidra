@@ -721,7 +721,7 @@ A reportable SAML finding carries, at minimum:
 
 ## Platform execution path
 
-1. `attack_chain_guide` with `vulnclass="saml"` (or `family="protocols"` when the name does not
+1. `chain-building` with `vulnclass="saml"` (or `family="protocols"` when the name does not
    resolve) for the chain skeleton and proof bar before the first probe.
 2. `program_intel` with `action="scope"`, `platform` and `handle` to confirm the host, SSO tenant
    and class are in scope and payable; `action="detail"` when policy bounds identity testing or

@@ -73,3 +73,32 @@ func TestExtractScriptURLsResolvesAndFilters(t *testing.T) {
 		t.Fatalf("scripts = %#v, want %#v", got, want)
 	}
 }
+
+func TestExtractRouteSpecsPreservesAuthorityMethodAndQueryParams(t *testing.T) {
+	js := []byte(`
+		fetch('/api/v1/merchants/login?redirect_uri=1&mode=sso', {method:'POST'});
+		axios.patch('https://api.partner.example.test/v2/users/999?notify=true');
+		axios.get('/mfa/api/profile');
+	`)
+	specs := ExtractRouteSpecs(js, "app.example.test", "/bundle.js")
+	byKey := map[string]RouteSpec{}
+	for _, s := range specs {
+		byKey[s.Method+" "+s.Host+s.Path] = s
+	}
+
+	login, ok := byKey["POST app.example.test/api/v1/merchants/login"]
+	if !ok {
+		t.Fatalf("missing POST app.example.test/api/v1/merchants/login in %+v", specs)
+	}
+	if len(login.Params) != 2 {
+		t.Fatalf("login params = %+v, want redirect_uri and mode", login.Params)
+	}
+
+	partner, ok := byKey["PATCH api.partner.example.test/v2/users/{id}"]
+	if !ok {
+		t.Fatalf("cross-origin authority or PATCH method lost: %+v", specs)
+	}
+	if len(partner.Params) != 1 || partner.Params[0]["name"] != "notify" {
+		t.Fatalf("partner params = %+v, want notify", partner.Params)
+	}
+}

@@ -296,16 +296,32 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 		// and therefore never includes ToolSet-backed domain tools. Per-task instances
 		// in the base always win: inList is built from the original incoming list so a
 		// worker's own upsert_asset is never shadowed by the server-level registry copy.
-		if len(domainReg) > 0 {
+		if len(domainReg) > 0 || runInfo.ExplorationID > 0 {
 			inList := make(map[string]bool, len(tools))
 			for _, t := range tools {
 				inList[t.Name()] = true
 			}
+			var taskReg map[string]actool.CoreTool
 			for _, row := range rows {
 				if row.Kind == "shell" || !row.Enabled || !contains(row.Agents, agentKey) || inList[row.Key] {
 					continue
 				}
 				inst, ok := domainReg[row.Key]
+				if !ok && runInfo.ExplorationID > 0 && pg != nil {
+					if taskReg == nil {
+						taskTS := agent.NewToolSet(pg.Exploration(runInfo.ExplorationID), agentKey)
+						taskTS.SetTaskID(runInfo.TaskID)
+						taskTS.SetOwnerNode(runInfo.IntentID)
+						if as := pg.Assets(); as != nil {
+							taskTS.SetAssetStore(as, as.Companies())
+						}
+						taskReg = make(map[string]actool.CoreTool)
+						for _, dt := range taskTS.AllDomainTools() {
+							taskReg[dt.Name()] = dt
+						}
+					}
+					inst, ok = taskReg[row.Key]
+				}
 				if !ok {
 					continue // not a domain tool; custom/host tools are injected via hostTools()
 				}
@@ -376,6 +392,9 @@ func buildDomainReg(as *db.AssetStore) map[string]actool.CoreTool {
 	serverTS.SetAssetStore(as, as.Companies())
 	reg := make(map[string]actool.CoreTool)
 	for _, t := range serverTS.AllDomainTools() {
+		if serverTS.RequiresExploration(t.Name()) {
+			continue
+		}
 		reg[t.Name()] = t
 	}
 	return reg

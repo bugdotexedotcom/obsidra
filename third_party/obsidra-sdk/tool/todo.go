@@ -42,6 +42,11 @@ func (s *TodoStore) List() []Todo {
 	return append([]Todo(nil), s.items...)
 }
 
+// Set replaces the todo list with a copy of items.
+func (s *TodoStore) Set(items []Todo) {
+	s.set(append([]Todo(nil), items...))
+}
+
 func (s *TodoStore) set(items []Todo) {
 	s.mu.Lock()
 	s.items = items

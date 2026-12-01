@@ -154,6 +154,7 @@ VALUES(?,?,?,?,?,?,?)`, id, canonical.reqHead, reqBody.inline, nullIfEmpty(reqBo
 	if err := tx.Commit(); err != nil {
 		return "", false, err
 	}
+	t.invalidateCount()
 	return id, true, nil
 }
 

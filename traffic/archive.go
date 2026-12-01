@@ -215,6 +215,9 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 	if err := tx.Commit(); err != nil {
 		return imported, err
 	}
+	if imported > 0 {
+		t.invalidateCount()
+	}
 	return imported, nil
 }
 
