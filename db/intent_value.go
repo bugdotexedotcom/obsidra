@@ -3,6 +3,7 @@ package db
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 )
 
@@ -65,6 +66,30 @@ var intentClassPriors = map[string]classPrior{
 	"info-disclosure":    {600, 0.40},
 	"open-redirect":      {400, 0.25},
 	"csrf":               {400, 0.15},
+	// The high-payout classes that used to fall through to defaultPrior (score 100 vs
+	// 600-900), which mechanically banned them from the top of the frontier: workers
+	// claim by ev_score DESC, so a class without a prior was never claimed first.
+	"command-injection":   {4500, 0.15},
+	"ssti":                {3500, 0.10},
+	"request-smuggling":   {4000, 0.08},
+	"account-takeover":    {4500, 0.18},
+	"privilege-escalation": {4000, 0.20},
+	"file-upload":         {3000, 0.18},
+	"mass-assignment":     {2500, 0.20},
+	"oauth-oidc":          {3000, 0.18},
+	"deserialization":     {3000, 0.08},
+	"xxe":                 {2500, 0.10},
+	"nosql":               {2500, 0.12},
+	"prototype-pollution": {2000, 0.10},
+	"cache-poisoning":     {2000, 0.10},
+	"secret-exposure":     {1500, 0.30},
+	"cors":                {1200, 0.15},
+	"host-header-injection": {1000, 0.15},
+	"network-service-exposure": {1000, 0.10},
+	"mtls-certificate-auth":   {2000, 0.10},
+	"user-enumeration":        {400, 0.30},
+	"insufficient-anti-automation": {800, 0.25},
+	"captcha-bypass":               {800, 0.25},
 }
 
 // defaultPrior is used when the intent names no known class: a generic exploration whose
@@ -163,4 +188,15 @@ func numberFromPayload(payload map[string]any, key string) float64 {
 		return float64(v)
 	}
 	return 0
+}
+
+// KnownIntentClasses returns the classes with an EV prior, sorted, for coverage
+// reporting (the planner's never-attempted list) and tests.
+func KnownIntentClasses() []string {
+	out := make([]string, 0, len(intentClassPriors))
+	for c := range intentClassPriors {
+		out = append(out, c)
+	}
+	sort.Strings(out)
+	return out
 }

@@ -518,10 +518,48 @@ func settleIntentTerminal(store *db.ExplorationStore, intentID int64, state, rea
 	if err := transitionIntentState(store, intentID, "running", state); err != nil {
 		return err
 	}
+	// Coverage ledger: mark the intent's vulnerability class against every canonical
+	// input on the routes it was anchored to, so the untested-input backlog the planner
+	// dispatches from shrinks with real work instead of staying at 100% forever. Best
+	// effort: a ledger miss must never fail the intent settlement.
+	if store != nil && store.DB() != nil {
+		if node, nerr := store.GetNode(intentID); nerr == nil && node != nil {
+			class := intentClassOf(node.Payload)
+			taskID, terr := store.TaskID()
+			if class != "" && terr == nil && taskID > 0 {
+				if _, merr := store.DB().MarkInputsTestedForIntent(context.Background(), taskID, intentID, class); merr != nil {
+					log.Printf("[coverage] mark inputs tested for intent %d: %v", intentID, merr)
+				}
+			}
+		}
+	}
 	if reason == "" {
 		return nil
 	}
 	return store.SetIntentTerminalReason(intentID, reason)
+}
+
+// intentClassOf recovers the vulnerability class from an intent payload: the planner's
+// structured field first, then the classifier over the summary text.
+func intentClassOf(payload json.RawMessage) string {
+	var p map[string]any
+	if json.Unmarshal(payload, &p) != nil {
+		return ""
+	}
+	for _, key := range []string{"vuln_class", "class"} {
+		if v, ok := p[key].(string); ok && strings.TrimSpace(v) != "" {
+			return db.NormalizeIntentClass(v)
+		}
+	}
+	if ev, ok := p["ev"].(map[string]any); ok {
+		if v, ok := ev["class"].(string); ok && strings.TrimSpace(v) != "" {
+			return db.NormalizeIntentClass(v)
+		}
+	}
+	if v, ok := p["summary"].(string); ok {
+		return db.IntentClassFromSummary(v)
+	}
+	return ""
 }
 
 // SteerWork queues a mid-run course-correction for the work running intentID (the

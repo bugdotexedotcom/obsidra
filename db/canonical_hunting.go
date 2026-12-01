@@ -536,7 +536,7 @@ FROM canonical_routes WHERE task_id = $1 ORDER BY last_seen_at DESC, id DESC LIM
 	}
 
 	iRows, err := d.QueryContext(ctx, `
-SELECT id, task_id, route_id, location, param_name, inferred_type, is_object_id, is_state_token, first_seen_at, last_seen_at
+SELECT id, task_id, route_id, location, param_name, inferred_type, is_object_id, is_state_token, tested_classes, first_seen_at, last_seen_at
 FROM canonical_inputs WHERE task_id = $1 ORDER BY is_object_id DESC, id DESC LIMIT $2`, taskID, limit*4)
 	if err != nil {
 		return routes, nil, nil, err
@@ -544,7 +544,7 @@ FROM canonical_inputs WHERE task_id = $1 ORDER BY is_object_id DESC, id DESC LIM
 	defer iRows.Close()
 	for iRows.Next() {
 		var in CanonicalInput
-		if err := iRows.Scan(&in.ID, &in.TaskID, &in.RouteID, &in.Location, &in.ParamName, &in.InferredType, &in.IsObjectID, &in.IsStateToken, &in.FirstSeenAt, &in.LastSeenAt); err != nil {
+		if err := iRows.Scan(&in.ID, &in.TaskID, &in.RouteID, &in.Location, &in.ParamName, &in.InferredType, &in.IsObjectID, &in.IsStateToken, &in.TestedClasses, &in.FirstSeenAt, &in.LastSeenAt); err != nil {
 			return routes, nil, nil, err
 		}
 		if !allowedRouteIDs[in.RouteID] {
@@ -620,4 +620,62 @@ ORDER BY id DESC LIMIT 1000`, taskID)
 		}
 	}
 	return synced, nil
+}
+
+// MarkInputsTestedForIntent records one intent's vulnerability class against every
+// canonical input on the routes anchored to that intent. This is the write path of the
+// coverage ledger: canonical_inputs.tested_classes existed in the schema from v41 but no
+// code wrote it, so "which inputs were tested with which classes" was unanswerable and the
+// untested-input backlog could not drive dispatch. Idempotent (array union).
+func (d *DB) MarkInputsTestedForIntent(ctx context.Context, taskID, intentID int64, class string) (int, error) {
+	if d == nil || taskID <= 0 || intentID <= 0 {
+		return 0, nil
+	}
+	class = NormalizeIntentClass(class)
+	if class == "" {
+		return 0, nil
+	}
+	res, err := d.ExecContext(ctx, `
+UPDATE canonical_inputs ci
+SET tested_classes = (SELECT array(SELECT DISTINCT c FROM unnest(ci.tested_classes || ARRAY[$3]::text[]) AS c)),
+    last_seen_at = now()
+FROM canonical_routes cr
+WHERE ci.route_id = cr.id
+  AND cr.task_id = $1
+  AND cr.asset_id IN (SELECT asset_id FROM exploration_anchors WHERE node_id = $2)
+  AND NOT ($3 = ANY(ci.tested_classes))`, taskID, intentID, class)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// UntestedCanonicalInputs returns the canonical inputs of a task that no intent has yet
+// exercised with any class, object-ID inputs first (the IDOR/BOLA backlog).
+func (d *DB) UntestedCanonicalInputs(ctx context.Context, taskID int64, limit int) ([]CanonicalInput, error) {
+	if d == nil || taskID <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 50
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT id, task_id, route_id, location, param_name, inferred_type, is_object_id, is_state_token, tested_classes, first_seen_at, last_seen_at
+FROM canonical_inputs
+WHERE task_id = $1 AND cardinality(tested_classes) = 0
+ORDER BY is_object_id DESC, is_state_token DESC, id ASC LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CanonicalInput
+	for rows.Next() {
+		var in CanonicalInput
+		if err := rows.Scan(&in.ID, &in.TaskID, &in.RouteID, &in.Location, &in.ParamName, &in.InferredType, &in.IsObjectID, &in.IsStateToken, &in.TestedClasses, &in.FirstSeenAt, &in.LastSeenAt); err != nil {
+			return nil, err
+		}
+		out = append(out, in)
+	}
+	return out, rows.Err()
 }

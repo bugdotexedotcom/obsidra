@@ -566,6 +566,54 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 	}
 	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
+	// class_coverage: a per-task histogram of dispatched intents by vulnerability class
+	// plus the known classes never attempted, so the planner can see its own monoculture
+	// ("74 auth-bypass / 0 file-upload") and is pushed to diversify the portfolio instead
+	// of reaching for the same classes every round.
+	{
+		classCounts := map[string]int{}
+		for _, n := range all {
+			var ip map[string]any
+			if json.Unmarshal(n.Payload, &ip) != nil {
+				continue
+			}
+			cls := ""
+			for _, k := range []string{"vuln_class", "class"} {
+				if v, ok := ip[k].(string); ok && strings.TrimSpace(v) != "" {
+					cls = db.NormalizeIntentClass(v)
+					break
+				}
+			}
+			if cls == "" {
+				if ev, ok := ip["ev"].(map[string]any); ok {
+					if v, ok := ev["class"].(string); ok {
+						cls = db.NormalizeIntentClass(v)
+					}
+				}
+			}
+			if cls == "" {
+				if v, ok := ip["summary"].(string); ok {
+					cls = db.IntentClassFromSummary(v)
+				}
+			}
+			if cls != "" {
+				classCounts[cls]++
+			}
+		}
+		if len(classCounts) > 0 {
+			unattempted := make([]string, 0, 8)
+			for _, cls := range db.KnownIntentClasses() {
+				if classCounts[cls] == 0 {
+					unattempted = append(unattempted, cls)
+				}
+			}
+			out["class_coverage"] = map[string]any{
+				"dispatched_by_class": classCounts,
+				"never_attempted":     unattempted,
+				"note": "Dispatched intents per vulnerability class this task. A diverse portfolio finds more bugs: when dispatching new intents, prefer classes in never_attempted whose priors fit the target (e.g. file-upload on upload routes, mass-assignment on JSON write APIs, oauth-oidc on SSO flows, object-ID IDOR on untested canonical inputs) over re-dispatching the same class.",
+			}
+		}
+	}
 	// done_intents_total: the total number of finished intents (done/blocked/exhausted), named alongside
 	// recent_done_intents - the latter is only a truncated newest window of it. Side by side the two keys are self-describing: "you see N/total",
 	// so the planner does not mistake "not shown" for "never dispatched" when deduplicating, with no extra explanation in the prompt.
