@@ -853,8 +853,9 @@ FROM task_scope WHERE task_id=$1`
 		case "company":
 			// Company-linked tasks (and tasks created with CompanyIDs) scope by
 			// company row, not by a domain string: a host is authorized when it
-			// belongs to the company's asset space. Without this branch a company
-			// task's own assets were reported "outside authorized scope".
+			// belongs to the company's asset space or its synced program scope.
+			// Without this branch a company task's own assets were reported
+			// "outside authorized scope".
 			if companyID <= 0 {
 				continue
 			}
@@ -865,6 +866,31 @@ WHERE company_id=$1 AND (
    OR $2 LIKE '%.'||lower(COALESCE(root_domain,''))
 )`, companyID, trimmed).Scan(&n); err == nil && n > 0 {
 				allowed = true
+				continue
+			}
+			if pRows, perr := s.db.Query(`SELECT cps.asset_type, cps.identifier
+FROM company_program_scope cps
+JOIN company_programs cp ON cp.id = cps.company_program_id
+WHERE cp.company_id=$1 AND cps.eligible_for_submission=true`, companyID); perr == nil {
+				for pRows.Next() {
+					var aType, ident string
+					if pRows.Scan(&aType, &ident) != nil {
+						continue
+					}
+					pKind, pDom, ok := programScopeToTaskScope(aType, ident)
+					if !ok || pDom == "" {
+						continue
+					}
+					if pKind == "root_domain" && (trimmed == pDom || strings.HasSuffix(trimmed, "."+pDom)) {
+						allowed = true
+						break
+					}
+					if pKind == "subdomain" && trimmed == pDom {
+						allowed = true
+						break
+					}
+				}
+				pRows.Close()
 			}
 		case "keyword":
 			// Keyword rows are declared identifiers. Two shapes exist: company

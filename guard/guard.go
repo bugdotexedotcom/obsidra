@@ -250,7 +250,7 @@ func (g *Guard) enforceScope(ctx context.Context, ev hook.Event, cmd string) (ho
 			return g.block(ev.ToolName, "egress scope check failed: "+err.Error(), cmd), true
 		}
 		if declared && !allowed {
-			return g.block(ev.ToolName, "egress scope gate: "+host+" is outside this task's declared scope; add it to the task scope or use an in-scope host", cmd), true
+			return g.block(ev.ToolName, "egress scope gate: "+host+" is outside this task's declared scope; add it to the task scope (or if it is an essential first-party CDN/API dependency or self-provisioned sandbox tenant of an in-scope target, call declare_dependency_scope with concrete evidence first) or use an in-scope host", cmd), true
 		}
 	}
 	return hook.Result{}, false
