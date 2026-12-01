@@ -245,33 +245,58 @@ function TaskDetailInner() {
   }, [id]);
 
   const taskLoadInFlight = React.useRef<string | null>(null);
+  const statsInFlight = React.useRef<string | null>(null);
   const load = React.useCallback(() => {
-    if (taskLoadInFlight.current === id) return;
-    taskLoadInFlight.current = id;
-    Promise.all([api.task(id), api.stats(id).catch(() => null)])
-      .then(([task, s]) => {
-        if (taskLoadInFlight.current !== id) return;
-        const base = { ...task };
-        const at = s?.active_task;
-        if (at) {
-          base.in_flight = at.in_flight;
-          base.goals_total = at.goals_total;
-          base.goals_met = at.goals_met;
-          base.engine_mode = s?.engine_mode ?? at.engine_mode;
-          base.paused = at.paused;
-        }
-        setTask(base);
-        setPaused(at?.paused ?? base.paused ?? false);
-      })
-      .catch(() => {
-        // Keep the last rendered task state during a transient poll failure.
-      })
-      .finally(() => {
-        if (taskLoadInFlight.current === id) {
-          taskLoadInFlight.current = null;
-          setLoaded(true);
-        }
-      });
+    // Render the task as soon as the task row resolves. /api/stats performs a
+    // traffic-index count that can block for tens of seconds on a cold cache;
+    // gating the whole page on it leaves the detail view on "Loading..." even
+    // though the task itself is available in milliseconds.
+    if (taskLoadInFlight.current !== id) {
+      taskLoadInFlight.current = id;
+      api
+        .task(id)
+        .then((task) => {
+          if (taskLoadInFlight.current !== id) return;
+          setTask(task);
+          setPaused(task.paused ?? false);
+        })
+        .catch(() => {
+          // Keep the last rendered task state during a transient poll failure.
+        })
+        .finally(() => {
+          if (taskLoadInFlight.current === id) {
+            taskLoadInFlight.current = null;
+            setLoaded(true);
+          }
+        });
+    }
+    if (statsInFlight.current !== id) {
+      statsInFlight.current = id;
+      api
+        .stats(id)
+        .then((s) => {
+          const at = s?.active_task;
+          if (!at) return;
+          setTask((prev) => {
+            if (!prev || prev.id !== id) return prev;
+            return {
+              ...prev,
+              in_flight: at.in_flight,
+              goals_total: at.goals_total,
+              goals_met: at.goals_met,
+              engine_mode: s?.engine_mode ?? at.engine_mode,
+              paused: at.paused,
+            };
+          });
+          if (typeof at.paused === "boolean") setPaused(at.paused);
+        })
+        .catch(() => {
+          // Stats are supplementary; their failure must never suppress the task body.
+        })
+        .finally(() => {
+          statsInFlight.current = null;
+        });
+    }
   }, [id]);
   React.useEffect(() => {
     load();

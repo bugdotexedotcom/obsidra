@@ -150,6 +150,12 @@ type Traffic struct {
 	lastRecordError   atomic.Value // string
 	lastRecordErrorAt atomic.Int64
 	lastRecordAt      atomic.Int64
+	// countCache avoids a full COUNT(*) scan of the (multi-GB) exchange table on
+	// every stats/dashboard poll. The index is append-heavy and a stale-by-seconds
+	// count is fine for the UI; a slow cold scan was blocking task-detail rendering.
+	countMu    sync.Mutex
+	countValue int
+	countAt    time.Time
 	// fts reports whether the full-text index is available. False on a driver
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
@@ -769,18 +775,27 @@ func (t *Traffic) CapturedEndpoints(ctx context.Context, since time.Time, limit 
 	if limit <= 0 || limit > 50000 {
 		limit = 5000
 	}
-	rows, err := t.db.QueryContext(ctx, `SELECT url, method, ts, COALESCE(content_type,'')
-FROM exchanges WHERE ts >= ? ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
+	// Exclude dead/error fuzzing probes (400, 404, 410, 414, 429, 5xx, and status=0)
+	// so directory brute-forcing (ffuf/curl 404 sweeps) does not pollute the endpoint
+	// asset inventory with thousands of nonexistent paths.
+	rows, err := t.db.QueryContext(ctx, `SELECT e.url, e.method, e.ts, e.status, COALESCE(e.content_type,''), COALESCE(b.req_head,''), b.req_body
+FROM exchanges e LEFT JOIN exchange_bodies b ON b.id = e.id
+WHERE e.ts >= ? AND e.status > 0 AND e.status NOT IN (400, 404, 410, 414, 429) AND e.status < 500
+ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	byKey := map[string]*CapturedEndpoint{}
 	paramSeen := map[string]map[string]bool{}
+	authOnlyPerHost := map[string]int{}
+	const maxUnparameterizedAuthWallPerHost = 25
 	for rows.Next() {
-		var rawURL, method, contentType string
+		var rawURL, method, contentType, reqHead string
+		var reqBody []byte
 		var ts int64
-		if err := rows.Scan(&rawURL, &method, &ts, &contentType); err != nil {
+		var status int
+		if err := rows.Scan(&rawURL, &method, &ts, &status, &contentType, &reqHead, &reqBody); err != nil {
 			return nil, err
 		}
 		method = strings.ToUpper(strings.TrimSpace(method))
@@ -791,7 +806,7 @@ FROM exchanges WHERE ts >= ? ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
 		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 			continue
 		}
-		if isStaticCapture(u.Path, contentType) || isChallengeCapture(u.Path) {
+		if isStaticCapture(u.Path, contentType) || isChallengeCapture(u.Path) || isFuzzNoisePath(rawURL, u.Path) {
 			continue
 		}
 		host := sanitizeCapturedText(strings.ToLower(u.Hostname()))
@@ -801,14 +816,18 @@ FROM exchanges WHERE ts >= ? ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
 				keys = append(keys, name)
 			}
 		}
+		bodyParams := extractRequestBodyParams(reqHead, reqBody)
+		if (status == 401 || status == 403) && len(keys) == 0 && len(bodyParams) == 0 {
+			authOnlyPerHost[host]++
+			if authOnlyPerHost[host] > maxUnparameterizedAuthWallPerHost {
+				continue // blanket 401/403 catch-all middleware on unparameterized wordlist paths
+			}
+		}
 		sort.Strings(keys)
 		u.RawQuery = ""
 		u.Fragment = ""
-		// Use a discovery-specific template: numeric/uuid/hex segments and genuinely
-		// random tokens collapse, but slug-like segments (plugin/product names) keep
-		// their identity. Reusing the index's TemplatePath turned every long plugin
-		// slug into {token}, collapsing distinct plugin files into one fake route.
-		base := u.Scheme + "://" + u.Host + sanitizeCapturedText(captureTemplatePath(u.EscapedPath()))
+		// Use u.Path (not u.EscapedPath(), which percent-encodes '{' and '}' into %7B/%7D).
+		base := u.Scheme + "://" + u.Host + sanitizeCapturedText(captureTemplatePath(u.Path))
 		key := method + " " + base
 		e := byKey[key]
 		if e == nil {
@@ -826,6 +845,14 @@ FROM exchanges WHERE ts >= ? ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
 			paramSeen[key][pk] = true
 			e.Params = append(e.Params, map[string]any{"name": name, "location": "query"})
 		}
+		for _, bp := range bodyParams {
+			pk := bp.name + "|" + bp.location
+			if paramSeen[key][pk] {
+				continue
+			}
+			paramSeen[key][pk] = true
+			e.Params = append(e.Params, map[string]any{"name": bp.name, "location": bp.location})
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -833,7 +860,11 @@ FROM exchanges WHERE ts >= ? ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
 	out := make([]CapturedEndpoint, 0, len(byKey))
 	for _, e := range byKey {
 		sort.Slice(e.Params, func(i, j int) bool {
-			return fmt.Sprint(e.Params[i]["name"]) < fmt.Sprint(e.Params[j]["name"])
+			ni, nj := fmt.Sprint(e.Params[i]["name"]), fmt.Sprint(e.Params[j]["name"])
+			if ni == nj {
+				return fmt.Sprint(e.Params[i]["location"]) < fmt.Sprint(e.Params[j]["location"])
+			}
+			return ni < nj
 		})
 		out = append(out, *e)
 	}
@@ -844,6 +875,66 @@ FROM exchanges WHERE ts >= ? ORDER BY ts DESC LIMIT ?`, since.Unix(), limit)
 		return out[i].LastSeen.After(out[j].LastSeen)
 	})
 	return out, nil
+}
+
+type capturedBodyParam struct {
+	name     string
+	location string
+}
+
+// extractRequestBodyParams mines parameter names and locations (never values) from
+// captured JSON and URL-encoded form request bodies so POST/PUT/PATCH surface enters
+// the endpoint parameter inventory alongside URL query parameters.
+func extractRequestBodyParams(reqHead string, reqBody []byte) []capturedBodyParam {
+	if len(reqBody) == 0 || len(reqBody) > 256<<10 {
+		return nil
+	}
+	ct := ""
+	for _, line := range strings.Split(reqHead, "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if ok && strings.EqualFold(strings.TrimSpace(k), "Content-Type") {
+			ct = strings.ToLower(strings.TrimSpace(strings.Split(v, ";")[0]))
+			break
+		}
+	}
+	var out []capturedBodyParam
+	switch {
+	case ct == "application/json" || strings.HasSuffix(ct, "+json"):
+		var obj map[string]any
+		if json.Unmarshal(reqBody, &obj) == nil && len(obj) > 0 {
+			flattenJSONParamKeys("", obj, 0, &out)
+		}
+	case ct == "application/x-www-form-urlencoded":
+		if vals, err := url.ParseQuery(string(reqBody)); err == nil {
+			for k := range vals {
+				if name := sanitizeCapturedText(strings.TrimSpace(k)); name != "" {
+					out = append(out, capturedBodyParam{name: name, location: "form"})
+				}
+			}
+		}
+	}
+	return out
+}
+
+func flattenJSONParamKeys(prefix string, obj map[string]any, depth int, out *[]capturedBodyParam) {
+	if depth > 3 || len(obj) == 0 {
+		return
+	}
+	for k, v := range obj {
+		name := sanitizeCapturedText(strings.TrimSpace(k))
+		if name == "" {
+			continue
+		}
+		full := name
+		if prefix != "" {
+			full = prefix + "." + name
+		}
+		if sub, ok := v.(map[string]any); ok && len(sub) > 0 && depth < 3 {
+			flattenJSONParamKeys(full, sub, depth+1, out)
+			continue
+		}
+		*out = append(*out, capturedBodyParam{name: full, location: "json"})
+	}
 }
 
 var staticCaptureExt = map[string]bool{
@@ -864,6 +955,17 @@ func isStaticCapture(path, contentType string) bool {
 		return false
 	}
 	return staticCaptureExt[strings.ToLower(pathExt(path))]
+}
+
+func isFuzzNoisePath(rawURL, decodedPath string) bool {
+	lowerRaw := strings.ToLower(rawURL)
+	lowerPath := strings.ToLower(decodedPath)
+	for _, bad := range []string{"%00", "%c0", "%ff", "%7b", "%7d", "\x00", "..", "/.git/", "/.env"} {
+		if strings.Contains(lowerRaw, bad) || strings.Contains(lowerPath, bad) {
+			return true
+		}
+	}
+	return false
 }
 
 // captureTemplatePath is the discovery-side normaliser. Unlike TemplatePath it does
@@ -1535,9 +1637,23 @@ func (t *Traffic) Hosts() ([]HostCount, error) {
 
 // Count returns total recorded exchanges.
 func (t *Traffic) Count() (int, error) {
+	t.countMu.Lock()
+	if !t.countAt.IsZero() && time.Since(t.countAt) < 15*time.Second {
+		n := t.countValue
+		t.countMu.Unlock()
+		return n, nil
+	}
+	t.countMu.Unlock()
 	var n int
 	err := t.db.QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&n)
-	return n, err
+	if err != nil {
+		return n, err
+	}
+	t.countMu.Lock()
+	t.countValue = n
+	t.countAt = time.Now()
+	t.countMu.Unlock()
+	return n, nil
 }
 
 // DeleteHost removes every recorded exchange whose host contains the given
