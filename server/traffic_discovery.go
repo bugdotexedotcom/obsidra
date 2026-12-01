@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sort"
 	"strings"
@@ -33,8 +34,9 @@ func (s *Server) startTrafficDiscoveryLoop(ctx context.Context) {
 		for {
 			cycleStart := time.Now()
 			promoted, skipped, ok := s.promoteCapturedEndpointsWithStatus(ctx, last)
-			if promoted > 0 || skipped > 0 {
-				log.Printf("[discovery] traffic surface promotion: %d endpoint(s) upserted, %d candidate(s) outside active task scope", promoted, skipped)
+			hints := s.extractSchemaOraclesIntoHints(ctx, last)
+			if promoted > 0 || skipped > 0 || hints > 0 {
+				log.Printf("[discovery] traffic surface promotion: %d endpoint(s) upserted, %d candidate(s) outside active task scope, %d schema-oracle hint(s) shared", promoted, skipped, hints)
 			}
 			if ok {
 				last = cycleStart
@@ -182,4 +184,59 @@ func captureCandidateTasks(c traffic.CapturedEndpoint, scopes map[int64][]db.Tas
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i] < out[j] })
 	return out
+}
+
+// extractSchemaOraclesIntoHints turns captured 4xx field oracles into per-task hint
+// nodes so every sibling worker sees "POST /group/appointments/transfers requires
+// transfer_authorisation" without digging through another worker's transcript. This is
+// the cross-worker channel that was missing when three workers re-derived the same
+// schema one 422 at a time. Deduped by (route, field, kind) per task.
+func (s *Server) extractSchemaOraclesIntoHints(ctx context.Context, since time.Time) int {
+	tr := s.m.Traffic()
+	if tr == nil || s.m.pg == nil {
+		return 0
+	}
+	oracles, err := tr.CapturedSchemaOracles(ctx, since, 5000)
+	if err != nil {
+		log.Printf("[discovery] schema oracle read: %v", err)
+		return 0
+	}
+	if len(oracles) == 0 {
+		return 0
+	}
+	scopes := s.trafficDiscoveryScopes(ctx)
+	if len(scopes) == 0 {
+		return 0
+	}
+	written := 0
+	for _, o := range oracles {
+		tasks := captureCandidateTasks(traffic.CapturedEndpoint{Host: o.Host}, scopes)
+		for _, taskID := range tasks {
+			var expID int64
+			if err := s.m.pg.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil || expID <= 0 {
+				continue
+			}
+			dedup := fmt.Sprintf("oracle|%s|%s|%s|%s|%s", o.Host, o.Method, o.URLTemplate, o.OracleKind, o.Field)
+			var existing int
+			_ = s.m.pg.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing)
+			if existing > 0 {
+				continue
+			}
+			kindNote := "is REQUIRED"
+			if o.OracleKind != "field_required" {
+				kindNote = "exists and its value was rejected once (" + o.OracleKind + ")"
+			}
+			text := fmt.Sprintf("Schema oracle from captured traffic: %s %s on %s — field %q %s. The server named this field in a %s error; include it in requests to this route instead of re-deriving the schema one 422 at a time.",
+				o.Method, o.URLTemplate, o.Host, o.Field, kindNote, o.OracleKind)
+			payload := map[string]any{
+				"text": text, "dedup_key": dedup,
+				"host": o.Host, "method": o.Method, "url_template": o.URLTemplate,
+				"field": o.Field, "oracle_kind": o.OracleKind,
+			}
+			if _, err := s.m.pg.Exploration(expID).AddNode("hint", payload, 0, "active", "discovery", nil); err == nil {
+				written++
+			}
+		}
+	}
+	return written
 }

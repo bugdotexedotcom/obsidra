@@ -197,6 +197,14 @@ func egressExemptHost(host string) bool {
 	if host == "localhost" || host == "0.0.0.0" || host == "::1" || strings.HasPrefix(host, "127.") {
 		return true
 	}
+	// RFC 2606 documentation/test domains are never live endpoints: they appear in
+	// Origin headers, example URLs and payloads. Blocking them turns every CORS probe
+	// into a false scope violation.
+	if host == "example.com" || host == "example.org" || host == "example.net" ||
+		strings.HasSuffix(host, ".example.com") || strings.HasSuffix(host, ".example.org") ||
+		strings.HasSuffix(host, ".example.net") || strings.HasSuffix(host, ".example") || host == "example" {
+		return true
+	}
 	for _, suffix := range []string{
 		// package/tooling endpoints
 		"github.com", "githubusercontent.com", "codeload.github.com", "pypi.org", "pythonhosted.org",
@@ -209,6 +217,16 @@ func egressExemptHost(host string) bool {
 		"urlscan.io", "otx.alienvault.com", "securitytrails.com", "shodan.io",
 		"censys.io", "virustotal.com", "haveibeenpwned.com", "hackerone.com",
 		"bugcrowd.com", "intigriti.com", "yeswehack.com",
+		// out-of-band collaborator transports: these are callback listeners the worker
+		// embeds in payloads, never target endpoints. Without the exemption the raw-text
+		// URL scan blocks the very SSRF/CORS/jku probes that prove out-of-band bugs.
+		"oast.me", "oast.pro", "oast.fun", "oast.live", "oast.site", "oast.online",
+		"interact.sh", "interactsh.com", "burpcollaborator.net", "dnslog.cn",
+		"requestbin.com", "pipedream.com", "webhook.site", "canarytokens.org",
+		// disposable inboxes used by signup/verification flows (read-only mail APIs)
+		"mail.tm", "mail.gw", "temp-mail.org", "tempmail.plus", "guerrillamail.com",
+		// XML namespace identifiers: URIs in xmlns attributes are names, not connections
+		"schemas.xmlsoap.org", "w3.org", "docs.oasis-open.org", "apache.org",
 	} {
 		if host == suffix || strings.HasSuffix(host, "."+suffix) {
 			return true

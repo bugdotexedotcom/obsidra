@@ -261,7 +261,32 @@ func (s *Server) toolJSPipeline() actool.CoreTool {
 				if limit > jsPipelineMaxLimit {
 					limit = jsPipelineMaxLimit
 				}
-				records, err := tr.ExportJavaScript(ctx, limit, s.protectedJSDir(runInfo.TaskID))
+				// Scope the export to THIS task's world: hosts in the declared task scope
+				// plus a capture-time floor at task creation. The recorder is shared, so an
+				// unscoped scan pulls other tasks' JavaScript — and after a lab restart it
+				// pulls the PREVIOUS task's poisoned responses on the same hostname.
+				var hostSuffixes []string
+				var sinceTS int64
+				if runInfo.TaskID > 0 {
+					if as := s.m.Assets(); as != nil {
+						if scopes, serr := as.ListTaskScope(runInfo.TaskID); serr == nil {
+							for _, sc := range scopes {
+								d := strings.TrimSpace(sc.Domain)
+								if d == "" {
+									d = strings.TrimSpace(sc.Value)
+								}
+								d = strings.TrimPrefix(d, "*.")
+								if d != "" && !strings.ContainsAny(d, "/%_*") {
+									hostSuffixes = append(hostSuffixes, d)
+								}
+							}
+						}
+					}
+					if trow, ok := s.m.Task(strconv.FormatInt(runInfo.TaskID, 10)); ok && trow != nil && trow.CreatedAt > 0 {
+						sinceTS = trow.CreatedAt
+					}
+				}
+				records, err := tr.ExportJavaScriptScoped(ctx, limit, s.protectedJSDir(runInfo.TaskID), hostSuffixes, sinceTS)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}

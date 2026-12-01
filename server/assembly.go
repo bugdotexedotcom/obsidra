@@ -306,21 +306,34 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 				if row.Kind == "shell" || !row.Enabled || !contains(row.Agents, agentKey) || inList[row.Key] {
 					continue
 				}
-				inst, ok := domainReg[row.Key]
-				if !ok && runInfo.ExplorationID > 0 && pg != nil {
+				// A task-bound run must never receive the server-level taskID=0 copy of a
+				// domain tool: resolve from the task ToolSet first, fall back to the global
+				// registry only for tools that legitimately work task-less. The task copy
+				// also carries the task's coverage switch so a coverage-off task is not
+				// silently re-handed list_untested_assets through the back door.
+				var inst actool.CoreTool
+				ok := false
+				if runInfo.ExplorationID > 0 && pg != nil {
 					if taskReg == nil {
 						taskTS := agent.NewToolSet(pg.Exploration(runInfo.ExplorationID), agentKey)
 						taskTS.SetTaskID(runInfo.TaskID)
 						taskTS.SetOwnerNode(runInfo.IntentID)
 						if as := pg.Assets(); as != nil {
 							taskTS.SetAssetStore(as, as.Companies())
+							taskTS.SetCoverageEnabled(as.CoverageEnabled(runInfo.TaskID))
 						}
 						taskReg = make(map[string]actool.CoreTool)
 						for _, dt := range taskTS.AllDomainTools() {
+							if taskTS.CoverageDisabled() && taskTS.IsCoverageOnlyTool(dt.Name()) {
+								continue
+							}
 							taskReg[dt.Name()] = dt
 						}
 					}
 					inst, ok = taskReg[row.Key]
+				}
+				if !ok {
+					inst, ok = domainReg[row.Key]
 				}
 				if !ok {
 					continue // not a domain tool; custom/host tools are injected via hostTools()

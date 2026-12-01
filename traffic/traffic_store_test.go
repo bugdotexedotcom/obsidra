@@ -526,3 +526,7 @@ func TestRecordConcurrent(t *testing.T) {
 		t.Fatalf("after concurrent writes exchanges=%d bodies=%d, want %d each", exchanges, bodies, n)
 	}
 }
+
+func withStatus(code int) flowOpt {
+	return func(f *mproxy.Flow) { f.Response.StatusCode = code }
+}

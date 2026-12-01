@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	acperm "obsidra-sdk/permission"
 	actool "obsidra-sdk/tool"
@@ -214,6 +215,11 @@ func (t *ToolSet) CoverageDisabled() bool { return t.coverageDisabled }
 // agents that own scope definition keep it either way — in lockstep with insertAssets'
 // auto-scope hook, which also runs regardless of the switch.
 var coverageOnlyTools = map[string]bool{"list_untested_assets": true}
+
+// IsCoverageOnlyTool reports whether a domain tool exists only for the asset-coverage
+// feature, so a task with coverage disabled must never be handed it (the planner drops
+// it from its base list; the server-level injection path must honor the same switch).
+func (t *ToolSet) IsCoverageOnlyTool(name string) bool { return coverageOnlyTools[name] }
 
 // DropCoverageTools returns tools with the coverage-only ones removed when this
 // task has the feature disabled; otherwise it returns tools unchanged.
@@ -1602,6 +1608,13 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 					activeIntents += n
 				}
 			}
+			// An achievement goal (no vulnclass) is closed by a capture fact, so the fact
+			// has to be a POSITIVE capture: a fact saying the target stopped, the budget
+			// ran out, or the goal is unreachable must never close it. The goal stays open
+			// and the operator can restart the target and resume the task.
+			if reqs.VulnClass == "" && evidenceNode.Kind == db.KindFact && proofDeclaresBlocked(a.Reason, evidenceNode.Payload) {
+				return actool.Errorf("goal not proven: the reason or evidence says the goal is blocked, unreachable, or the target stopped — that proves nothing. Leave the goal open; when the target is back, resume and capture the actual evidence"), nil
+			}
 			if issue := proofGateVerdictWithExhaustion(reqs.VulnClass, evidenceNode.Kind, findingStatus, cov, reqs.CoverageMinPct, a.Exhausted, activeIntents); issue != "" {
 				return actool.Errorf("goal not proven: " + issue), nil
 			}
@@ -1632,12 +1645,17 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			}
 			// Commit the proof before claiming completion: a goal that cannot be
 			// recorded is not marked met, so "done" always has an auditable claim
-			// behind it.
+			// behind it. The write is detached from the run clock: the settlement
+			// planner round runs with the task's already-expired deadline on ctx, and a
+			// valid proof must still land (Folionook/Gablewrick lost final proofs to
+			// "context deadline exceeded").
 			actor := t.worker
 			if actor == "" {
 				actor = "agent"
 			}
-			proof, proofErr := t.ts.RecordGoalProof(ctx, goal, ev, a.Reason, actor)
+			writeCtx, writeCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer writeCancel()
+			proof, proofErr := t.ts.RecordGoalProof(writeCtx, goal, ev, a.Reason, actor)
 			if proofErr != nil {
 				return actool.Errorf(fmt.Sprintf("cannot record the proof, the goal is not marked met: %v", proofErr)), nil
 			}

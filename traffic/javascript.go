@@ -55,17 +55,26 @@ type JSRecord struct {
 // JavaScript returns metadata and streamed hashes for captured JavaScript.
 // It does not create files or expose response bodies.
 func (t *Traffic) JavaScript(ctx context.Context, limit int) ([]JSRecord, error) {
-	return t.collectJavaScript(ctx, limit, "", false)
+	return t.collectJavaScript(ctx, limit, "", false, nil, 0)
 }
 
 // ExportJavaScript copies captured JavaScript into a protected task directory.
 // Each response is consumed and its destination file closed inside ReadEvidence,
 // so neither evidence readers nor the traffic writer lock escape this method.
 func (t *Traffic) ExportJavaScript(ctx context.Context, limit int, dir string) ([]JSRecord, error) {
-	return t.collectJavaScript(ctx, limit, dir, true)
+	return t.collectJavaScript(ctx, limit, dir, true, nil, 0)
 }
 
-func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, export bool) ([]JSRecord, error) {
+// ExportJavaScriptScoped is ExportJavaScript bounded to one task's world: only
+// exchanges whose host is inside hostSuffixes (empty = no host bound) and captured
+// at or after sinceTS (0 = no time bound) are candidates. Without this a task on a
+// shared recorder analyzes other tasks' JavaScript (and, after a lab restart, the
+// PREVIOUS task's poisoned responses on the same hostname).
+func (t *Traffic) ExportJavaScriptScoped(ctx context.Context, limit int, dir string, hostSuffixes []string, sinceTS int64) ([]JSRecord, error) {
+	return t.collectJavaScript(ctx, limit, dir, true, hostSuffixes, sinceTS)
+}
+
+func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, export bool, hostSuffixes []string, sinceTS int64) ([]JSRecord, error) {
 	if t == nil || t.db == nil {
 		return nil, errors.New("traffic javascript: recording storage is unavailable")
 	}
@@ -78,7 +87,26 @@ func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, 
 		}
 	}
 
-	rows, err := t.db.QueryContext(ctx, `SELECT id,url,content_type,status,ts FROM exchanges ORDER BY ts DESC,id DESC`)
+	query := `SELECT id,url,content_type,status,ts FROM exchanges`
+	var conds []string
+	var args []any
+	if len(hostSuffixes) > 0 {
+		ph := make([]string, 0, len(hostSuffixes))
+		for _, h := range hostSuffixes {
+			ph = append(ph, `host LIKE ?`)
+			args = append(args, "%"+h)
+		}
+		conds = append(conds, `(`+strings.Join(ph, ` OR `)+`)`)
+	}
+	if sinceTS > 0 {
+		conds = append(conds, `ts >= ?`)
+		args = append(args, sinceTS)
+	}
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, ` AND `)
+	}
+	query += ` ORDER BY ts DESC,id DESC`
+	rows, err := t.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()

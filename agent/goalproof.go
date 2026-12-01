@@ -140,3 +140,30 @@ func completionBlockReasonWithRunning(openIntents, runningIntents int, coverage 
 	}
 	return ""
 }
+
+// blockedProofMarkers are phrases that declare the goal was NOT achieved: the target went
+// away, the run was cut short, or testing is stuck. A proof built on such evidence must
+// never close a goal — an achievement/capture goal stays open so an operator can restart
+// the target and resume, and a class goal uses the exhausted path with its own gate.
+var blockedProofMarkers = []string{
+	"instance_stopped", "instance stopped", "http 410", " 410 ",
+	"hard-blocked", "hard blocked", "testing is blocked", "further testing is blocked",
+	"in-app testing is blocked", "no longer reachable", "cannot be reached",
+	"goal not achieved", "not achieved", "not obtained", "unreachable",
+	"context deadline exceeded", "task timed out with", "ran out of budget",
+	"out_of_budget", "out of budget",
+}
+
+// proofDeclaresBlocked reports whether the planner's reason or the evidence text declares
+// the goal unachieved/unreachable. It scans the reason and the evidence fact's own text.
+// Achievement goals (no vulnclass) are the dangerous case: their proof is a capture fact,
+// so a "we could not capture" fact must not close them.
+func proofDeclaresBlocked(reason string, evidencePayload []byte) bool {
+	hay := strings.ToLower(reason + "\n" + string(evidencePayload))
+	for _, m := range blockedProofMarkers {
+		if strings.Contains(hay, m) {
+			return true
+		}
+	}
+	return false
+}
