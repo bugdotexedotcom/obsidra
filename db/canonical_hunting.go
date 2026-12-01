@@ -407,6 +407,11 @@ func (d *DB) IngestCanonicalEndpoint(ctx context.Context, taskID int64, assetID 
 	if authority == "" || pathTpl == "" {
 		return 0, nil
 	}
+	if as := d.Assets(); as != nil {
+		if allowed, err := as.TaskAllowsHostAuthorized(taskID, stripHostPort(authority)); err == nil && !allowed {
+			return 0, nil
+		}
+	}
 	method = strings.ToUpper(strings.TrimSpace(method))
 	if method == "" {
 		method = "GET"
@@ -495,22 +500,44 @@ func (d *DB) ListTaskCanonicalSurface(ctx context.Context, taskID int64, limit i
 	}
 	rRows, err := d.QueryContext(ctx, `
 SELECT id, task_id, asset_id, authority, method, path_template, content_type, auth_scheme, seen_count, first_seen_at, last_seen_at
-FROM canonical_routes WHERE task_id = $1 ORDER BY last_seen_at DESC, id DESC LIMIT $2`, taskID, limit)
+FROM canonical_routes WHERE task_id = $1 ORDER BY last_seen_at DESC, id DESC LIMIT $2`, taskID, limit*4)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	defer rRows.Close()
+	as := d.Assets()
+	hostAllowed := map[string]bool{}
+	allowedRouteIDs := map[int64]bool{}
 	for rRows.Next() {
 		var r CanonicalRoute
 		if err := rRows.Scan(&r.ID, &r.TaskID, &r.AssetID, &r.Authority, &r.Method, &r.PathTemplate, &r.ContentType, &r.AuthScheme, &r.SeenCount, &r.FirstSeenAt, &r.LastSeenAt); err != nil {
 			return nil, nil, nil, err
 		}
+		if as != nil {
+			h := stripHostPort(r.Authority)
+			ok, seen := hostAllowed[h]
+			if !seen {
+				var aerr error
+				ok, aerr = as.TaskAllowsHostAuthorized(taskID, h)
+				if aerr != nil {
+					ok = true
+				}
+				hostAllowed[h] = ok
+			}
+			if !ok {
+				continue
+			}
+		}
+		allowedRouteIDs[r.ID] = true
 		routes = append(routes, r)
+		if len(routes) >= limit {
+			break
+		}
 	}
 
 	iRows, err := d.QueryContext(ctx, `
 SELECT id, task_id, route_id, location, param_name, inferred_type, is_object_id, is_state_token, first_seen_at, last_seen_at
-FROM canonical_inputs WHERE task_id = $1 ORDER BY is_object_id DESC, id DESC LIMIT $2`, taskID, limit*2)
+FROM canonical_inputs WHERE task_id = $1 ORDER BY is_object_id DESC, id DESC LIMIT $2`, taskID, limit*4)
 	if err != nil {
 		return routes, nil, nil, err
 	}
@@ -520,7 +547,13 @@ FROM canonical_inputs WHERE task_id = $1 ORDER BY is_object_id DESC, id DESC LIM
 		if err := iRows.Scan(&in.ID, &in.TaskID, &in.RouteID, &in.Location, &in.ParamName, &in.InferredType, &in.IsObjectID, &in.IsStateToken, &in.FirstSeenAt, &in.LastSeenAt); err != nil {
 			return routes, nil, nil, err
 		}
+		if !allowedRouteIDs[in.RouteID] {
+			continue
+		}
 		inputs = append(inputs, in)
+		if len(inputs) >= limit*2 {
+			break
+		}
 	}
 
 	hRows, err := d.QueryContext(ctx, `

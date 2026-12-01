@@ -51,10 +51,84 @@ export interface Task {
   coverage_enabled?: boolean; // asset coverage feature flag (fixed at creation, on by default); false = do not compute/display coverage
   account_identity?: "default" | "researcher_alias"; // per-task test-account identity, fixed at creation; unset = default (disposable mail.tm)
   researcher_alias_family?: "hackerone" | "bugcrowd"; // which alias family an opted-in task uses; unset = hackerone
+  timeout_seconds?: number; // task wall-clock run budget in seconds; 0/absent = unlimited
+  first_run_unix?: number; // unix seconds when the first real run started
+  deadline_unix?: number; // unix seconds when the wall-clock budget expires
   no_result_seconds?: number; // stop when no qualifying finding landed for this long; 0/absent = off
   egress_proxies?: string[]; // per-task egress proxy pool; absent = instance-wide pool or direct
   jump_host?: string; // mandatory egress for private programs: proxy URL or "ssh user@host"
   jump_password_set?: boolean; // SSH password is stored (never returned)
+}
+
+export interface CanonicalRoute {
+  id: number;
+  task_id: number;
+  asset_id?: number;
+  authority: string;
+  method: string;
+  path_template: string;
+  auth_requirement?: string;
+  content_types?: string[];
+  provenance_sources?: string[];
+  seen_count: number;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+export interface CanonicalInput {
+  id: number;
+  task_id: number;
+  route_id: number;
+  location:
+    | "path"
+    | "query"
+    | "header"
+    | "cookie"
+    | "json_path"
+    | "form"
+    | "multipart"
+    | "graphql_arg"
+    | "xml_path"
+    | string;
+  param_name: string;
+  inferred_type: string;
+  is_object_id: boolean;
+  is_state_token: boolean;
+  tested_classes?: string[];
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+export interface CanonicalHypothesis {
+  id: number;
+  task_id: number;
+  exploration_id: number;
+  parent_intent_id?: number;
+  claimed_intent_id?: number;
+  route_id?: number;
+  input_id?: number;
+  vuln_class: string;
+  claim_summary: string;
+  confidence: number;
+  state: string;
+  terminal_cause?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CanonicalSurfaceData {
+  routes: CanonicalRoute[];
+  inputs: CanonicalInput[];
+  hypotheses: CanonicalHypothesis[];
+  summary: {
+    total_routes: number;
+    total_inputs: number;
+    object_id_inputs: number;
+    state_token_inputs: number;
+    open_hypotheses: number;
+    by_location: Record<string, number>;
+    by_method: Record<string, number>;
+  };
 }
 
 // Settlement audit recorded when a task reaches a terminal state.

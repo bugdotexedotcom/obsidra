@@ -72,6 +72,9 @@ type TaskDTO struct {
 	ResearcherAliasFamily string             `json:"researcher_alias_family,omitempty"` // which researcher alias family an opted-in task uses (empty = hackerone)
 	JumpHost              string             `json:"jump_host,omitempty"`
 	JumpPasswordSet       bool               `json:"jump_password_set"`
+	TimeoutSeconds        int                `json:"timeout_seconds,omitempty"`
+	FirstRunUnix          int64              `json:"first_run_unix,omitempty"`
+	DeadlineUnix          int64              `json:"deadline_unix,omitempty"`
 }
 
 // FindingSeverityDTO is the per-severity finding count in the task list (critical/high/medium/low).
@@ -152,6 +155,9 @@ func taskDTO(t *Task, status string) TaskDTO {
 		ResearcherAliasFamily: t.ResearcherAliasFamily,
 		JumpHost:              t.JumpHost,
 		JumpPasswordSet:       t.JumpPasswordEnc != "",
+		TimeoutSeconds:        t.TimeoutSeconds,
+		FirstRunUnix:          lifecycle.FirstRunAt,
+		DeadlineUnix:          lifecycle.DeadlineAt,
 	}
 }
 

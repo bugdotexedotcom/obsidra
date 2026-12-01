@@ -22,7 +22,19 @@ import {
 } from "@xyflow/react";
 import "@xyflow/react/dist/style.css";
 
-import { Bug, Compass, Flag, FlaskConical, Layers, Lightbulb, type LucideIcon, Target } from "lucide-react";
+import {
+  Bug,
+  Compass,
+  Filter,
+  Flag,
+  FlaskConical,
+  Layers,
+  Lightbulb,
+  type LucideIcon,
+  Search,
+  Target,
+  X,
+} from "lucide-react";
 
 import { payloadSummary } from "@/components/content/content-model";
 import { ContentValue } from "@/components/content/content-value";
@@ -201,7 +213,12 @@ function collapseDigestGraph(nodes: TaskNode[], edges: Edge[]): { viewNodes: Tas
 const COL_W = 360;
 const ROW_H = 140;
 
-type ExploreNodeData = { node: TaskNode };
+type ExploreNodeData = {
+  node: TaskNode;
+  highlighted?: boolean;
+  dimmed?: boolean;
+  searchMatched?: boolean;
+};
 type ExploreRFNode = RFNode<ExploreNodeData, "explore">;
 
 function pushMap(m: Map<string, string[]>, k: string, v: string) {
@@ -310,7 +327,7 @@ function computeLayout(nodes: TaskNode[], edges: Edge[]): Map<string, { x: numbe
   return pos;
 }
 
-// Dify-style node card.
+// Dify-style node card with causal lineage highlight & dim transitions.
 function ExploreNode({ data, selected }: NodeProps<ExploreRFNode>) {
   const n = data.node;
   const kind = viewKind(n);
@@ -319,12 +336,27 @@ function ExploreNode({ data, selected }: NodeProps<ExploreRFNode>) {
   const showState = n.type === "goal" || n.type === "intent";
   const showPriority = (n.type === "goal" || n.type === "intent") && n.priority > 0;
   const isLive = !n.inherited && n.type === "intent" && n.state === "running";
+  const isGoalMet = n.type === "goal" && n.state === "met";
+  const isFinding = n.type === "finding";
 
   return (
     <div
       className={cn(
-        "w-[240px] cursor-pointer rounded-2xl border-2 transition-colors",
-        selected ? "border-blue-500" : isLive ? "border-blue-400/70" : "border-transparent",
+        "w-[240px] cursor-pointer rounded-2xl border-2 transition-all duration-200",
+        selected
+          ? "border-blue-500 scale-[1.02]"
+          : data.searchMatched
+            ? "border-primary ring-2 ring-primary/40 scale-[1.02]"
+            : data.highlighted
+              ? "border-primary/70 scale-[1.01]"
+              : isFinding
+                ? "border-rose-500/60"
+                : isGoalMet
+                  ? "border-emerald-500/60"
+                  : isLive
+                    ? "border-blue-400/70"
+                    : "border-transparent",
+        data.dimmed ? "opacity-25 scale-[0.98]" : "opacity-100",
       )}
     >
       <div className="group relative rounded-[14px] border border-black/[0.06] bg-white shadow-sm transition-shadow hover:shadow-lg dark:border-white/10 dark:bg-neutral-900">
@@ -640,6 +672,49 @@ function NodeDetailSheet({
   );
 }
 
+// computeLineageSet returns the seed node ids plus every upstream ancestor and
+// downstream descendant reachable along directed edges, and the set of edge keys
+// ("src->dst") that connect two nodes inside that causal lineage.
+function computeLineageSet(seedIds: Set<string>, edges: Edge[]): { nodeIds: Set<string>; edgeKeys: Set<string> } {
+  if (seedIds.size === 0) return { nodeIds: new Set(), edgeKeys: new Set() };
+  const parents = new Map<string, string[]>();
+  const children = new Map<string, string[]>();
+  for (const e of edges) {
+    pushMap(children, e.src, e.dst);
+    pushMap(parents, e.dst, e.src);
+  }
+  const up = new Set<string>(seedIds);
+  const upQueue = Array.from(seedIds);
+  while (upQueue.length > 0) {
+    const cur = upQueue.pop()!;
+    for (const p of parents.get(cur) ?? []) {
+      if (!up.has(p)) {
+        up.add(p);
+        upQueue.push(p);
+      }
+    }
+  }
+  const down = new Set<string>(seedIds);
+  const downQueue = Array.from(seedIds);
+  while (downQueue.length > 0) {
+    const cur = downQueue.pop()!;
+    for (const c of children.get(cur) ?? []) {
+      if (!down.has(c)) {
+        down.add(c);
+        downQueue.push(c);
+      }
+    }
+  }
+  const nodeIds = new Set<string>([...up, ...down]);
+  const edgeKeys = new Set<string>();
+  for (const e of edges) {
+    if ((up.has(e.src) && up.has(e.dst)) || (down.has(e.src) && down.has(e.dst))) {
+      edgeKeys.add(`${e.src}->${e.dst}`);
+    }
+  }
+  return { nodeIds, edgeKeys };
+}
+
 // ExplorationGraphInner renders the given nodes/edges as a React Flow canvas.
 // Positions are auto-laid-out and preserved across prop updates (so a polling
 // caller's graph doesn't jump); click a node to open its detail drawer.
@@ -655,12 +730,101 @@ function ExplorationGraphInner({
   const [rfNodes, setRfNodes, onNodesChange] = useNodesState<ExploreRFNode>([]);
   const [rfEdges, setRfEdges, onEdgesChange] = useEdgesState<RFEdge>([]);
   const [selected, setSelected] = React.useState<TaskNode | null>(null);
+  const [hoveredId, setHoveredId] = React.useState<string | null>(null);
+  const [kindFilter, setKindFilter] = React.useState<ExploreKind | null>(null);
+  const [chainsOnly, setChainsOnly] = React.useState(false);
+  const [searchQuery, setSearchQuery] = React.useState("");
+
   // Full node index (incl. folded members) so the digest drawer can resolve
   // covered members even though they are not rendered on the canvas.
   const nodesById = React.useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   // Collapsed view: folded members removed, their edges rewired onto the digest.
-  const { viewNodes, viewEdges } = React.useMemo(() => collapseDigestGraph(nodes, edges), [nodes, edges]);
+  const { viewNodes: collapsedNodes, viewEdges: collapsedEdges } = React.useMemo(
+    () => collapseDigestGraph(nodes, edges),
+    [nodes, edges],
+  );
+
+  // Per-kind counts across the collapsed graph for interactive filter chips.
+  const kindCounts = React.useMemo(() => {
+    const counts: Record<ExploreKind, number> = {
+      task: 0,
+      begin: 0,
+      goal: 0,
+      intent: 0,
+      fact: 0,
+      finding: 0,
+      hint: 0,
+      digest: 0,
+    };
+    for (const n of collapsedNodes) {
+      const k = viewKind(n);
+      counts[k] = (counts[k] ?? 0) + 1;
+    }
+    return counts;
+  }, [collapsedNodes]);
+
+  // Chains & Active Frontier filter: keeps goals, findings, running/open intents,
+  // and every ancestor/descendant connected to them, hiding dead-end leaf facts.
+  const { viewNodes, viewEdges } = React.useMemo(() => {
+    let baseNodes = collapsedNodes;
+    if (chainsOnly) {
+      const anchors = new Set<string>();
+      for (const n of collapsedNodes) {
+        const k = viewKind(n);
+        if (
+          k === "begin" ||
+          k === "goal" ||
+          k === "finding" ||
+          (k === "intent" && (n.state === "running" || n.state === "open"))
+        ) {
+          anchors.add(n.id);
+        }
+      }
+      const { nodeIds } = computeLineageSet(anchors, collapsedEdges);
+      baseNodes = collapsedNodes.filter((n) => nodeIds.has(n.id));
+    }
+    if (kindFilter) {
+      const matching = new Set(baseNodes.filter((n) => viewKind(n) === kindFilter).map((n) => n.id));
+      const { nodeIds } = computeLineageSet(matching, collapsedEdges);
+      baseNodes = baseNodes.filter((n) => nodeIds.has(n.id));
+    }
+    const allowed = new Set(baseNodes.map((n) => n.id));
+    const filteredEdges = collapsedEdges.filter((e) => allowed.has(e.src) && allowed.has(e.dst));
+    return { viewNodes: baseNodes, viewEdges: filteredEdges };
+  }, [collapsedNodes, collapsedEdges, chainsOnly, kindFilter]);
+
   const isEmpty = viewNodes.length === 0;
+
+  // Search matches across id, kind, state, summary, and raw payload.
+  const searchMatches = React.useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return new Set<string>();
+    const out = new Set<string>();
+    for (const n of viewNodes) {
+      const summary = nodeSummary(n).toLowerCase();
+      const idMatch = `#${n.id}` === q || n.id.toLowerCase().includes(q);
+      const payloadMatch = (n.payload ?? "").toLowerCase().includes(q);
+      if (idMatch || summary.includes(q) || payloadMatch || viewKind(n).includes(q) || n.state.toLowerCase().includes(q)) {
+        out.add(n.id);
+      }
+    }
+    return out;
+  }, [viewNodes, searchQuery]);
+
+  // Active causal lineage seed: hovered node > selected node > search matches.
+  const activeLineage = React.useMemo(() => {
+    const seeds = new Set<string>();
+    if (hoveredId) {
+      seeds.add(hoveredId);
+    } else if (selected?.id) {
+      seeds.add(selected.id);
+    } else if (searchMatches.size > 0) {
+      for (const id of searchMatches) seeds.add(id);
+    }
+    return computeLineageSet(seeds, viewEdges);
+  }, [hoveredId, selected?.id, searchMatches, viewEdges]);
+
+  const hasFocus = activeLineage.nodeIds.size > 0;
 
   React.useEffect(() => {
     setSelected((cur) => (cur ? (nodesById.get(cur.id) ?? cur) : cur));
@@ -670,19 +834,31 @@ function ExplorationGraphInner({
     const layout = computeLayout(viewNodes, viewEdges);
     setRfNodes((prev) => {
       const prevPos = new Map(prev.map((p) => [p.id, p.position]));
-      return viewNodes.map((n) => ({
-        id: n.id,
-        type: "explore" as const,
-        position: prevPos.get(n.id) ?? layout.get(n.id) ?? { x: 0, y: 0 },
-        data: { node: n },
-        sourcePosition: Position.Right,
-        targetPosition: Position.Left,
-      }));
+      return viewNodes.map((n) => {
+        const inLineage = activeLineage.nodeIds.has(n.id);
+        const isMatched = searchMatches.has(n.id);
+        return {
+          id: n.id,
+          type: "explore" as const,
+          position: prevPos.get(n.id) ?? layout.get(n.id) ?? { x: 0, y: 0 },
+          data: {
+            node: n,
+            highlighted: hasFocus && inLineage,
+            dimmed: hasFocus && !inLineage,
+            searchMatched: isMatched,
+          },
+          sourcePosition: Position.Right,
+          targetPosition: Position.Left,
+        };
+      });
     });
     setRfEdges(
       viewEdges.map((e, i) => {
         const color = relColor[e.rel] ?? "#94a3b8";
-        const animated = liveTargets.has(e.dst);
+        const edgeKey = `${e.src}->${e.dst}`;
+        const onLineagePath = hasFocus && activeLineage.edgeKeys.has(edgeKey);
+        const animated = liveTargets.has(e.dst) || onLineagePath;
+        const dimmed = hasFocus && !onLineagePath;
         return {
           id: `e${i}-${e.src}-${e.dst}`,
           source: e.src,
@@ -691,13 +867,18 @@ function ExplorationGraphInner({
           type: "default",
           animated,
           labelShowBg: false,
-          labelStyle: { fontSize: 10, fontWeight: 600, fill: color },
-          style: { stroke: color, strokeWidth: 2, strokeOpacity: animated ? 0.9 : 0.55 },
+          labelStyle: { fontSize: 10, fontWeight: 600, fill: color, opacity: dimmed ? 0.2 : 1 },
+          style: {
+            stroke: color,
+            strokeWidth: onLineagePath ? 2.75 : 2,
+            strokeOpacity: dimmed ? 0.14 : animated ? 0.95 : 0.55,
+            transition: "stroke-opacity 180ms ease, stroke-width 180ms ease",
+          },
           markerEnd: { type: MarkerType.ArrowClosed, color, width: 14, height: 14 },
         } satisfies RFEdge;
       }),
     );
-  }, [viewNodes, viewEdges, nodesById, setRfNodes, setRfEdges]);
+  }, [viewNodes, viewEdges, nodesById, activeLineage, hasFocus, searchMatches, setRfNodes, setRfEdges]);
 
   return (
     <>
@@ -707,6 +888,9 @@ function ExplorationGraphInner({
         onNodesChange={onNodesChange}
         onEdgesChange={onEdgesChange}
         onNodeClick={(_, node) => setSelected(node.data.node)}
+        onNodeMouseEnter={(_, node) => setHoveredId(node.id)}
+        onNodeMouseLeave={() => setHoveredId(null)}
+        onPaneClick={() => setHoveredId(null)}
         nodeTypes={nodeTypes}
         fitView
         fitViewOptions={{ padding: 0.2 }}
@@ -739,29 +923,107 @@ function ExplorationGraphInner({
           nodeBorderRadius={4}
         />
         <Panel position="top-left">
-          <div className="bg-card/95 flex flex-col gap-2.5 rounded-lg border p-3 text-xs shadow-sm backdrop-blur">
+          <div className="bg-card/95 flex max-w-[92vw] flex-col gap-2.5 rounded-lg border p-3 text-xs shadow-sm backdrop-blur sm:max-w-xl">
             {isEmpty && <span className="text-muted-foreground">{emptyHint}</span>}
-            <div className="flex flex-wrap gap-x-3 gap-y-1.5">
+            {/* Search & mode toolbar */}
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative min-w-44 flex-1">
+                <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Spotlight node, #id, endpoint, flag..."
+                  className="border-input bg-background/80 focus:border-primary h-7 w-full rounded-md border pr-6 pl-7 text-xs outline-none transition-colors"
+                />
+                {searchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchQuery("")}
+                    className="text-muted-foreground hover:text-foreground absolute top-1/2 right-1.5 -translate-y-1/2"
+                    aria-label="Clear spotlight search"
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                )}
+              </div>
+              {searchQuery.trim() && (
+                <span className="text-muted-foreground font-mono text-[11px] tabular-nums">
+                  {searchMatches.size} {searchMatches.size === 1 ? "match" : "matches"}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setChainsOnly((v) => !v)}
+                className={cn(
+                  "inline-flex h-7 items-center gap-1.5 rounded-md border px-2.5 text-[11px] font-medium transition-colors",
+                  chainsOnly
+                    ? "border-primary bg-primary/15 text-primary"
+                    : "border-border bg-background/70 text-muted-foreground hover:text-foreground",
+                )}
+                title="Focus on goals, findings, active intents, and their causal lineage paths"
+              >
+                <Filter className="size-3" />
+                Chains & Frontier
+              </button>
+              {(kindFilter !== null || chainsOnly || searchQuery.trim() !== "") && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setKindFilter(null);
+                    setChainsOnly(false);
+                    setSearchQuery("");
+                  }}
+                  className="text-muted-foreground hover:text-foreground text-[11px] underline"
+                >
+                  Reset
+                </button>
+              )}
+            </div>
+
+            {/* Interactive node-kind filter chips with live counts */}
+            <div className="flex flex-wrap gap-1.5">
               {(["begin", "goal", "intent", "fact", "finding", "hint", "digest"] as ExploreKind[]).map((k) => {
                 const m = typeMeta[k];
                 const Icon = m.icon;
+                const count = kindCounts[k] ?? 0;
+                const active = kindFilter === k;
                 return (
-                  <span key={k} className="text-foreground inline-flex items-center gap-1.5">
-                    <span className={cn("flex size-4 items-center justify-center rounded", m.iconBg)}>
+                  <button
+                    type="button"
+                    key={k}
+                    onClick={() => setKindFilter((cur) => (cur === k ? null : k))}
+                    className={cn(
+                      "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] transition-all",
+                      active
+                        ? "border-primary bg-primary/15 text-foreground font-semibold shadow-xs"
+                        : count === 0
+                          ? "border-transparent bg-muted/40 text-muted-foreground/50"
+                          : "border-border/60 bg-background/60 text-foreground hover:border-primary/40 hover:bg-accent/40",
+                    )}
+                    title={`Filter lineage by ${m.label} (${count})`}
+                  >
+                    <span className={cn("flex size-3.5 items-center justify-center rounded", m.iconBg)}>
                       <Icon className="size-2.5 text-white" />
                     </span>
-                    {m.label}
-                  </span>
+                    <span>{m.label}</span>
+                    <span className="text-muted-foreground font-mono text-[10px] tabular-nums">{count}</span>
+                  </button>
                 );
               })}
             </div>
-            <div className="border-border/60 text-muted-foreground flex flex-wrap gap-x-3 gap-y-1.5 border-t pt-2">
-              {Object.entries(relLabel).map(([k, v]) => (
-                <span key={k} className="inline-flex items-center gap-1.5">
-                  <span className="h-0.5 w-4 rounded-full" style={{ backgroundColor: relColor[k] }} />
-                  {v}
-                </span>
-              ))}
+
+            {/* Edge legend + hover hint */}
+            <div className="border-border/60 text-muted-foreground flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-t pt-2">
+              <div className="flex flex-wrap gap-x-3 gap-y-1.5">
+                {Object.entries(relLabel).map(([k, v]) => (
+                  <span key={k} className="inline-flex items-center gap-1.5">
+                    <span className="h-0.5 w-4 rounded-full" style={{ backgroundColor: relColor[k] }} />
+                    {v}
+                  </span>
+                ))}
+              </div>
+              <span className="text-[10px] opacity-75">Hover any node to trace causal lineage</span>
             </div>
           </div>
         </Panel>

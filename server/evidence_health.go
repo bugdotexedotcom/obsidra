@@ -147,3 +147,91 @@ func evidenceScopeAllows(scopes []db.TaskScope, host string) bool {
 	}
 	return false
 }
+
+// taskCanonicalSurface serves the task's canonical route inventory
+// (authority × method × path_template), typed input vectors across all 9
+// parameter locations, and active hypotheses for the Overview tab matrix.
+func (s *Server) taskCanonicalSurface(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	taskID, err := parseTaskID(t.ID)
+	if err != nil {
+		writeErr(w, 500, "task id: "+err.Error())
+		return
+	}
+	if s.m.pg == nil {
+		writeJSON(w, 200, map[string]any{
+			"routes":     []db.CanonicalRoute{},
+			"inputs":     []db.CanonicalInput{},
+			"hypotheses": []db.Hypothesis{},
+			"summary": map[string]any{
+				"total_routes":       0,
+				"total_inputs":       0,
+				"object_id_inputs":   0,
+				"state_token_inputs": 0,
+				"open_hypotheses":    0,
+				"by_location":        map[string]int{},
+				"by_method":          map[string]int{},
+			},
+		})
+		return
+	}
+	_, _ = s.m.pg.SyncReconObservationsToCanonical(r.Context(), taskID)
+	routes, inputs, hypotheses, err := s.m.pg.ListTaskCanonicalSurface(r.Context(), taskID, 300)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if routes == nil {
+		routes = []db.CanonicalRoute{}
+	}
+	if inputs == nil {
+		inputs = []db.CanonicalInput{}
+	}
+	if hypotheses == nil {
+		hypotheses = []db.Hypothesis{}
+	}
+	byLocation := map[string]int{}
+	byMethod := map[string]int{}
+	objectIDs := 0
+	stateTokens := 0
+	for _, rt := range routes {
+		m := strings.ToUpper(strings.TrimSpace(rt.Method))
+		if m == "" {
+			m = "GET"
+		}
+		byMethod[m]++
+	}
+	for _, in := range inputs {
+		byLocation[in.Location]++
+		if in.IsObjectID {
+			objectIDs++
+		}
+		if in.IsStateToken {
+			stateTokens++
+		}
+	}
+	openHyps := 0
+	for _, h := range hypotheses {
+		if h.State == "proposed" || h.State == "claimed" || h.State == "open" {
+			openHyps++
+		}
+	}
+	writeJSON(w, 200, map[string]any{
+		"routes":     routes,
+		"inputs":     inputs,
+		"hypotheses": hypotheses,
+		"summary": map[string]any{
+			"total_routes":       len(routes),
+			"total_inputs":       len(inputs),
+			"object_id_inputs":   objectIDs,
+			"state_token_inputs": stateTokens,
+			"open_hypotheses":    openHyps,
+			"by_location":        byLocation,
+			"by_method":          byMethod,
+		},
+	})
+}

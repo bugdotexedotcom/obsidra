@@ -43,6 +43,7 @@ import type {
   TaskScopeRow,
 } from "@/lib/types";
 
+import { CanonicalSurfaceCard } from "./canonical-surface-card";
 import { ReviewIntelSection } from "./review-intel";
 
 // Compact token count (12345 → 12.3k, 2000000 → 2M).
@@ -411,29 +412,48 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       if (loading) return;
       loading = true;
       try {
-        const [taskResp, statsResp, intentsResp, findingsResp] = await Promise.all([
+        const [taskResp, intentsResp, findingsResp] = await Promise.all([
           api.task(taskId),
-          api.stats(taskId),
           api.intents(taskId),
           api.findings(taskId),
         ]);
         if (cancelled) return;
-        const activeTask = statsResp.active_task;
-        setTask(
-          activeTask
+        setTask((prev) =>
+          prev
             ? {
                 ...taskResp,
-                in_flight: activeTask.in_flight,
-                goals_total: activeTask.goals_total,
-                goals_met: activeTask.goals_met,
-                engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
-                paused: activeTask.paused,
+                in_flight: prev.in_flight ?? taskResp.in_flight,
+                goals_total: prev.goals_total ?? taskResp.goals_total,
+                goals_met: prev.goals_met ?? taskResp.goals_met,
+                engine_mode: prev.engine_mode ?? taskResp.engine_mode,
               }
             : taskResp,
         );
-        setStats(statsResp);
         setIntents(intentsResp);
         setFindings(findingsResp);
+        api
+          .stats(taskId)
+          .then((statsResp) => {
+            if (cancelled || !statsResp) return;
+            setStats(statsResp);
+            const activeTask = statsResp.active_task;
+            if (!activeTask) return;
+            setTask((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    in_flight: activeTask.in_flight,
+                    goals_total: activeTask.goals_total,
+                    goals_met: activeTask.goals_met,
+                    engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
+                    paused: typeof activeTask.paused === "boolean" ? activeTask.paused : prev.paused,
+                  }
+                : prev,
+            );
+          })
+          .catch(() => {
+            // stats is supplementary; never block OverviewTab on it.
+          });
         // coverage is independent + may 503 when no asset store — fetch separately so
         // its failure never blocks the others.
         api
@@ -535,6 +555,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       </Card>
       {/* Task intelligence (always current) and the settlement review (once the task settled). */}
       <ReviewIntelSection taskId={taskId} />
+      {/* Canonical route inventory, 9-location input vector matrix, and structured hypotheses. */}
+      <CanonicalSurfaceCard taskId={taskId} />
       {/* Goals: view/add/edit/delete this task exploration goals. Add and edit notify the planner and revive the task,
           delete only notifies the planner (no revive). A goal is a final deliverable/verifiable result, not a step or recon action. */}
       <Card>

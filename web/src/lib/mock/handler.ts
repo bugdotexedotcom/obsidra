@@ -1529,6 +1529,21 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   // -- coverage / coverage graph / asset refs (task dimension) --
   if (seg[0] === "tasks" && seg[2] === "coverage" && seg.length === 3) return D.coverage;
   if (seg[0] === "tasks" && seg[2] === "coverage-graph") return D.coverageGraph;
+  if (seg[0] === "tasks" && seg[2] === "canonical-surface")
+    return {
+      routes: [],
+      inputs: [],
+      hypotheses: [],
+      summary: {
+        total_routes: 0,
+        total_inputs: 0,
+        object_id_inputs: 0,
+        state_token_inputs: 0,
+        open_hypotheses: 0,
+        by_location: {},
+        by_method: {},
+      },
+    };
   if (seg[0] === "tasks" && seg[2] === "asset-refs") return D.assetRefsFor(Number(q.get("asset_id") ?? 0));
 
   // -- task test scope (create/delete/query) --

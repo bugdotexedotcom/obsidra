@@ -21,6 +21,7 @@ import type {
   BatchControlItem,
   BrowserImportExchange,
   BrowserImportResult,
+  CanonicalSurfaceData,
   ChatAttachment,
   CommandRecord,
   Company,
@@ -444,6 +445,8 @@ export const api = {
     }>(`/tasks/${id}/coverage`),
   // Asset coverage graph: all in-scope assets + root-domain/company nodes used for edges, including tested/in_scope.
   taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),
+  // Canonical attack-surface & input-vector matrix (routes, typed 9-location inputs, hypotheses).
+  taskCanonicalSurface: (id: string) => get<CanonicalSurfaceData>(`/tasks/${id}/canonical-surface`),
   // Global llm_usage aggregation (new dashboard token view): totals per profile + daily buckets.
   usageStats: (days = 365) => get<UsageStats>(`/tokens/usage?days=${days}`),
   // ---- Goal management (overview) ----

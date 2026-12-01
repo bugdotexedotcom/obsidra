@@ -5,7 +5,19 @@ import * as React from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
-import { ArchiveIcon, ArrowLeftIcon, BrainIcon, CheckIcon, CircleAlertIcon, PauseIcon, PlayIcon } from "lucide-react";
+import {
+  ActivityIcon,
+  ArchiveIcon,
+  ArrowLeftIcon,
+  BrainIcon,
+  BugIcon,
+  CheckIcon,
+  CircleAlertIcon,
+  ClockIcon,
+  PauseIcon,
+  PlayIcon,
+  TargetIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { StatusBadge } from "@/components/status-badge";
@@ -71,6 +83,17 @@ function taskProfileIDs(task: Task): string[] {
     return task.llm_profile_ids.map(String);
   }
   return task.llm_profile_id ? [String(task.llm_profile_id)] : [];
+}
+
+function fmtClockSeconds(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (h > 0) {
+    return `${h}h ${String(m).padStart(2, "0")}m ${String(rem).padStart(2, "0")}s`;
+  }
+  return `${m}m ${String(rem).padStart(2, "0")}s`;
 }
 
 function TaskLLMControl({ task, profiles, onUpdated }: { task: Task; profiles: LLMProfile[]; onUpdated: () => void }) {
@@ -217,6 +240,14 @@ function TaskDetailInner() {
   const [interceptPendingCount, setInterceptPendingCount] = React.useState(0);
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
+  const [nowUnix, setNowUnix] = React.useState(() => Math.floor(Date.now() / 1000));
+
+  React.useEffect(() => {
+    const ticker = setInterval(() => {
+      setNowUnix(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => clearInterval(ticker);
+  }, []);
 
   React.useEffect(() => {
     api
@@ -378,11 +409,46 @@ function TaskDetailInner() {
     </Button>
   );
 
+  const goalsMet = task.goals_met ?? 0;
+  const goalsTotal = task.goals_total ?? 0;
+  const goalsPct = goalsTotal > 0 ? Math.min(100, Math.round((goalsMet / goalsTotal) * 100)) : 0;
+  const inFlight = task.in_flight ?? 0;
+  const sev = task.findings ?? { critical: 0, high: 0, medium: 0, low: 0 };
+  const totalFindings = sev.critical + sev.high + sev.medium + sev.low;
+
+  const endRefUnix =
+    terminal && task.completed_unix && task.completed_unix > 0
+      ? task.completed_unix
+      : paused && task.paused_unix && task.paused_unix > 0
+        ? task.paused_unix
+        : nowUnix;
+  const liveSpan =
+    !terminal && !paused && task.active_since_unix && task.active_since_unix > 0
+      ? Math.max(0, nowUnix - task.active_since_unix)
+      : 0;
+  const activeElapsedSec =
+    (task.active_seconds ?? 0) > 0 || liveSpan > 0
+      ? (task.active_seconds ?? 0) + liveSpan
+      : task.created_unix
+        ? Math.max(0, endRefUnix - task.created_unix)
+        : 0;
+
+  const timeoutSec = task.timeout_seconds ?? 0;
+  const deadlineUnix = task.deadline_unix ?? 0;
+  const remainingSec =
+    deadlineUnix > 0 ? Math.max(0, deadlineUnix - (terminal ? endRefUnix : nowUnix)) : null;
+  const budgetPctUsed =
+    timeoutSec > 0 && remainingSec !== null
+      ? Math.min(100, Math.max(0, Math.round(((timeoutSec - remainingSec) / timeoutSec) * 100)))
+      : timeoutSec > 0
+        ? Math.min(100, Math.round((activeElapsedSec / timeoutSec) * 100))
+        : null;
+
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">
       {/* Top fixed area */}
-      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 py-2.5 backdrop-blur lg:px-6">
-        <div className="flex items-center gap-2">
+      <header className="sticky top-0 z-10 flex flex-col gap-2 border-b bg-background/95 px-4 pt-2.5 pb-2 backdrop-blur transition-colors lg:px-6">
+        <div className="flex flex-wrap items-center gap-2">
           <SidebarTrigger className="-ml-1" />
           <Button asChild variant="ghost" size="icon" className="size-7">
             <Link href="/function/tasks" aria-label="Back to tasks">
@@ -428,13 +494,128 @@ function TaskDetailInner() {
             {controlLabel}
           </Button>
         </div>
-        <p className="truncate text-xs text-muted-foreground">{task.goal}</p>
+
+        {/* Goal & Live Hunt Telemetry Strip */}
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+          <p className="min-w-0 flex-1 truncate text-muted-foreground" title={task.goal}>
+            {task.goal}
+          </p>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {/* Goals progress pill */}
+            {goalsTotal > 0 && (
+              <button
+                type="button"
+                onClick={() => setTab("overview")}
+                className="group relative inline-flex items-center gap-1.5 overflow-hidden rounded-md border bg-card px-2 py-0.5 text-[11px] font-medium transition-colors hover:border-primary/40 hover:bg-accent/50"
+                title={`Goals achieved: ${goalsMet} of ${goalsTotal} (${goalsPct}%) — click for Overview`}
+              >
+                <span
+                  className="pointer-events-none absolute inset-y-0 left-0 bg-emerald-500/15 transition-all duration-500"
+                  style={{ width: `${goalsPct}%` }}
+                />
+                <TargetIcon className="relative size-3 text-emerald-500" />
+                <span className="relative tabular-nums">
+                  Goals {goalsMet}/{goalsTotal}
+                </span>
+              </button>
+            )}
+
+            {/* Active workers pill */}
+            <button
+              type="button"
+              onClick={() => setTab("sessions")}
+              className="inline-flex items-center gap-1.5 rounded-md border bg-card px-2 py-0.5 text-[11px] font-medium transition-colors hover:border-primary/40 hover:bg-accent/50"
+              title="Active workers executing intents — click for Sessions"
+            >
+              {inFlight > 0 ? (
+                <span className="size-1.5 rounded-full bg-blue-500" />
+              ) : (
+                <ActivityIcon className="size-3 text-muted-foreground" />
+              )}
+              <span className="tabular-nums">
+                {inFlight} {inFlight === 1 ? "worker" : "workers"}
+              </span>
+            </button>
+
+            {/* Severity findings pill */}
+            <button
+              type="button"
+              onClick={() => setTab("findings")}
+              className="inline-flex items-center gap-1.5 rounded-md border bg-card px-2 py-0.5 text-[11px] font-medium transition-colors hover:border-primary/40 hover:bg-accent/50"
+              title="Registered findings by severity — click for Findings"
+            >
+              <BugIcon className="size-3 text-rose-500" />
+              <span className="tabular-nums">{totalFindings}</span>
+              {totalFindings > 0 && (
+                <span className="inline-flex items-center gap-1 font-mono text-[10px]">
+                  {sev.critical > 0 && (
+                    <span className="rounded bg-rose-500/15 px-1 text-rose-600 dark:text-rose-400">
+                      {sev.critical}C
+                    </span>
+                  )}
+                  {sev.high > 0 && (
+                    <span className="rounded bg-orange-500/15 px-1 text-orange-600 dark:text-orange-400">
+                      {sev.high}H
+                    </span>
+                  )}
+                  {sev.medium > 0 && (
+                    <span className="rounded bg-amber-500/15 px-1 text-amber-600 dark:text-amber-400">
+                      {sev.medium}M
+                    </span>
+                  )}
+                  {sev.low > 0 && (
+                    <span className="rounded bg-slate-500/15 px-1 text-slate-600 dark:text-slate-400">
+                      {sev.low}L
+                    </span>
+                  )}
+                </span>
+              )}
+            </button>
+
+            {/* Elapsed & wall-clock budget countdown pill */}
+            <span
+              className="inline-flex items-center gap-1.5 rounded-md border bg-card px-2 py-0.5 font-mono text-[11px] tabular-nums text-muted-foreground"
+              title={
+                timeoutSec > 0
+                  ? `Elapsed ${fmtClockSeconds(activeElapsedSec)} · Wall-clock budget ${fmtClockSeconds(timeoutSec)}${
+                      remainingSec !== null ? ` · Remaining ${fmtClockSeconds(remainingSec)}` : ""
+                    }`
+                  : `Active elapsed duration: ${fmtClockSeconds(activeElapsedSec)}`
+              }
+            >
+              <ClockIcon className="size-3" />
+              <span>{fmtClockSeconds(activeElapsedSec)}</span>
+              {remainingSec !== null && !terminal && (
+                <span
+                  className={
+                    remainingSec < 120
+                      ? "font-semibold text-rose-500"
+                      : remainingSec < 600
+                        ? "font-semibold text-amber-500"
+                        : "text-foreground/80"
+                  }
+                >
+                  · -{fmtClockSeconds(remainingSec)}
+                </span>
+              )}
+              {timeoutSec > 0 && remainingSec === null && (
+                <span className="text-muted-foreground/80">/ {fmtClockSeconds(timeoutSec)}</span>
+              )}
+            </span>
+          </div>
+        </div>
+
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto">
           <TabsList variant="default" className="min-w-max">
             {TABS.map((t) => (
               <TabsTrigger key={t.value} value={t.value}>
                 {t.label}
+                {t.value === "findings" && totalFindings > 0 && (
+                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500/15 px-1.5 font-mono text-[10px] font-semibold leading-none text-rose-600 dark:text-rose-400">
+                    {totalFindings > 99 ? "99+" : totalFindings}
+                  </span>
+                )}
                 {t.value === "intercept" && interceptPendingCount > 0 && (
                   <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white">
                     {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
@@ -444,6 +625,25 @@ function TaskDetailInner() {
             ))}
           </TabsList>
         </div>
+
+        {/* Live wall-clock budget progress rail along the bottom of the header when a timeout is configured */}
+        {budgetPctUsed !== null && (
+          <div
+            className="h-0.5 w-full overflow-hidden rounded-full bg-muted"
+            title={`Time budget used: ${budgetPctUsed}%`}
+          >
+            <div
+              className={`h-full transition-all duration-500 ${
+                task.status === "timeout" || (remainingSec !== null && remainingSec < 120)
+                  ? "bg-rose-500"
+                  : remainingSec !== null && remainingSec < 600
+                    ? "bg-amber-500"
+                    : "bg-primary"
+              }`}
+              style={{ width: `${budgetPctUsed}%` }}
+            />
+          </div>
+        )}
       </header>
 
       {/* Tab content */}

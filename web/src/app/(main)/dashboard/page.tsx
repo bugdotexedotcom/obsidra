@@ -229,9 +229,8 @@ export default function DashboardPage() {
       if (loading) return;
       loading = true;
       try {
-        const [findings, stats, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
+        const [findings, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
           api.findings(),
-          api.stats(),
           api.settings(),
           api.interceptPending(),
           api.activity(undefined, { limit: 30 }),
@@ -240,13 +239,20 @@ export default function DashboardPage() {
         ]);
         if (!alive) return;
         setFindings(findings);
-        setStats(stats);
         setSettings(settings);
         setPending(pending);
         setActivity(activity.items);
         setTokens(tokens.total ?? null);
         setConvTokens(conversationTokens);
         setFeedState("live");
+        api
+          .stats()
+          .then((s) => {
+            if (alive && s) setStats(s);
+          })
+          .catch(() => {
+            // stats is supplementary; never block the primary dashboard feed on it.
+          });
       } catch {
         // Preserve stale data and retry on the next interval.
         setFeedState("stale");
