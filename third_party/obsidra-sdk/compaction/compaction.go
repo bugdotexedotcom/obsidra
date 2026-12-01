@@ -42,6 +42,12 @@ type Config struct {
 	// KeepRecent is the number of recent messages AutoCompact always preserves as
 	// the un-summarized tail (default 8). MicroCompact uses its own microKeepRecent.
 	KeepRecent int
+	// MicroKeepRecent overrides how many recent compactable tool results MicroCompact
+	// keeps intact (0 = default microKeepRecent = 5).
+	MicroKeepRecent int
+	// MicroThresholdPct overrides the effective-window percentage at which MicroCompact
+	// begins clearing older tool results (0 = default 60%).
+	MicroThresholdPct int
 }
 
 func (c *Config) defaults() {
@@ -109,8 +115,20 @@ func (c *Compactor) buffer() int {
 		return 13000
 	}
 }
-func (c *Compactor) autoThreshold() int  { return c.effectiveWindow() - c.buffer() }
-func (c *Compactor) microThreshold() int { return c.effectiveWindow() * 6 / 10 }
+func (c *Compactor) autoThreshold() int { return c.effectiveWindow() - c.buffer() }
+func (c *Compactor) microThreshold() int {
+	pct := c.cfg.MicroThresholdPct
+	if pct <= 0 || pct > 100 {
+		pct = 60
+	}
+	return c.effectiveWindow() * pct / 100
+}
+func (c *Compactor) keepRecentResults() int {
+	if c.cfg.MicroKeepRecent > 0 {
+		return c.cfg.MicroKeepRecent
+	}
+	return microKeepRecent
+}
 
 // maxTurnGrowth == claude-code estimateMaxTurnGrowth: min(maxOutput,20000)+15000.
 func (c *Compactor) maxTurnGrowth() int { return c.reservedForSummary() + toolResultGrowthGuess }
@@ -256,11 +274,12 @@ func (c *Compactor) microCompact(msgs []llm.Message) ([]llm.Message, bool) {
 			}
 		}
 	}
-	if len(ids) <= microKeepRecent {
+	keep := c.keepRecentResults()
+	if len(ids) <= keep {
 		return msgs, false // nothing old enough to clear
 	}
-	clearSet := make(map[string]bool, len(ids)-microKeepRecent)
-	for _, id := range ids[:len(ids)-microKeepRecent] {
+	clearSet := make(map[string]bool, len(ids)-keep)
+	for _, id := range ids[:len(ids)-keep] {
 		clearSet[id] = true
 	}
 	changed := false

@@ -248,18 +248,28 @@ func flattenText(blocks []ContentBlock) string {
 	return s.String()
 }
 
+func hasReasoningTurn(msgs []oaMessage) bool {
+	for _, m := range msgs {
+		if m.Role == "assistant" && m.ReasoningContent != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, error) {
 	// A non-empty per-request override (req.Thinking) wins over Config.ThinkingType.
 	thinkingType := p.cfg.ThinkingType
 	if req.Thinking != "" {
 		thinkingType = req.Thinking
 	}
-	// The request is in thinking mode when either a thinking type is set (a
-	// `thinking` body field goes out) or a reasoning effort is configured — the
-	// same providers that then demand reasoning_content be echoed back.
-	thinking := thinkingType != "" || p.cfg.ReasoningEffort != ""
-
 	msgs := toOpenAIMessages(joinSystem(req.System), req.Messages)
+	// The request is in thinking mode when either a thinking type is set (a
+	// `thinking` body field goes out), a reasoning effort is configured, or the
+	// model has already emitted reasoning_content in this transcript (unless
+	// thinking is explicitly disabled) — the same providers that then demand
+	// reasoning_content be echoed back on tool_calls turns.
+	thinking := thinkingType != "disabled" && (thinkingType != "" || p.cfg.ReasoningEffort != "" || hasReasoningTurn(msgs))
 	msgs = sanitizeOpenAIMessages(msgs, thinking)
 
 	body := oaReq{

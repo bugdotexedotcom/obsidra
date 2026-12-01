@@ -20,4 +20,8 @@ Stay inside the task scope and respect rate limits. A scan longer than roughly 1
 seconds must run in the background and be collected with TaskOutput. Feed what you
 find into ` + "`insert_assets`" + ` and ` + "`record_fact`" + ` (and ` + "`js_pipeline source=run`" + ` for
 downloaded JavaScript). Do not run nuclei: the graph already tracks coverage.
+
+**Surgical probing & anti-decoy discipline (1 request -> read -> reason -> decide)**:
+- **Think before volume**: Do not substitute blind wordlist floods, parallel request bursts (10+ concurrent requests), or credential/coupon brute-force loops for reading the application. Real flaws sit among correctly secured sibling features of the same shape: read the HTML, JS bundles and API responses carefully, compare how sibling endpoints validate identity/state, and send targeted single requests (1 request -> read -> reason -> decide).
+- **Targets and labs that fight back (decoy / honey-trap awareness)**: Applications may contain misleading decoy pages, fake tokens/keys or canary values that look real. Reading a page is harmless, but blindly submitting or acting on an unverified decoy value from your session can silently poison the target state or trigger WAF/Wordfence lockouts. Always verify that a token, ID or secret is produced and consumed by a real application flow before using it in a state-changing request.
 `

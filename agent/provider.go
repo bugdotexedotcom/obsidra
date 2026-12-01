@@ -108,13 +108,39 @@ const (
 	maxWindowK     = 1000 // cap at 1M tokens (user request)
 )
 
+// inferModelWindowK returns 1000 (1M tokens) for model families whose native
+// context window is 1M tokens when the profile left ContextWindowK at 0, and
+// defaultWindowK (200K) otherwise. Without this, a 1M-context DeepSeek V4.1
+// Flash or Claude Opus 5 profile with context_window_k=0 silently clamps to
+// 200K and triggers MicroCompact at 108K tokens.
+func inferModelWindowK(model string) int {
+	m := strings.ToLower(strings.TrimSpace(model))
+	for _, marker := range []string{
+		"deepseek-flash",
+		"deepseek-v4",
+		"claude-opus-4-8",
+		"claude-opus-5",
+		"claude-sonnet-5",
+		"claude-mythos-5",
+		"gemini-2.5",
+		"gemini-3",
+		"gemini-4",
+	} {
+		if strings.Contains(m, marker) {
+			return maxWindowK
+		}
+	}
+	return defaultWindowK
+}
+
 // CompactionWindow returns the model context window in TOKENS for compaction
 // thresholds, resolved from the user-configured size (ContextWindowK). 0/unset →
-// a 200K default; otherwise clamped to [32K, 1M] so compaction stays effective.
+// inferred from the model family (1M for 1M-context models, 200K default);
+// otherwise clamped to [32K, 1M] so compaction stays effective.
 func (c Config) CompactionWindow() int {
 	k := c.ContextWindowK
 	if k <= 0 {
-		k = defaultWindowK
+		k = inferModelWindowK(c.Model)
 	}
 	if k < minWindowK {
 		k = minWindowK
@@ -128,11 +154,23 @@ func (c Config) CompactionWindow() int {
 // compactionConfig builds the agent-core compaction config for a context window
 // in tokens. agentcore.NewSession wires the summarizer (same provider) when this
 // is set on Options.Compaction.
+//
+// Aligns with BB Arena's high-cache long-horizon regime:
+//   - MicroThresholdPct: 85 (do not mutate historical tool outputs or break the
+//     prompt cache prefix until 85% of the effective context window is reached)
+//   - MicroKeepRecent: 32 (keep the last 32 tool outputs verbatim so Rung 1..3
+//     tokens, IDs, headers and response bodies remain directly readable)
+//   - KeepRecent: 24 (keep the last 24 messages un-summarized on AutoCompact)
 func compactionConfig(windowTokens int) *compaction.Config {
 	if windowTokens <= 0 {
 		windowTokens = defaultWindowK * 1000
 	}
-	return &compaction.Config{ContextWindow: windowTokens}
+	return &compaction.Config{
+		ContextWindow:     windowTokens,
+		KeepRecent:        24,
+		MicroKeepRecent:   32,
+		MicroThresholdPct: 85,
+	}
 }
 
 // FromEnv resolves the LLM provider config:

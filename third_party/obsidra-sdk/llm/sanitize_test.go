@@ -141,3 +141,33 @@ func TestBuildBodyAppliesSendGuard(t *testing.T) {
 		t.Fatalf("unanswered tool_call was sent: %s", s)
 	}
 }
+
+func TestBuildBodyDetectsImplicitThinkingTranscript(t *testing.T) {
+	// Even when ThinkingType and ReasoningEffort are unset in Config, if an
+	// earlier assistant turn already emitted BlockThinking, buildBody must treat
+	// the transcript as thinking-mode and fill reasoning_content on any later
+	// tool_calls turn that lost its thinking block.
+	p := &openaiProvider{cfg: Config{Model: "~deepseek/deepseek-flash-latest"}}
+	req := CompletionRequest{
+		Messages: []Message{
+			UserText("step 1"),
+			{Role: RoleAssistant, Content: []ContentBlock{
+				{Type: BlockThinking, Thinking: "turn 1 thought"},
+				{Type: BlockToolUse, ID: "c1", Name: "Read", Input: []byte(`{}`)},
+			}},
+			{Role: RoleUser, Content: []ContentBlock{ToolResultText("c1", "ok", false)}},
+			{Role: RoleAssistant, Content: []ContentBlock{
+				// Thinking block lost on turn 2, but tool_use remains answered.
+				{Type: BlockToolUse, ID: "c2", Name: "Read", Input: []byte(`{}`)},
+			}},
+			{Role: RoleUser, Content: []ContentBlock{ToolResultText("c2", "ok2", false)}},
+		},
+	}
+	raw, err := p.buildBody(req, false)
+	if err != nil {
+		t.Fatalf("buildBody: %v", err)
+	}
+	if !strings.Contains(string(raw), reasoningElidedPlaceholder) {
+		t.Fatalf("implicit thinking transcript did not repair missing reasoning_content: %s", string(raw))
+	}
+}

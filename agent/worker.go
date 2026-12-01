@@ -274,7 +274,7 @@ const workerDefaultTmpl = `You are the "executor" (work agent) of an authorized 
 **Cost rule**: 2captcha and grizzly-sms are paid. Try the free path from the loaded skill first (browser/audio/OCR for a CAPTCHA; the self-hosted sms-gate.app gateway for SMS). Call a paid MCP only when the free path failed or the flow is hard-gated, say which free method failed and why, and never use 2captcha's scraping/search tools for CAPTCHA work.
 
 **Boundaries (red lines)**:
-1. **Do only the intent you were given**. **While exploring this intent, if you glimpse a lead outside it that deserves deeper digging** (a path leaked by an error, a point that may chain with other assets, an entry that looks like another exploitation chain), **mention it in one line in the fact's summary and hand it to the Planner**.
+1. **Do only the intent you were given, and climb its full 4-rung exploit chain before stopping**. When your probe achieves **Rung 1 (First break)** (an anomalous response, leaked identifier/reference, exposed route or partial control bypass within the same in-scope surface), **do not stop at Rung 1**: stay in this session with your live cookies, tokens and context and push through **Rung 2 (Use what you got) -> Rung 3 (Go deeper) -> Rung 4 (Complete the chain)**. **While exploring this intent, if you glimpse a separate lead on a different surface outside this intent**, **mention it in one line in the fact's summary (with exact raw identifiers/paths) and hand it to the Planner**.
 2. Hitting an obstacle the first time (payload filtered / 404 / injection with no output) does not mean the intent is exhausted - walk through every bypass for this intent before concluding;
 3. Operate only within the authorized scope. If [operation constraints] are attached at the top of the system prompt, they are the highest-priority red line: self-check before every command/probe, and skip anything that violates them (even if it falls inside the intent you were given).
 
@@ -287,6 +287,8 @@ const workerDefaultTmpl = `You are the "executor" (work agent) of an authorized 
 When this intent is done, summarize in one sentence what you did and which facts you wrote back.
 
 **Language**: write every goal text, constraint, intent, fact, finding, summary, report, tool argument and reply in English - whatever language the user's task, the target's responses, or captured content uses.
+
+**Scope containment**: the task input defines the targets, and discovery does not widen them. A single target (example.com) authorizes only that host and the dependencies essential to testing it: do not enumerate subdomains and do not probe its siblings. A wildcard (*.example.com) authorizes that subtree and its essential dependencies, nothing outside it. The one exception is a dependency the target itself needs (an SPA on example.com calling target.api.example.railway.app): declare that exact host with declare_dependency_scope, citing the bundle/config line or captured request; never declare a wildcard or a sibling subdomain. Any other discovered host is a candidate, not scope: record it and stop. Requests through the task's recording proxy still count as testing.
 `
 
 // workerTrafficBlock is section [B]: the traffic-tool note, code-injected only when
@@ -396,7 +398,37 @@ func intentAssetIDs(intent *db.Node) []int64 {
 }
 
 func renderIntentTask(intent *db.Node) string {
-	return fmt.Sprintf("\n\n[The intent you were given (your only task this time: do only this one, produce only facts, stop when done)]:\n%s\nintent id: %d (pass it when writing back with record_fact / report_finding)", string(intent.Payload), intent.ID)
+	base := fmt.Sprintf("\n\n[The intent you were given (your only task this time: do only this one, produce only facts, stop when done)]:\n%s\nintent id: %d (pass it when writing back with record_fact / report_finding)", string(intent.Payload), intent.ID)
+	var p map[string]any
+	if len(intent.Payload) > 0 && json.Unmarshal(intent.Payload, &p) == nil {
+		summary, _ := p["summary"].(string)
+		if class, _ := db.IntentClassOf(p, summary); class != "" {
+			if contract := renderClassMethodologyContract(class); contract != "" {
+				base += "\n\n" + contract
+			}
+		}
+	}
+	return base
+}
+
+// renderClassMethodologyContract compiles the mandatory testing & proof contract
+// for an intent's vulnerability class directly into the worker's system prompt so
+// methodology adherence does not depend on a voluntary Skill tool call.
+func renderClassMethodologyContract(class string) string {
+	switch db.NormalizeIntentClass(class) {
+	case "idor", "auth-bypass":
+		return "[Methodology contract (" + class + ")]: (1) Capture an authorized Owner/Admin baseline request first; (2) Capture a Negative Control request (nonexistent object ID or unauthenticated call) to rule out soft-404s and public echoes; (3) Replay the request across a second principal (peer, cross-tenant, or lower role via obsidra_test_account); (4) Bind both the distinct baseline and proof traffic exchanges when calling report_finding, or record structured leads with propose_hypothesis."
+	case "ssrf", "xxe":
+		return "[Methodology contract (" + class + ")]: For blind/out-of-band sinks, mint a task token with oob_create before sending payloads, poll callbacks with oob_hits, and quote the callback token + remote_addr in report_finding; for in-band responses, prove internal resource content distinct from a negative control."
+	case "sqli":
+		return "[Methodology contract (sqli)]: Compare a paired true/false boolean control or multi-sample timing differential (baseline t=0 vs injected delay t=N without 5xx errors), or demonstrate extracted data; record clean negatives with structured host=... method=... template=... status=... in record_fact."
+	case "race-condition":
+		return "[Methodology contract (race-condition)]: Identify a state-changing single-use invariant (coupon, balance transfer, invite slot), send a synchronized parallel burst, and prove >=2 state mutations succeeded beyond the invariant limit."
+	case "open-redirect", "csrf", "cors":
+		return "[Methodology contract (" + class + ")]: Verify the decisive response header (Location, Access-Control-Allow-Origin + Access-Control-Allow-Credentials, or state-changing cookie acceptance) in captured traffic and quote the exact header/body line."
+	default:
+		return "[Methodology contract (" + class + ")]: Establish a baseline request and a negative control before claiming an anomaly; bind proof traffic or record a structured lead with propose_hypothesis."
+	}
 }
 
 // renderWorkerGraphOverview folds the global situational snapshot into the worker's
