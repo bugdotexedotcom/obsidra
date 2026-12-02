@@ -27,6 +27,8 @@ func main() {
 	id := flag.Int64("id", 0, "profile id")
 	prompt := flag.String("prompt", "Reply with exactly: obsidra-ok", "user prompt")
 	maxTok := flag.Int("max", 0, "max output tokens (0 = profile default)")
+	mode := flag.String("mode", "stream", "stream = streaming call (engine default); complete = non-streaming call (what the compactor uses)")
+	thinking := flag.String("thinking", "", "override Thinking (\"disabled\" matches the compactor's summarizer call)")
 	flag.Parse()
 
 	dsn, _, err := db.DSN()
@@ -79,9 +81,25 @@ func main() {
 		Messages:  []llm.Message{{Role: "user", Content: []llm.ContentBlock{{Type: "text", Text: *prompt}}}},
 		MaxTokens: *maxTok,
 	}
+	if *thinking != "" {
+		req.Thinking = *thinking
+	}
 	start := time.Now()
 	var out string
 	var inTok, outTok int
+	if *mode == "complete" {
+		msg, stop, usage, err := prov.Complete(ctx, req)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "complete error after %s: %v\n", time.Since(start).Round(time.Millisecond), err)
+			os.Exit(2)
+		}
+		out, inTok, outTok = msg.Text(), usage.InputTokens, usage.OutputTokens
+		el := time.Since(start)
+		fmt.Printf("profile=%d name=%q model=%s base=%s mode=complete\n", p.ID, p.Name, p.Model, p.BaseURL)
+		fmt.Printf("latency=%s in=%d out=%d stop=%q empty=%v\n", el.Round(time.Millisecond), inTok, outTok, stop, strings.TrimSpace(out) == "")
+		fmt.Printf("text=%q\n", trim(out, 200))
+		return
+	}
 	for ev, err := range prov.Stream(ctx, req) {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "stream error after %s: %v\n", time.Since(start).Round(time.Millisecond), err)

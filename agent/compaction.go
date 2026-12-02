@@ -26,9 +26,9 @@ import (
 	"sync"
 	"time"
 
-	"obsidra/db"
 	"obsidra-sdk/llm"
 	"obsidra-sdk/transcript"
+	"obsidra/db"
 )
 
 // Compactor performs background cold-node compaction for many explorations.
@@ -514,21 +514,40 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 // compress runs the §4 body LLM call on one block. Uses the same model the agent
 // runs on; thinking disabled (a pure summarization step).
 func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByID map[int64]*db.Node) (string, error) {
-	req := llm.CompletionRequest{
-		System:    []string{compressionSystemPrompt},
-		Messages:  []llm.Message{llm.UserText(buildCompressionInput(g, b, nodeByID))},
-		MaxTokens: 1500,
-		Thinking:  "disabled",
+	input := buildCompressionInput(g, b, nodeByID)
+	// A summarizer call can come back 200-with-no-text: a provider hiccup, a reasoning
+	// model that spent a tight output budget on thinking, or a gateway silently
+	// substituting/refusing. Observed live as four consecutive
+	// "[compaction] compress ...: empty body from model" rounds on one exploration —
+	// every one dropped the whole round with nothing compressed and no diagnostic, so
+	// the graph grew unbounded while looking "configured correctly".
+	// Escalate the output budget once (1500 is tight once reasoning is involved) and
+	// report WHAT happened (stop reason, token usage, served model) when it still fails.
+	budgets := []int{1500, 4000}
+	var lastStop string
+	var lastUsage llm.Usage
+	for i, budget := range budgets {
+		req := llm.CompletionRequest{
+			System:    []string{compressionSystemPrompt},
+			Messages:  []llm.Message{llm.UserText(input)},
+			MaxTokens: budget,
+			Thinking:  "disabled",
+		}
+		msg, stop, usage, err := c.prov.Complete(ctx, req)
+		if err != nil {
+			return "", err
+		}
+		body := strings.TrimSpace(msg.Text())
+		if body != "" {
+			if i > 0 {
+				log.Printf("[compaction] empty first attempt recovered with max_tokens=%d (model=%s)", budget, usage.ActualModel)
+			}
+			return body, nil
+		}
+		lastStop, lastUsage = stop, usage
 	}
-	msg, _, _, err := c.prov.Complete(ctx, req)
-	if err != nil {
-		return "", err
-	}
-	body := strings.TrimSpace(msg.Text())
-	if body == "" {
-		return "", fmt.Errorf("empty body from model")
-	}
-	return body, nil
+	return "", fmt.Errorf("empty body from model (stop=%q in=%d out=%d model=%q); %d output budgets tried — provider returned no text for the summarizer prompt",
+		lastStop, lastUsage.InputTokens, lastUsage.OutputTokens, lastUsage.ActualModel, len(budgets))
 }
 
 // compressionSystemPrompt is the §4 body prompt.
