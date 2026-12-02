@@ -862,3 +862,33 @@ func (d *DB) TaskAliasFamily(id int64) (string, error) {
 	}
 	return family, nil
 }
+
+// UpdateTaskTimeout changes a task's wall-clock budget and recomputes its absolute
+// deadline in one atomic write. Semantics:
+//   - extendSeconds > 0: deadline moves to GREATEST(deadline_at, now()) + extend; the
+//     budget grows by the same amount so the two stay consistent for display.
+//   - absoluteSeconds > 0: the budget is replaced; deadline = first_run_at + budget
+//     (when the task already ran) or left unset (when it never ran).
+//   - absoluteSeconds == 0 with extendSeconds == 0: the limit is removed (deadline NULL).
+// Returns the new budget and deadline (nil = no limit).
+func (d *DB) UpdateTaskTimeout(id int64, extendSeconds, absoluteSeconds int) (int, *time.Time, error) {
+	var timeout int
+	var deadline *time.Time
+	err := d.QueryRow(`
+UPDATE tasks
+   SET timeout_seconds = CASE
+           WHEN $2 > 0 THEN COALESCE(timeout_seconds, 0) + $2
+           ELSE $3 END,
+       deadline_at = CASE
+           WHEN $2 > 0 AND first_run_at IS NOT NULL
+               THEN GREATEST(COALESCE(deadline_at, now()), now()) + make_interval(secs => $2)
+           WHEN $2 <= 0 AND $3 > 0 AND first_run_at IS NOT NULL
+               THEN first_run_at + make_interval(secs => $3)
+           WHEN $2 <= 0 AND $3 = 0
+               THEN NULL
+           ELSE deadline_at END,
+       updated_at = now()
+ WHERE id = $1
+ RETURNING COALESCE(timeout_seconds,0), deadline_at`, id, extendSeconds, absoluteSeconds).Scan(&timeout, &deadline)
+	return timeout, deadline, err
+}

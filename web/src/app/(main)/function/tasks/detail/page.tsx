@@ -241,6 +241,21 @@ function TaskDetailInner() {
   const [profiles, setProfiles] = React.useState<LLMProfile[]>([]);
   const [archiving, setArchiving] = React.useState(false);
   const [nowUnix, setNowUnix] = React.useState(() => Math.floor(Date.now() / 1000));
+  const [extending, setExtending] = React.useState(false);
+
+  async function quickExtend(seconds: number) {
+    if (extending) return;
+    setExtending(true);
+    try {
+      await api.extendTaskTimeout(id, { extend_seconds: seconds });
+      toast.success(`Time budget extended by ${fmtClockSeconds(seconds)} (coordinator re-arms within ~30s)`);
+      load();
+    } catch (e) {
+      toast.error("Extend failed: " + (e as Error).message);
+    } finally {
+      setExtending(false);
+    }
+  }
 
   React.useEffect(() => {
     const ticker = setInterval(() => {
@@ -602,6 +617,21 @@ function TaskDetailInner() {
                 <span className="text-muted-foreground/80">/ {fmtClockSeconds(timeoutSec)}</span>
               )}
             </span>
+            {!terminal && (
+              <span className="inline-flex items-center gap-0.5" title="Extend this task's wall-clock budget (no restart; coordinator re-arms within ~30s)">
+                {[900, 1800, 3600].map((sec) => (
+                  <button
+                    key={sec}
+                    type="button"
+                    disabled={extending}
+                    onClick={() => void quickExtend(sec)}
+                    className="rounded border bg-card px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground disabled:opacity-50"
+                  >
+                    +{sec / 60}m
+                  </button>
+                ))}
+              </span>
+            )}
           </div>
         </div>
 

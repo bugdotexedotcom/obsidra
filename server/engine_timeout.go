@@ -267,3 +267,49 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 	}
 	return met
 }
+
+// ---------- live budget changes ----------
+
+// ExtendTaskTimeout changes a running (or paused) task's wall-clock budget without a
+// restart: PostgreSQL and the in-memory deadline map are updated atomically and the
+// already-looping deadline coordinator picks the new deadline up on its next cycle
+// (≤ deadlineMaxSleep). Terminal and mid-settlement tasks are refused — a terminal
+// task must be resumed, which stamps a fresh budget by design.
+// Returns the new timeout seconds and deadline (0 = limit removed).
+func (e *Engine) ExtendTaskTimeout(taskID string, extendSeconds, absoluteSeconds int) (int, int64, error) {
+	t, ok := e.m.Task(taskID)
+	if !ok || t == nil {
+		return 0, 0, fmt.Errorf("task not found")
+	}
+	if status := e.m.TaskStatus(taskID); isTerminalStatus(status) {
+		return 0, 0, fmt.Errorf("task is %s: resume it to start a fresh full budget instead of extending", status)
+	}
+	if e.isSettling(taskID) {
+		return 0, 0, fmt.Errorf("task is already settling at its current deadline; too late to extend")
+	}
+	if extendSeconds <= 0 && absoluteSeconds < 0 {
+		return 0, 0, fmt.Errorf("extend_seconds must be > 0, or timeout_seconds >= 0")
+	}
+	taskIDNum, err := parseTaskID(taskID)
+	if err != nil {
+		return 0, 0, err
+	}
+	timeout, deadline, err := e.m.pg.UpdateTaskTimeout(taskIDNum, extendSeconds, absoluteSeconds)
+	if err != nil {
+		return 0, 0, fmt.Errorf("update timeout: %w", err)
+	}
+	t.TimeoutSeconds = timeout
+	var deadlineUnix int64
+	if deadline != nil {
+		deadlineUnix = deadline.Unix()
+	}
+	t.updateLifecycle(func(s *taskLifecycleState) { s.DeadlineAt = deadlineUnix })
+	if deadlineUnix > 0 {
+		e.deadline.Store(t.ID, deadlineUnix)
+	} else {
+		e.deadline.Delete(t.ID) // limit removed: the coordinator loop exits its wait
+	}
+	log.Printf("[deadline] task %s budget changed: timeout=%ds deadline=%s", t.ID, timeout,
+		time.Unix(deadlineUnix, 0).Format("2006-01-02 15:04:05"))
+	return timeout, deadlineUnix, nil
+}

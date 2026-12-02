@@ -430,6 +430,12 @@ export const api = {
     post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/${intentId}/rerun`),
   // Rerun every blocked intent in this task (one click to retry them all after a network/LLM outage blocked several).
   rerunBlocked: (taskId: string) => post<{ id: string; reopened: number }>(`/tasks/${taskId}/intents/rerun-blocked`),
+  // Extend or replace a live task's wall-clock budget without a restart (coordinator re-arms within ~30s).
+  extendTaskTimeout: (taskId: string, body: { extend_seconds?: number; timeout_seconds?: number }) =>
+    post<{ timeout_seconds: number; deadline_unix: number; remaining_seconds?: number; note?: string }>(
+      `/tasks/${taskId}/timeout`,
+      body,
+    ),
   setActive: (id: string) => post<{ active: string }>("/active", { id }),
   // ---- stats ----
   stats: (task?: string) => get<Stats>(`/stats${tq(task)}`),
