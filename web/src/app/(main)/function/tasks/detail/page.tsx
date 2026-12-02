@@ -292,6 +292,14 @@ function TaskDetailInner() {
 
   const taskLoadInFlight = React.useRef<string | null>(null);
   const statsInFlight = React.useRef<string | null>(null);
+  const latestStatsRef = React.useRef<{
+    id: string;
+    engine_mode?: Task["engine_mode"];
+    in_flight?: number;
+    goals_total?: number;
+    goals_met?: number;
+    paused?: boolean;
+  } | null>(null);
   const load = React.useCallback(() => {
     // Render the task as soon as the task row resolves. /api/stats performs a
     // traffic-index count that can block for tens of seconds on a cold cache;
@@ -303,22 +311,26 @@ function TaskDetailInner() {
         .task(id)
         .then((task) => {
           if (taskLoadInFlight.current !== id) return;
-          // The task row does NOT carry engine_mode / in_flight / goal counters (they
-          // are computed by /api/stats). Replacing state wholesale therefore wiped the
-          // live values on every 5s poll and the header fell back to "Idle" between the
-          // task poll and the stats poll — the badge flapped Idle↔Exploring all day.
-          // Keep the last server-computed values when this payload does not carry them.
+          // The task row does NOT carry engine_mode (computed by /api/stats), and
+          // /api/stats often resolves faster (~3ms) than /api/tasks/{id} (~20ms) on
+          // initial mount. Merge both any buffered stats and previous state so the
+          // header never starts on or flaps back to "Idle".
+          const buffered = latestStatsRef.current?.id === id ? latestStatsRef.current : null;
           setTask((prev) => {
-            if (!prev || prev.id !== id) return task;
+            const base = prev && prev.id === id ? prev : null;
             return {
               ...task,
-              engine_mode: task.engine_mode ?? prev.engine_mode,
-              in_flight: task.in_flight ?? prev.in_flight,
-              goals_total: task.goals_total ?? prev.goals_total,
-              goals_met: task.goals_met ?? prev.goals_met,
+              engine_mode:
+                task.engine_mode ??
+                buffered?.engine_mode ??
+                base?.engine_mode ??
+                (task.status === "running" && !task.paused ? "exploring" : undefined),
+              in_flight: buffered?.in_flight ?? task.in_flight ?? base?.in_flight,
+              goals_total: buffered?.goals_total ?? task.goals_total ?? base?.goals_total,
+              goals_met: buffered?.goals_met ?? task.goals_met ?? base?.goals_met,
             };
           });
-          setPaused(task.paused ?? false);
+          setPaused(buffered?.paused ?? task.paused ?? false);
         })
         .catch(() => {
           // Keep the last rendered task state during a transient poll failure.
@@ -337,6 +349,15 @@ function TaskDetailInner() {
         .then((s) => {
           const at = s?.active_task;
           if (!at) return;
+          const mode = s?.engine_mode ?? at.engine_mode;
+          latestStatsRef.current = {
+            id,
+            engine_mode: mode,
+            in_flight: at.in_flight,
+            goals_total: at.goals_total,
+            goals_met: at.goals_met,
+            paused: at.paused,
+          };
           setTask((prev) => {
             if (!prev || prev.id !== id) return prev;
             return {
@@ -344,7 +365,7 @@ function TaskDetailInner() {
               in_flight: at.in_flight,
               goals_total: at.goals_total,
               goals_met: at.goals_met,
-              engine_mode: s?.engine_mode ?? at.engine_mode,
+              engine_mode: mode,
               paused: at.paused,
             };
           });
