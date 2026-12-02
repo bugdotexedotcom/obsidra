@@ -13,12 +13,14 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
+	llm "obsidra-sdk/llm"
+	"obsidra-sdk/transcript"
 	"obsidra/agent"
 	"obsidra/config"
 	"obsidra/db"
-	llm "obsidra-sdk/llm"
 )
 
 func main() {
@@ -64,6 +66,13 @@ func main() {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
+	// Gateways such as OpenCode Zen require a per-session routing header
+	// (x-opencode-session). The engine attaches it from the transcript session id on
+	// the request context; this tool must do the same or every such profile 400s with
+	// MissingSessionID and looks broken while the real engine path works fine.
+	if strings.TrimSpace(p.SessionHeaderKey) != "" {
+		ctx = transcript.WithSessionID(ctx, fmt.Sprintf("checkprofile-session-%d", time.Now().UnixNano()))
+	}
 
 	req := llm.CompletionRequest{
 		System:    []string{"You are a terse assistant."},
