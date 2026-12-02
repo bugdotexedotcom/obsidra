@@ -87,24 +87,33 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 	var prims []prim
 	classifyText := func(source, text string) {
 		low := strings.ToLower(text)
-		switch {
-		case strings.Contains(low, "open redirect") || strings.Contains(low, "open-redirect") || strings.Contains(low, "unvalidated redirect"):
+		// Use independent checks (not switch) so a multi-lead JS mining hint or
+		// fact carrying both postMessage + cloud-storage + secrets registers each primitive.
+		if strings.Contains(low, "open redirect") || strings.Contains(low, "open-redirect") || strings.Contains(low, "unvalidated redirect") {
 			prims = append(prims, prim{source: source, layer: "client", kind: "redirect", text: text})
-		case strings.Contains(low, "cors") && (strings.Contains(low, "reflect") || strings.Contains(low, "wildcard") || strings.Contains(low, "credentials") || strings.Contains(low, "allow-origin")):
+		}
+		if strings.Contains(low, "cors") && (strings.Contains(low, "reflect") || strings.Contains(low, "wildcard") || strings.Contains(low, "credentials") || strings.Contains(low, "allow-origin")) {
 			prims = append(prims, prim{source: source, layer: "client", kind: "cors", text: text})
-		case strings.Contains(low, "postmessage-listener") || strings.Contains(low, "postmessage-wildcard") || strings.Contains(low, "postmessage"):
+		}
+		if strings.Contains(low, "postmessage-listener") || strings.Contains(low, "postmessage-wildcard") || strings.Contains(low, "postmessage") {
 			prims = append(prims, prim{source: source, layer: "client", kind: "postmessage", text: text})
-		case strings.Contains(low, "self-xss") || strings.Contains(low, "dom-xss") || strings.Contains(low, "stored xss") || strings.Contains(low, "reflected xss") || strings.Contains(low, "html injection") || strings.Contains(low, "xss"):
+		}
+		if strings.Contains(low, "self-xss") || strings.Contains(low, "dom-xss") || strings.Contains(low, "stored xss") || strings.Contains(low, "reflected xss") || strings.Contains(low, "html injection") || strings.Contains(low, "xss") {
 			prims = append(prims, prim{source: source, layer: "client", kind: "xss", text: text})
-		case strings.Contains(low, "ssrf") || strings.Contains(low, "server-side request") || strings.Contains(low, "webhook"):
+		}
+		if strings.Contains(low, "ssrf") || strings.Contains(low, "server-side request") || strings.Contains(low, "webhook") {
 			prims = append(prims, prim{source: source, layer: "server", kind: "ssrf", text: text})
-		case strings.Contains(low, "..;/") || strings.Contains(low, "path normalization") || strings.Contains(low, "parser differential") || strings.Contains(low, "smuggling") || strings.Contains(low, "desync"):
+		}
+		if strings.Contains(low, "..;/") || strings.Contains(low, "path normalization") || strings.Contains(low, "parser differential") || strings.Contains(low, "smuggling") || strings.Contains(low, "desync") {
 			prims = append(prims, prim{source: source, layer: "server", kind: "path_norm", text: text})
-		case strings.Contains(low, "cloud-storage") || strings.Contains(low, "s3.amazonaws.com") || strings.Contains(low, "storage.googleapis.com") || strings.Contains(low, "blob.core.windows.net"):
+		}
+		if strings.Contains(low, "cloud-storage") || strings.Contains(low, "s3.amazonaws.com") || strings.Contains(low, "storage.googleapis.com") || strings.Contains(low, "blob.core.windows.net") {
 			prims = append(prims, prim{source: source, layer: "infra", kind: "cloud_bucket", text: text})
-		case strings.Contains(low, "bearer") || strings.Contains(low, "jwt") || strings.Contains(low, "api key") || strings.Contains(low, "session token") || strings.Contains(low, "credential") || strings.Contains(low, "secrets("):
+		}
+		if strings.Contains(low, "bearer") || strings.Contains(low, "jwt") || strings.Contains(low, "api key") || strings.Contains(low, "session token") || strings.Contains(low, "credential") || strings.Contains(low, "secrets(") {
 			prims = append(prims, prim{source: source, layer: "auth", kind: "token_cred", text: text})
-		case strings.Contains(low, "leak") || strings.Contains(low, "enumerat") || strings.Contains(low, "oracle") || strings.Contains(low, "idor") || strings.Contains(low, "disclos"):
+		}
+		if strings.Contains(low, "leak") || strings.Contains(low, "enumerat") || strings.Contains(low, "oracle") || strings.Contains(low, "idor") || strings.Contains(low, "disclos") {
 			prims = append(prims, prim{source: source, layer: "data", kind: "info_leak", text: text})
 		}
 	}
@@ -222,7 +231,14 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 				})
 			}
 		case "ssrf", "path_norm":
-			targets := append(append([]string(nil), adminRoutes...), internalRoutes...)
+			seenT := map[string]bool{}
+			var targets []string
+			for _, t := range append(append([]string(nil), adminRoutes...), internalRoutes...) {
+				if !seenT[t] {
+					seenT[t] = true
+					targets = append(targets, t)
+				}
+			}
 			if len(targets) > 0 {
 				add(ChainOpportunity{
 					ID:             pr.kind + "-internal-bypass",
