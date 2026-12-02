@@ -229,7 +229,7 @@ func composeFillParts(p *db.CompanyProgram, scope []db.CompanyProgramScopeRow, l
 			truncated = true
 			break
 		}
-		lines = append(lines, row.Identifier)
+		lines = append(lines, scopeFillLine(row.AssetType, row.Identifier))
 	}
 	return facts, policy, lines, truncated
 }
@@ -349,4 +349,20 @@ func (s *Server) getCompanyProgramDetail(w http.ResponseWriter, r *http.Request)
 		"eligible_total":  eligibleTotal,
 		"fill_truncated":  fillTruncated,
 	})
+}
+
+// scopeFillLine renders one program-scope asset as a line of the task description.
+// A URL or wildcard IS the host, so it renders bare. Every other asset type is an
+// ARTIFACT identifier, and several of them look exactly like hostnames: the Android
+// package "ai.x.grok.bot" reads like a host, and a planner given it bare derived
+// grok.bot / www.grok.bot / api.grok.bot, all out of scope, burning an intent on
+// hosts the egress gate then (correctly) refused. Naming the type prevents that.
+func scopeFillLine(assetType, identifier string) string {
+	switch strings.ToUpper(strings.TrimSpace(assetType)) {
+	case "URL", "WILDCARD", "DOMAIN", "HOST":
+		return identifier
+	case "":
+		return identifier
+	}
+	return fmt.Sprintf("%s [%s — artifact identifier, NOT a hostname: do not derive hosts from it]", identifier, assetType)
 }
