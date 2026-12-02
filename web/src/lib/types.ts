@@ -1494,6 +1494,7 @@ export interface Stats {
   llm_configured: boolean;
   roe_enabled: boolean;
   findings_confirmed: number;
+  traffic_enabled?: boolean;
   active_task?: Partial<Task>;
 }
 

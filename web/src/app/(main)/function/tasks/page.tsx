@@ -848,12 +848,13 @@ export default function TasksPage() {
       </Reveal>
       {tasks.length > 0 && (
         <Reveal delay={60}>
-          <div className="flex items-center gap-3 rounded-xl border border-border/70 bg-muted/20 px-3 py-2">
-            <span className="eyebrow eyebrow-plain shrink-0">
-              <LiveDot tone="ion" />
-              Task feed
-            </span>
-            <div className="ticker-viewport min-w-0 flex-1">
+          <div className="overflow-hidden rounded-xl border border-border/70 bg-muted/20">
+            <div className="flex items-center gap-3 px-3 py-2">
+              <span className="eyebrow eyebrow-plain shrink-0">
+                <LiveDot tone={taskCounts.running > 0 ? "ion" : "muted"} />
+                Task feed
+              </span>
+              <div className="ticker-viewport min-w-0 flex-1">
               <div className="ticker-track items-center">
                 <div className="flex shrink-0 items-center">
                   {tickerTasks.map((task) => (
@@ -913,9 +914,44 @@ export default function TasksPage() {
                 </div>
               </div>
             </div>
-            <span className="shrink-0 font-mono text-[9px] uppercase tracking-[0.1em] text-muted-foreground">
-              {tasks.length} tasks
-            </span>
+              <span className="shrink-0 font-mono text-[9px] uppercase tracking-[0.1em] text-muted-foreground">
+                {tasks.length} tasks
+              </span>
+            </div>
+            <div
+              className="flex h-1 w-full gap-px bg-muted/60"
+              title={`Running ${taskCounts.running} · Paused ${taskCounts.paused} · Done ${taskCounts.done}`}
+              aria-hidden="true"
+            >
+              {taskCounts.running > 0 && (
+                <span
+                  className="bar-fill-x h-full bg-cyan-400"
+                  style={{ "--bar-w": `${(taskCounts.running / tasks.length) * 100}%` } as React.CSSProperties}
+                />
+              )}
+              {taskCounts.paused > 0 && (
+                <span
+                  className="bar-fill-x h-full bg-amber-400/80"
+                  style={
+                    {
+                      "--bar-w": `${(taskCounts.paused / tasks.length) * 100}%`,
+                      "--bar-delay": "70ms",
+                    } as React.CSSProperties
+                  }
+                />
+              )}
+              {taskCounts.done > 0 && (
+                <span
+                  className="bar-fill-x h-full bg-emerald-500/75"
+                  style={
+                    {
+                      "--bar-w": `${(taskCounts.done / tasks.length) * 100}%`,
+                      "--bar-delay": "140ms",
+                    } as React.CSSProperties
+                  }
+                />
+              )}
+            </div>
           </div>
         </Reveal>
       )}

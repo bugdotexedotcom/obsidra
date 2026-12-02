@@ -44,10 +44,17 @@ export function StatCard({
   children,
   className,
 }: StatCardProps) {
+  const handleSpotlight = (e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    e.currentTarget.style.setProperty("--mx", `${e.clientX - rect.left}px`);
+    e.currentTarget.style.setProperty("--my", `${e.clientY - rect.top}px`);
+  };
+
   const body = (
     <Card
+      onPointerMove={handleSpotlight}
       className={cn(
-        "card-lift relative h-full gap-3 overflow-hidden p-4 ring-1 ring-border",
+        "card-lift spotlight-surface relative h-full gap-3 overflow-hidden p-4 ring-1 ring-border",
         href && "group-hover:ring-[var(--signal-line)]",
         className,
       )}

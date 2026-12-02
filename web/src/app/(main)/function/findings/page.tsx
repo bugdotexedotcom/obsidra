@@ -962,16 +962,26 @@ export default function FindingsPage() {
                 onClick={() => applyStatFilter(stat.severityFilter, stat.statusFilter)}
                 aria-pressed={active}
                 className={cn(
-                  "card-lift group flex min-h-24 flex-col gap-2.5 rounded-xl border bg-card p-3 text-left ring-1 ring-border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-32 sm:p-4",
+                  "card-lift spotlight-surface group flex min-h-24 flex-col gap-2.5 overflow-hidden rounded-xl border bg-card p-3 text-left ring-1 ring-border transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring sm:min-h-32 sm:p-4",
                   active && "border-[var(--signal-line)] bg-[var(--signal-soft)]",
                   "hover:border-[var(--signal-line)]",
                 )}
+                onPointerMove={(e) => {
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  e.currentTarget.style.setProperty("--mx", `${e.clientX - rect.left}px`);
+                  e.currentTarget.style.setProperty("--my", `${e.clientY - rect.top}px`);
+                }}
               >
                 <span className="flex items-start justify-between gap-2">
                   <span className="font-mono text-[9px] uppercase leading-tight tracking-[0.12em] text-muted-foreground">
                     {stat.label}
                   </span>
-                  <span className={cn("flex size-7 shrink-0 items-center justify-center rounded-lg", stat.iconClass)}>
+                  <span
+                    className={cn(
+                      "flex size-7 shrink-0 items-center justify-center rounded-lg transition-transform duration-200 group-hover:scale-110",
+                      stat.iconClass,
+                    )}
+                  >
                     <StatIcon className="size-3.5" aria-hidden="true" />
                   </span>
                 </span>

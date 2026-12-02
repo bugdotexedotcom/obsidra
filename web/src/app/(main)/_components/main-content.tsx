@@ -4,6 +4,8 @@ import { type ReactNode, useEffect, useState } from "react";
 
 import { usePathname } from "next/navigation";
 
+import { NavAnimatedIcon } from "@/components/fx/animated-icons";
+import { LiveFleetIndicator } from "@/components/fx/live-fleet-indicator";
 import { MotionToggle } from "@/components/fx/motion-toggle";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
@@ -34,24 +36,24 @@ function isFullBleed(pathname: string) {
   return normalized.startsWith("/function/tasks/");
 }
 
-function currentPage(pathname: string): { group?: string; title?: string } {
+function currentPage(pathname: string): { id?: string; group?: string; title?: string } {
   const path = pathname.replace(/\/+$/, "") || "/";
 
   // Detail routes are not sidebar items, but they still need an honest
   // breadcrumb instead of falling back to "Console / Console".
   if (path.startsWith("/function/findings/detail")) {
-    return { group: "Hunt", title: "Finding" };
+    return { id: "findings", group: "Hunt", title: "Finding" };
   }
   if (path.startsWith("/function/tasks/detail")) {
-    return { group: "Hunt", title: "Task" };
+    return { id: "tasks", group: "Hunt", title: "Task" };
   }
   if (path.startsWith("/function/programs/detail")) {
-    return { group: "Assets", title: "Program" };
+    return { id: "programs", group: "Assets", title: "Program" };
   }
 
   for (const group of sidebarItems) {
     for (const item of group.items) {
-      if (item.url === path) return { group: group.label, title: item.title };
+      if (item.url === path) return { id: item.id, group: group.label, title: item.title };
     }
   }
   return {};
@@ -96,12 +98,13 @@ export function MainContent({ children }: { children: ReactNode }) {
               orientation="vertical"
               className="mx-1 data-[orientation=vertical]:h-4 data-[orientation=vertical]:self-center"
             />
-            <div className="hidden min-w-0 items-center gap-2 xl:flex">
+            <div className="group hidden min-w-0 items-center gap-2 xl:flex">
               <span className="font-mono text-[9px] uppercase tracking-[0.16em] text-muted-foreground">
                 {page.group ?? "Console"}
               </span>
               <span className="text-muted-foreground">/</span>
-              <span className="truncate font-mono text-[10px] uppercase tracking-[0.1em] text-foreground/80">
+              {page.id && <NavAnimatedIcon id={page.id} active className="size-3.5 text-signal" />}
+              <span className="truncate font-mono text-[10px] uppercase tracking-[0.1em] text-foreground/85">
                 {page.title ?? "Console"}
               </span>
             </div>
@@ -110,6 +113,7 @@ export function MainContent({ children }: { children: ReactNode }) {
             </div>
           </div>
           <div className="flex shrink-0 items-center gap-2.5">
+            <LiveFleetIndicator />
             <LiveClock />
             {version && (
               <span className="hidden font-mono text-[10px] tabular-nums text-muted-foreground lg:inline">
@@ -127,7 +131,12 @@ export function MainContent({ children }: { children: ReactNode }) {
         id="main-content"
         className="app-canvas min-h-0 min-w-0 flex-1 overflow-x-clip p-4 has-data-[content-padding=false]:p-0 md:p-6 md:has-data-[content-padding=false]:p-0"
       >
-        {children}
+        <div
+          key={pathname.replace(/\/+$/, "") || "/"}
+          className="page-enter flex min-h-0 flex-1 flex-col"
+        >
+          {children}
+        </div>
       </div>
     </>
   );

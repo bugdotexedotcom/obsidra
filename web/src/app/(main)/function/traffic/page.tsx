@@ -22,8 +22,8 @@ import {
 import { toast } from "sonner";
 
 import { ContentValue } from "@/components/content/content-value";
+import { WorkerWaveGlyph } from "@/components/fx/animated-icons";
 import { CountUp } from "@/components/fx/count-up";
-import { LiveDot } from "@/components/fx/live-dot";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
 import { PageHeader } from "@/components/page-header";
 import {
@@ -123,15 +123,19 @@ function StripMetric({
   value,
   hint,
   tone,
+  active = false,
+  onClick,
 }: {
   label: string;
   dot?: string;
   value: React.ReactNode;
   hint?: React.ReactNode;
   tone?: string;
+  active?: boolean;
+  onClick?: () => void;
 }) {
-  return (
-    <div className="flex min-w-0 flex-col gap-1.5 bg-card px-3 py-2.5 sm:px-4">
+  const inner = (
+    <>
       <span className="flex items-center gap-1.5 font-mono text-[9px] uppercase leading-none tracking-[0.14em] text-muted-foreground">
         {dot ? <span aria-hidden="true" className={cn("size-1.5 rounded-full", dot)} /> : null}
         {label}
@@ -145,8 +149,26 @@ function StripMetric({
         {value}
       </span>
       {hint ? <span className="truncate text-[10px] leading-none text-muted-foreground">{hint}</span> : null}
-    </div>
+    </>
   );
+
+  if (onClick) {
+    return (
+      <button
+        type="button"
+        onClick={onClick}
+        aria-pressed={active}
+        className={cn(
+          "flex min-w-0 cursor-pointer flex-col gap-1.5 bg-card px-3 py-2.5 text-left transition-colors hover:bg-muted/45 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring sm:px-4",
+          active && "bg-[var(--signal-soft)] shadow-[inset_0_-2px_0_var(--signal)]",
+        )}
+      >
+        {inner}
+      </button>
+    );
+  }
+
+  return <div className="flex min-w-0 flex-col gap-1.5 bg-card px-3 py-2.5 sm:px-4">{inner}</div>;
 }
 
 // Older captures may predate Host persistence because net/http keeps Host
@@ -455,16 +477,26 @@ export default function TrafficPage() {
             label="Loaded"
             value={<CountUp value={traffic ? exchanges.length : null} />}
             hint={traffic ? `${total.toLocaleString()} matching` : undefined}
+            active={statusFilter === "all"}
+            onClick={statusFilter !== "all" ? () => setStatusFilter("all") : undefined}
           />
-          {STATUS_SUMMARY.map((bucket) => (
-            <StripMetric
-              key={bucket.key}
-              label={bucket.key}
-              dot={bucket.dot}
-              value={<CountUp value={traffic ? statusCounts[bucket.key] : null} />}
-              tone={statusCounts[bucket.key] > 0 ? bucket.tone : undefined}
-            />
-          ))}
+          {STATUS_SUMMARY.map((bucket) => {
+            const count = statusCounts[bucket.key];
+            const pct = exchanges.length > 0 ? Math.round((count / exchanges.length) * 100) : 0;
+            const isSelected = statusFilter === bucket.key;
+            return (
+              <StripMetric
+                key={bucket.key}
+                label={bucket.key}
+                dot={bucket.dot}
+                value={<CountUp value={traffic ? count : null} />}
+                hint={exchanges.length > 0 ? `${pct}% · click to filter` : undefined}
+                tone={count > 0 ? bucket.tone : undefined}
+                active={isSelected}
+                onClick={() => setStatusFilter(isSelected ? "all" : bucket.key)}
+              />
+            );
+          })}
           <StripMetric
             label="Capture"
             value={
@@ -472,7 +504,7 @@ export default function TrafficPage() {
                 <span className="text-sm text-muted-foreground">n/a</span>
               ) : traffic.enabled ? (
                 <span className="inline-flex items-center gap-1.5 text-sm text-ion">
-                  <LiveDot tone="ion" />
+                  <WorkerWaveGlyph active />
                   Recording
                 </span>
               ) : (
@@ -485,15 +517,28 @@ export default function TrafficPage() {
             hint={traffic?.enabled ? "proxy live" : "proxy idle"}
           />
         </div>
-        <div className="flex h-1 w-full gap-px bg-muted" aria-hidden="true">
+        <div className="flex h-1.5 w-full gap-px bg-muted">
           {exchanges.length > 0
-            ? STATUS_SUMMARY.map((bucket) => (
-                <div
-                  key={bucket.key}
-                  className={bucket.dot}
-                  style={{ width: `${(statusCounts[bucket.key] / exchanges.length) * 100}%` }}
-                />
-              ))
+            ? STATUS_SUMMARY.map((bucket) => {
+                const count = statusCounts[bucket.key];
+                const pct = (count / exchanges.length) * 100;
+                if (count === 0) return null;
+                return (
+                  <button
+                    key={bucket.key}
+                    type="button"
+                    onClick={() => setStatusFilter(statusFilter === bucket.key ? "all" : bucket.key)}
+                    title={`${bucket.key}: ${count} (${Math.round(pct)}%) — click to filter`}
+                    className={cn(
+                      bucket.dot,
+                      "h-full cursor-pointer transition-[width,opacity] duration-300 hover:opacity-80",
+                      statusFilter !== "all" && statusFilter !== bucket.key && "opacity-35",
+                    )}
+                    style={{ width: `${pct}%` }}
+                    aria-label={`Filter ${bucket.key}: ${count} requests`}
+                  />
+                );
+              })
             : null}
         </div>
       </Card>

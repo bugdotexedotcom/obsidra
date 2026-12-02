@@ -47,6 +47,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupButton } from "@/components/ui/input-group";
 import { ScrollArea } from "@/components/ui/scroll-area";
+import { EngineStateGlyph, WorkerWaveGlyph } from "@/components/fx/animated-icons";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -172,7 +173,7 @@ function mergeBySeq(current: Activity[], incoming: Activity[]): Activity[] {
 function statusIcon(status: SessionStatus) {
   switch (status) {
     case "running": // executing
-      return <Loader2Icon className="size-3.5 animate-spin text-blue-500" />;
+      return <EngineStateGlyph state="exploring" className="size-3.5 text-ion" />;
     case "paused":
       return <PauseIcon className="size-3.5 text-amber-500" />;
     case "pending": // unclaimed (open intent)
@@ -369,7 +370,7 @@ function SessionItem({
   ) : s.role === "worker" ? (
     statusIcon(s.status)
   ) : s.live ? (
-    <Loader2Icon className="size-3.5 animate-spin text-blue-500" />
+    <EngineStateGlyph state="exploring" className="size-3.5 text-ion" />
   ) : null;
 
   const cancellable =
@@ -1648,7 +1649,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 >
                   {sseLive ? (
                     <>
-                      <span className="size-1 animate-pulse rounded-full bg-emerald-500" />
+                      <WorkerWaveGlyph active className="h-2.5 [&_span]:bg-emerald-500" />
                       Live
                     </>
                   ) : (

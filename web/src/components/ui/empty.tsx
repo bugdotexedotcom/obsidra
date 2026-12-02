@@ -31,7 +31,7 @@ const emptyMediaVariants = cva(
     variants: {
       variant: {
         default: "bg-transparent",
-        icon: "flex size-8 shrink-0 items-center justify-center rounded-lg bg-muted text-foreground [&_svg:not([class*='size-'])]:size-4",
+        icon: "relative flex size-10 shrink-0 items-center justify-center rounded-xl border border-border/80 bg-[linear-gradient(145deg,color-mix(in_oklab,var(--muted)_88%,var(--signal)_12%),var(--muted))] text-signal shadow-xs ring-4 ring-border/25 [&_svg:not([class*='size-'])]:size-4",
       },
     },
     defaultVariants: {

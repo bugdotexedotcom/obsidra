@@ -777,7 +777,8 @@ html[data-motion="paused"] .hero-shear::after,
 html[data-motion="paused"] .obsidra-orbit,
 html[data-motion="paused"] .obsidra-blade-glint,
 html[data-motion="paused"] .obsidra-radar-sweep,
-html[data-motion="paused"] .obsidra-sonar-ring {
+html[data-motion="paused"] .obsidra-sonar-ring,
+html[data-motion="paused"] .progress-shimmer::after {
   animation-play-state: paused !important;
 }
 
@@ -1303,6 +1304,87 @@ html[data-motion="paused"] .obsidra-sonar-ring {
   transform: scale(1.22);
 }
 
+/* ---- Whole-UI transitions, interactive spotlights & progress telemetry ---- */
+
+@keyframes page-enter {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes tab-panel-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes progress-shimmer {
+  0% {
+    transform: translateX(-120%);
+  }
+  100% {
+    transform: translateX(260%);
+  }
+}
+
+.page-enter {
+  animation: page-enter 240ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.animate-tab-in {
+  animation: tab-panel-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+/* Cursor-tracked radial spotlight surface (CSS vars --mx / --my set on pointermove) */
+.spotlight-surface {
+  position: relative;
+}
+
+.spotlight-surface::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  border-radius: inherit;
+  opacity: 0;
+  transition: opacity 220ms ease;
+  background: radial-gradient(
+    260px circle at var(--mx, 50%) var(--my, 50%),
+    color-mix(in oklab, var(--signal) 11%, transparent),
+    transparent 70%
+  );
+}
+
+.spotlight-surface:hover::before {
+  opacity: 1;
+}
+
+/* Subtle traveling plasma highlight inside active progress bars */
+.progress-shimmer {
+  position: relative;
+  overflow: hidden;
+}
+
+.progress-shimmer::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 42%;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgb(255 255 255 / 0.42), transparent);
+  animation: progress-shimmer 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
 html {
   overscroll-behavior: none;
 }
@@ -1402,7 +1484,10 @@ html {
   .obsidra-orbit-rev,
   .obsidra-radar-sweep,
   .obsidra-sonar-ring,
-  .obsidra-blade-sheen {
+  .obsidra-blade-sheen,
+  .page-enter,
+  .animate-tab-in,
+  .progress-shimmer::after {
     animation: none;
   }
 
