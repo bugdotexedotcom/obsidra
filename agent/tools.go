@@ -642,6 +642,36 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			"note":         "The target reset during this run. Facts, accounts and surface verdicts recorded BEFORE reset_fact describe state that no longer exists: re-register/re-verify before concluding anything, and never use pre-reset evidence to prove a goal exhausted.",
 		}
 	}
+	// capability_gates: authorization boundaries the TARGET named in its own 401/403
+	// bodies (registrar_only, org_admin_required, plan_required...). These are pivots,
+	// not dead ends: the gate names the capability and often the principal.
+	if t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
+		if gates, gerr := t.ts.DB().ListCapabilityGates(context.Background(), t.taskID, 40); gerr == nil && len(gates) > 0 {
+			items := make([]map[string]any, 0, len(gates))
+			for _, g := range gates {
+				items = append(items, map[string]any{
+					"method": g.Method, "url_template": g.URLTemplate, "gate_code": g.GateCode,
+					"principal": g.Principal, "seen_count": g.SeenCount,
+				})
+			}
+			out["capability_gates"] = map[string]any{
+				"total": len(gates), "items": items,
+				"note": "Authorization boundaries the target named itself. Do NOT fuzz the consumer gate; dispatch producers (role/plan/membership grant routes, approval ceremonies, admin workflows) or authenticate as the named principal (credential testing, recovery flows, default credentials within RoE).",
+			}
+		}
+		// seeded_principals: pre-existing accounts proven by existence oracles, with this
+		// run's own registrations already filtered out at record time.
+		if ps, perr := t.ts.DB().ListSeededPrincipals(context.Background(), t.taskID, 40); perr == nil && len(ps) > 0 {
+			items := make([]string, 0, len(ps))
+			for _, p := range ps {
+				items = append(items, p.Identifier)
+			}
+			out["seeded_principals"] = map[string]any{
+				"total": len(ps), "items": items,
+				"note": "Accounts that existed on the target BEFORE this run (existence-oracle proven; this run's own registrations excluded). First-class credential-testing candidates: default/weak credentials, recovery-flow behavior, password spraying within RoE limits.",
+			}
+		}
+	}
 	// our_identities: the accounts/centres this run minted itself. Signup endpoints are
 	// existence oracles; after we register an address, a later email_taken on it proves
 	// nothing about seeded tenants (Tarnblisset 1980 filed a false 'seeded account

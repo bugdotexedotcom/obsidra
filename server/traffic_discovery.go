@@ -37,8 +37,9 @@ func (s *Server) startTrafficDiscoveryLoop(ctx context.Context) {
 			promoted, skipped, ok := s.promoteCapturedEndpointsWithStatus(ctx, last)
 			hints := s.extractSchemaOraclesIntoHints(ctx, last)
 			identities := s.captureCreatedIdentities(ctx, last, 1000)
-			if identities > 0 {
-				log.Printf("[discovery] identity ledger: %d engine-minted account/centre row(s) recorded", identities)
+			gates, principals := s.extractCapabilityGatesAndPrincipals(ctx, last)
+			if identities > 0 || gates > 0 || principals > 0 {
+				log.Printf("[discovery] provenance: %d engine-minted identity row(s), %d capability gate(s), %d seeded principal candidate(s)", identities, gates, principals)
 			}
 			if promoted > 0 || skipped > 0 || hints > 0 {
 				log.Printf("[discovery] traffic surface promotion: %d endpoint(s) upserted, %d candidate(s) outside active task scope, %d schema-oracle hint(s) shared", promoted, skipped, hints)
@@ -341,4 +342,76 @@ func identityCandidates(body []byte) []identityCandidate {
 		out = append(out, identityCandidate{Kind: "centre", Identifier: name})
 	}
 	return out
+}
+
+// extractCapabilityGatesAndPrincipals turns captured 401/403 capability-gate bodies and
+// existence-oracle hits into per-task provenance: gates recorded in capability_gates,
+// pre-existing accounts in seeded_principals (filtered against target_identities so
+// identifiers THIS RUN registered are never mistaken for seeded tenants), plus one
+// deduped hint per (gate, route) so every sibling worker sees the capability demand
+// and the named principal to pivot on.
+func (s *Server) extractCapabilityGatesAndPrincipals(ctx context.Context, since time.Time) (gates int, principals int) {
+	tr := s.m.Traffic()
+	if tr == nil || s.m.pg == nil {
+		return 0, 0
+	}
+	scopes := s.trafficDiscoveryScopes(ctx)
+	if len(scopes) == 0 {
+		return 0, 0
+	}
+
+	if gs, err := tr.CapturedCapabilityGates(ctx, since, 5000); err == nil {
+		for _, g := range gs {
+			for _, taskID := range captureCandidateTasks(traffic.CapturedEndpoint{Host: g.Host}, scopes) {
+				if err := s.m.pg.RecordCapabilityGate(ctx, db.CapabilityGateRow{
+					TaskID: taskID, Host: g.Host, Method: g.Method, URLTemplate: g.URLTemplate,
+					GateCode: g.GateCode, Principal: g.Principal,
+				}); err != nil {
+					continue
+				}
+				gates++
+				// One hint per gate+route so workers pivot to the producer instead of
+				// re-fuzzing the consumer gate.
+				var expID int64
+				if err := s.m.pg.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil || expID <= 0 {
+					continue
+				}
+				dedup := fmt.Sprintf("capgate|%s|%s|%s|%s", g.Host, g.Method, g.URLTemplate, g.GateCode)
+				var existing int
+				_ = s.m.pg.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing)
+				if existing > 0 {
+					continue
+				}
+				principalNote := ""
+				if g.Principal != "" {
+					principalNote = fmt.Sprintf(" The gate NAMES its holder: %q.", g.Principal)
+				}
+				text := fmt.Sprintf("Capability gate from captured traffic: %s %s on %s demands %q.%s Do NOT fuzz this consumer gate; enumerate the routes that PRODUCE this capability (role/plan/membership/accreditation grants, approvals, ceremonies, admin workflows) or authenticate as the named principal.",
+					g.Method, g.URLTemplate, g.Host, g.GateCode, principalNote)
+				_, _ = s.m.pg.Exploration(expID).AddNode("hint", map[string]any{
+					"text": text, "dedup_key": dedup,
+					"host": g.Host, "method": g.Method, "url_template": g.URLTemplate,
+					"gate_code": g.GateCode, "principal": g.Principal,
+				}, 0, "active", "discovery", nil)
+			}
+		}
+	}
+
+	if ps, err := tr.CapturedSeededPrincipals(ctx, since, 5000); err == nil {
+		for _, p := range ps {
+			for _, taskID := range captureCandidateTasks(traffic.CapturedEndpoint{Host: p.Host}, scopes) {
+				// The Tarnblisset finding-1860 filter: an oracle hit on an identifier this
+				// run minted itself is its own registration, never a seeded principal.
+				if own, err := s.m.pg.WeOwnIdentity(ctx, taskID, p.Identifier); err == nil && own {
+					continue
+				}
+				if err := s.m.pg.RecordSeededPrincipal(ctx, db.SeededPrincipalRow{
+					TaskID: taskID, Host: p.Host, Identifier: p.Identifier, OracleCode: p.OracleCode,
+				}); err == nil {
+					principals++
+				}
+			}
+		}
+	}
+	return gates, principals
 }

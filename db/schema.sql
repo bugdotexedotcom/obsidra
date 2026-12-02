@@ -2667,3 +2667,34 @@ CREATE TABLE IF NOT EXISTS target_identities (
     UNIQUE (task_id, kind, identifier)
 );
 CREATE INDEX IF NOT EXISTS idx_target_identities_task ON target_identities(task_id, kind);
+
+-- 44: capability gates the target named in its own 401/403 bodies (registrar_only,
+-- org_admin_required, plan_required...) and pre-existing principals proven by existence
+-- oracles. Generic bug-bounty provenance: which capability a route demands, which
+-- principal the target named, and which accounts existed before this run minted any.
+CREATE TABLE IF NOT EXISTS capability_gates (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    host          TEXT NOT NULL,
+    method        TEXT NOT NULL DEFAULT 'GET',
+    url_template  TEXT NOT NULL,
+    gate_code     TEXT NOT NULL,
+    principal     TEXT NOT NULL DEFAULT '',
+    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    seen_count    BIGINT NOT NULL DEFAULT 1,
+    UNIQUE (task_id, host, method, url_template, gate_code)
+);
+CREATE INDEX IF NOT EXISTS idx_capability_gates_task ON capability_gates(task_id, gate_code);
+
+CREATE TABLE IF NOT EXISTS seeded_principals (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    host          TEXT NOT NULL,
+    identifier    TEXT NOT NULL,
+    oracle_code   TEXT NOT NULL DEFAULT 'email_taken',
+    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, host, identifier)
+);
+CREATE INDEX IF NOT EXISTS idx_seeded_principals_task ON seeded_principals(task_id);
