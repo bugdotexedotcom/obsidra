@@ -10,73 +10,38 @@ import (
 	"obsidra/db"
 )
 
-// normalizeDirection case-folds a summary and collapses digit runs, so two intents
-// aimed at the same thing with different IDs/counts fingerprint the same.
-func normalizeDirection(summary string) string {
-	var b strings.Builder
-	digit := false
-	for _, r := range strings.ToLower(strings.Join(strings.Fields(summary), " ")) {
-		if r >= '0' && r <= '9' {
-			if !digit {
-				b.WriteByte('#')
-			}
-			digit = true
-			continue
-		}
-		digit = false
-		b.WriteRune(r)
-	}
-	return b.String()
-}
+// The planner hypothesis ledger lives in the hypotheses table (canonical hunting
+// core), shared with the worker-facing propose_hypothesis. Closing a hypothesis
+// marks its canonical coordinates tested so the backlog stops offering the dead
+// direction; the add_intent guard (checkClosedHypothesis) is only the second line,
+// and it matches on shared coordinates or an explicit id — replaying the ledger
+// against real history showed text-similarity matching never fires and
+// host+class matching only misfires.
 
-type hypothesisPayload struct {
-	Subtype      string `json:"subtype"`
-	Status       string `json:"status"`
-	Hypothesis   string `json:"hypothesis"`
-	Direction    string `json:"direction,omitempty"`
-	CloseReason  string `json:"close_reason,omitempty"`
-	ReopenReason string `json:"reopen_reason,omitempty"`
-	NewEvidence  string `json:"new_evidence,omitempty"`
-}
-
-func isHypothesisNode(n *db.Node) (hypothesisPayload, bool) {
-	if n == nil || n.Kind != db.KindFact {
-		return hypothesisPayload{}, false
-	}
-	var p hypothesisPayload
-	if json.Unmarshal(n.Payload, &p) != nil || p.Subtype != db.FactSubtypeHypothesis {
-		return hypothesisPayload{}, false
-	}
-	if p.Status == "" {
-		p.Status = "open"
-	}
-	return p, true
-}
-
+// upsertHypothesis is the planner's create/close/reopen entry point for the
+// hypothesis ledger. Workers propose; the planner curates.
 func (t *ToolSet) upsertHypothesis() actool.CoreTool {
 	return t.writeExpTool("upsert_hypothesis",
-		"Create, update, or close a planner hypothesis. Closed hypotheses must record close_reason; add_intent rejects variants of a closed hypothesis unless both new_evidence and reopen_reason are provided. Declaring a route space exhausted requires a complete record_coverage discovery_artifact first.",
+		"Create, close, or reopen a planner hypothesis in the task's hypothesis ledger (shared with propose_hypothesis). Closing requires close_reason and marks the hypothesis's canonical route/input tested so variants stop being dispatched; declaring a route space exhausted requires a complete record_coverage discovery_artifact first. Reopening a closed hypothesis requires both new_evidence and reopen_reason.",
 		obj(map[string]any{
-			"id":            idp("optional: existing hypothesis node ID to update/close/reopen"),
-			"hypothesis":    str("concise statement of the hypothesis (required when creating)"),
-			"direction":     str("optional: normalized attack direction/endpoint pattern used to match duplicate variants"),
-			"status":        map[string]any{"type": "string", "enum": []string{"open", "closed"}, "description": "hypothesis status (default open)"},
-			"close_reason":  str("required when status=closed: why this hypothesis is closed"),
-			"new_evidence":  str("required when reopening a closed hypothesis: new fact/finding summary"),
-			"reopen_reason": str("required when reopening a closed hypothesis: why the close_reason no longer holds"),
+			"id":             idp("optional: existing hypotheses.id to close/reopen"),
+			"hypothesis":     str("concise statement of the hypothesis (required when creating)"),
+			"vuln_class":     str("optional: normalized vulnerability class (e.g. idor, ssrf, auth-bypass)"),
+			"route_id":       intp("optional canonical_routes.id the hypothesis targets"),
+			"input_id":       intp("optional canonical_inputs.id the hypothesis targets"),
+			"status":         map[string]any{"type": "string", "enum": []string{"open", "closed"}, "description": "hypothesis status (default open)"},
+			"close_reason":   str("required when status=closed: why this hypothesis is closed"),
+			"terminal_cause": map[string]any{"type": "string", "enum": []string{"", "clean_negative", "waf_filtered", "auth_expired", "rate_limited", "tool_error", "budget_exhausted", "finding_filed"}, "description": "optional structured stop cause; blocking causes close as blocked, anything else as refuted"},
+			"new_evidence":   str("required when reopening a closed hypothesis: new fact/finding summary"),
+			"reopen_reason":  str("required when reopening a closed hypothesis: why the close_reason no longer holds"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
-			var a struct {
-				ID           json.RawMessage `json:"id"`
-				Hypothesis   string          `json:"hypothesis"`
-				Direction    string          `json:"direction"`
-				Status       string          `json:"status"`
-				CloseReason  string          `json:"close_reason"`
-				NewEvidence  string          `json:"new_evidence"`
-				ReopenReason string          `json:"reopen_reason"`
-			}
+			var a hypothesisArgs
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf(err.Error()), nil
+			}
+			if t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
+				return actool.Errorf("upsert_hypothesis requires an active task exploration context"), nil
 			}
 			status := strings.ToLower(strings.TrimSpace(a.Status))
 			if status == "" {
@@ -85,146 +50,157 @@ func (t *ToolSet) upsertHypothesis() actool.CoreTool {
 			if status != "open" && status != "closed" {
 				return actool.Errorf("status must be open or closed"), nil
 			}
-			if status == "closed" && strings.TrimSpace(a.CloseReason) == "" {
-				return actool.Errorf("close_reason is required when closing a hypothesis"), nil
+			ctx := context.Background()
+
+			if id := pid(a.ID); id > 0 {
+				return t.updateHypothesis(ctx, id, status, a)
 			}
-			id := pid(a.ID)
-			claimContext := a.CloseReason + " " + a.Hypothesis + " " + a.Direction
-			if id > 0 {
-				n, err := t.ts.GetNode(id)
-				p, ok := isHypothesisNode(n)
-				if err != nil || !ok {
-					return actool.Errorf(fmt.Sprintf("hypothesis #%d not found", id)), nil
-				}
-				if status == "closed" && isRouteExhaustionClaim(claimContext+" "+p.Hypothesis+" "+p.Direction) {
-					if gerr := missingDiscoveryCoverageErrorForClaim(t.ts, claimContext+" "+p.Hypothesis+" "+p.Direction); gerr != nil {
-						return actool.Errorf(gerr.Error()), nil
-					}
-				}
-				if p.Status == "closed" && status == "open" {
-					if strings.TrimSpace(a.NewEvidence) == "" || strings.TrimSpace(a.ReopenReason) == "" {
-						return actool.Errorf("reopening a closed hypothesis requires both new_evidence and reopen_reason"), nil
-					}
-					p.NewEvidence = strings.TrimSpace(a.NewEvidence)
-					p.ReopenReason = strings.TrimSpace(a.ReopenReason)
-				}
-				if h := strings.TrimSpace(a.Hypothesis); h != "" {
-					p.Hypothesis = h
-				}
-				if d := strings.TrimSpace(a.Direction); d != "" {
-					p.Direction = d
-				}
-				if status == "closed" {
-					p.CloseReason = strings.TrimSpace(a.CloseReason)
-				}
-				if err := t.updateHypothesisNode(id, p, status); err != nil {
-					return actool.Errorf(err.Error()), nil
-				}
-				return jsonResult(map[string]any{"id": id, "status": status, "hypothesis": p.Hypothesis, "close_reason": p.CloseReason})
-			}
-			if status == "closed" && isRouteExhaustionClaim(claimContext) {
-				if gerr := missingDiscoveryCoverageErrorForClaim(t.ts, claimContext); gerr != nil {
-					return actool.Errorf(gerr.Error()), nil
-				}
-			}
-			hypText := strings.TrimSpace(a.Hypothesis)
-			if hypText == "" {
-				return actool.Errorf("hypothesis is required when creating a new hypothesis"), nil
-			}
-			p := map[string]any{
-				"subtype":    db.FactSubtypeHypothesis,
-				"status":     status,
-				"hypothesis": hypText,
-			}
-			if d := strings.TrimSpace(a.Direction); d != "" {
-				p["direction"] = d
-			}
-			if status == "closed" {
-				p["close_reason"] = strings.TrimSpace(a.CloseReason)
-			}
-			newID, err := t.ts.AddNode(db.KindFact, p, 0, "confirmed", "planner", nil)
-			if err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			return jsonResult(map[string]any{"id": newID, "status": status, "hypothesis": hypText, "close_reason": a.CloseReason})
+			return t.createHypothesis(ctx, status, a)
 		})
 }
 
-func (t *ToolSet) updateHypothesisNode(id int64, p hypothesisPayload, status string) error {
-	p.Subtype = db.FactSubtypeHypothesis
-	p.Status = status
-	raw, _ := json.Marshal(p)
-	return t.ts.UpdateNodePayload(id, raw)
+// hypothesisArgs carries the upsert_hypothesis fields the create/update paths share.
+type hypothesisArgs struct {
+	ID            json.RawMessage `json:"id"`
+	Hypothesis    string          `json:"hypothesis"`
+	VulnClass     string          `json:"vuln_class"`
+	RouteID       int64           `json:"route_id"`
+	InputID       int64           `json:"input_id"`
+	Status        string          `json:"status"`
+	CloseReason   string          `json:"close_reason"`
+	TerminalCause string          `json:"terminal_cause"`
+	NewEvidence   string          `json:"new_evidence"`
+	ReopenReason  string          `json:"reopen_reason"`
+}
+
+func (t *ToolSet) createHypothesis(ctx context.Context, status string, a hypothesisArgs) (actool.Result, error) {
+	hypText := strings.TrimSpace(a.Hypothesis)
+	if hypText == "" {
+		return actool.Errorf("hypothesis is required when creating a new hypothesis"), nil
+	}
+	if status == "closed" {
+		if strings.TrimSpace(a.CloseReason) == "" {
+			return actool.Errorf("close_reason is required when closing a hypothesis"), nil
+		}
+		if gerr := t.exhaustionGate(a.CloseReason + " " + hypText); gerr != nil {
+			return actool.Errorf(gerr.Error()), nil
+		}
+	}
+	vc := db.NormalizeIntentClass(strings.TrimSpace(a.VulnClass))
+	if vc == "" {
+		vc = strings.TrimSpace(a.VulnClass)
+	}
+	h := db.Hypothesis{
+		TaskID:       t.taskID,
+		VulnClass:    vc,
+		ClaimSummary: hypText,
+	}
+	h.ExplorationID = t.ts.ID()
+	if a.RouteID > 0 {
+		r := a.RouteID
+		h.RouteID = &r
+	}
+	if a.InputID > 0 {
+		i := a.InputID
+		h.InputID = &i
+	}
+	id, err := t.ts.DB().ProposeHypothesis(ctx, h)
+	if err != nil {
+		return actool.Errorf("failed to record hypothesis: " + err.Error()), nil
+	}
+	if status == "closed" {
+		closed, cerr := t.ts.DB().CloseHypothesis(ctx, id, db.CloseStateForCause(a.TerminalCause), a.CloseReason, a.TerminalCause)
+		if cerr != nil {
+			return actool.Errorf(cerr.Error()), nil
+		}
+		return jsonResult(map[string]any{"id": id, "status": "closed", "state": closed.State, "close_reason": closed.CloseReason})
+	}
+	return jsonResult(map[string]any{"id": id, "status": "open", "hypothesis": hypText})
+}
+
+func (t *ToolSet) updateHypothesis(ctx context.Context, id int64, status string, a hypothesisArgs) (actool.Result, error) {
+	existing, err := t.ts.DB().GetHypothesis(ctx, id)
+	if err != nil {
+		return actool.Errorf(fmt.Sprintf("hypothesis #%d not found", id)), nil
+	}
+	switch status {
+	case "closed":
+		if strings.TrimSpace(a.CloseReason) == "" {
+			return actool.Errorf("close_reason is required when closing a hypothesis"), nil
+		}
+		if gerr := t.exhaustionGate(a.CloseReason + " " + a.Hypothesis + " " + existing.ClaimSummary); gerr != nil {
+			return actool.Errorf(gerr.Error()), nil
+		}
+		h, err := t.ts.DB().CloseHypothesis(ctx, id, db.CloseStateForCause(a.TerminalCause), a.CloseReason, a.TerminalCause)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		return jsonResult(map[string]any{"id": h.ID, "status": "closed", "state": h.State, "close_reason": h.CloseReason})
+	default: // open == (re)open
+		h, err := t.ts.DB().ReopenHypothesis(ctx, id, a.NewEvidence, a.ReopenReason)
+		if err != nil {
+			return actool.Errorf(err.Error()), nil
+		}
+		return jsonResult(map[string]any{"id": h.ID, "status": "open", "state": h.State})
+	}
+}
+
+// exhaustionGate refuses to close a hypothesis whose claim declares a route space
+// exhausted until the discovery coverage artifact is complete.
+func (t *ToolSet) exhaustionGate(claimContext string) error {
+	if !isRouteExhaustionClaim(claimContext) {
+		return nil
+	}
+	return missingDiscoveryCoverageErrorForClaim(t.ts, claimContext)
+}
+
+// matchClosedHypothesis finds the closed hypothesis an intent is a variant of.
+// Matching is deliberately coordinate-based: a shared hypotheses.id, canonical
+// route, or canonical input. Text similarity is not used — a replay over the
+// live ledger (49 hypotheses x 548 intents) showed normalized-text equality and
+// substring matching fire zero times on real phrasings, while host+class
+// matching fires 36 times, all false positives.
+func matchClosedHypothesis(hyps []db.Hypothesis, hypID, routeID, inputID int64, vulnClass string) *db.Hypothesis {
+	vc := db.NormalizeIntentClass(strings.TrimSpace(vulnClass))
+	for i := range hyps {
+		h := &hyps[i]
+		// An explicit hypothesis_id link declares "this intent continues that
+		// direction": it matches regardless of class labels. Coordinate matches
+		// only block a variant of the same class; when the intent carries no
+		// class the coordinate alone is specific enough.
+		explicit := hypID > 0 && h.ID == hypID
+		coordinate := (inputID > 0 && h.InputID != nil && *h.InputID == inputID) ||
+			(routeID > 0 && h.RouteID != nil && *h.RouteID == routeID)
+		switch {
+		case explicit:
+			return h
+		case coordinate && (vc == "" || h.VulnClass == "" || db.NormalizeIntentClass(h.VulnClass) == vc):
+			return h
+		}
+	}
+	return nil
 }
 
 // checkClosedHypothesis rejects an add_intent variant of a closed hypothesis unless
 // the caller supplies BOTH new_evidence and reopen_reason, which reopens it.
-func (t *ToolSet) checkClosedHypothesis(summary string, hypID int64, newEvidence, reopenReason string) error {
-	if t.ts == nil {
+func (t *ToolSet) checkClosedHypothesis(hypID, routeID, inputID int64, vulnClass, newEvidence, reopenReason string) error {
+	if t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
 		return nil
 	}
-	nodes, err := t.ts.ListByKind(db.KindFact, 500)
-	if err != nil || len(nodes) == 0 {
+	if hypID <= 0 && routeID <= 0 && inputID <= 0 {
 		return nil
 	}
-	intentDir := normalizeDirection(summary)
-	var matched *db.Node
-	var matchedPayload hypothesisPayload
-	for _, n := range nodes {
-		p, ok := isHypothesisNode(n)
-		if !ok || p.Status != "closed" {
-			continue
-		}
-		if hypID > 0 && n.ID == hypID {
-			matched, matchedPayload = n, p
-			break
-		}
-		if intentDir != "" {
-			hDir := normalizeDirection(p.Direction)
-			if hDir == "" {
-				hDir = normalizeDirection(p.Hypothesis)
-			}
-			if hDir != "" && hDir == intentDir {
-				matched, matchedPayload = n, p
-				break
-			}
-		}
+	closed, err := t.ts.DB().ClosedHypothesesForTask(context.Background(), t.taskID)
+	if err != nil || len(closed) == 0 {
+		return nil
 	}
+	matched := matchClosedHypothesis(closed, hypID, routeID, inputID, vulnClass)
 	if matched == nil {
 		return nil
 	}
 	if strings.TrimSpace(newEvidence) == "" || strings.TrimSpace(reopenReason) == "" {
-		return fmt.Errorf("hypothesis #%d is closed (%s): variants of a closed hypothesis are blocked unless both new_evidence and reopen_reason are provided", matched.ID, matchedPayload.CloseReason)
+		return fmt.Errorf("hypothesis #%d is closed (%s): variants of a closed hypothesis are blocked unless both new_evidence and reopen_reason are provided", matched.ID, matched.CloseReason)
 	}
-	matchedPayload.NewEvidence = strings.TrimSpace(newEvidence)
-	matchedPayload.ReopenReason = strings.TrimSpace(reopenReason)
-	_ = t.updateHypothesisNode(matched.ID, matchedPayload, "open")
-	return nil
-}
-
-func (t *ToolSet) hypothesisOverview() (openList, closedList []map[string]any) {
-	if t.ts == nil {
-		return nil, nil
-	}
-	nodes, err := t.ts.ListByKind(db.KindFact, 500)
-	if err != nil {
-		return nil, nil
-	}
-	for _, n := range nodes {
-		p, ok := isHypothesisNode(n)
-		if !ok {
-			continue
-		}
-		m := map[string]any{"id": n.ID, "hypothesis": p.Hypothesis}
-		if p.Direction != "" {
-			m["direction"] = p.Direction
-		}
-		if p.Status == "closed" {
-			m["close_reason"] = p.CloseReason
-			closedList = append(closedList, m)
-		} else {
-			openList = append(openList, m)
-		}
-	}
-	return openList, closedList
+	_, err = t.ts.DB().ReopenHypothesis(context.Background(), matched.ID, newEvidence, reopenReason)
+	return err
 }

@@ -2595,6 +2595,9 @@ CREATE TABLE IF NOT EXISTS hypotheses (
                              CHECK (state IN ('proposed','queued','testing','confirmed','refuted','blocked')),
     terminal_cause           TEXT NOT NULL DEFAULT ''
                              CHECK (terminal_cause IN ('','clean_negative','waf_filtered','auth_expired','rate_limited','tool_error','budget_exhausted','finding_filed')),
+    close_reason             TEXT NOT NULL DEFAULT '',
+    new_evidence             TEXT NOT NULL DEFAULT '',
+    reopen_reason            TEXT NOT NULL DEFAULT '',
     created_at               TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at               TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -2698,3 +2701,14 @@ CREATE TABLE IF NOT EXISTS seeded_principals (
     UNIQUE (task_id, host, identifier)
 );
 CREATE INDEX IF NOT EXISTS idx_seeded_principals_task ON seeded_principals(task_id);
+
+-- =====================================================================
+-- Q. Hypothesis close/reopen lifecycle (v45)
+-- =====================================================================
+-- The add_intent guard and the planner's upsert_hypothesis live on the
+-- hypotheses table (the node-ledger write path is removed): closing records
+-- why, reopening records what changed. Free text; the structured terminal
+-- cause stays in terminal_cause.
+ALTER TABLE hypotheses ADD COLUMN IF NOT EXISTS close_reason  TEXT NOT NULL DEFAULT '';
+ALTER TABLE hypotheses ADD COLUMN IF NOT EXISTS new_evidence  TEXT NOT NULL DEFAULT '';
+ALTER TABLE hypotheses ADD COLUMN IF NOT EXISTS reopen_reason TEXT NOT NULL DEFAULT '';

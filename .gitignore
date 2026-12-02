@@ -72,3 +72,7 @@ skills-lock.json
 
 # instance credentials imported from the source deployment (never commit)
 /.secrets/
+
+# one-off operator helpers built locally
+/addprofile
+/checkprofile

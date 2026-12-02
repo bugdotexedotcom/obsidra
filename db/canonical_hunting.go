@@ -100,6 +100,9 @@ type Hypothesis struct {
 	Confidence             float64 `json:"confidence"`
 	State                  string  `json:"state"`          // proposed|queued|testing|confirmed|refuted|blocked
 	TerminalCause          string  `json:"terminal_cause"` // clean_negative|waf_filtered|auth_expired|rate_limited|tool_error|budget_exhausted|finding_filed
+	CloseReason            string  `json:"close_reason,omitempty"`
+	NewEvidence            string  `json:"new_evidence,omitempty"`
+	ReopenReason           string  `json:"reopen_reason,omitempty"`
 }
 
 // ObservationRow maps to the observations table (schema.sql §H).
@@ -486,7 +489,198 @@ RETURNING id`,
 		h.RouteID, h.InputID, h.MatrixCellID, utf8Clean(h.VulnClass),
 		utf8Clean(h.PreconditionExchangeID), principals, utf8Clean(h.ClaimSummary),
 		conf, state, utf8Clean(h.TerminalCause)).Scan(&id)
-	return id, err
+	if err != nil {
+		return 0, err
+	}
+	// A lead filed already terminal (a refuted/blocked direction) takes its
+	// coordinates out of the backlog immediately, the same as a close.
+	if state == "refuted" || state == "blocked" {
+		h.ID = id
+		h.VulnClass = strings.TrimSpace(h.VulnClass)
+		d.markHypothesisCoordinatesTested(ctx, h)
+	}
+	return id, nil
+}
+
+// blockingTerminalCauses classify a closed hypothesis as blocked (could not test)
+// rather than refuted (tested, disproven).
+var blockingTerminalCauses = map[string]bool{
+	"waf_filtered": true, "auth_expired": true, "rate_limited": true,
+	"tool_error": true, "budget_exhausted": true,
+}
+
+// validTerminalCauses mirrors the hypotheses.terminal_cause CHECK constraint.
+var validTerminalCauses = map[string]bool{
+	"": true, "clean_negative": true, "waf_filtered": true, "auth_expired": true,
+	"rate_limited": true, "tool_error": true, "budget_exhausted": true, "finding_filed": true,
+}
+
+// CloseStateForCause maps a terminal cause to the terminal state: a blocking
+// cause means the direction was never really tested, so it is blocked, not refuted.
+func CloseStateForCause(cause string) string {
+	if blockingTerminalCauses[cause] {
+		return "blocked"
+	}
+	return "refuted"
+}
+
+// CloseHypothesis moves a hypothesis to a terminal state (refuted|blocked) with a
+// free-text close_reason, and marks its canonical coordinates tested for the
+// hypothesis's class so the canonical backlog stops offering the dead direction:
+// the first line of defense is that no variant intent is ever dispatched.
+func (d *DB) CloseHypothesis(ctx context.Context, id int64, state, closeReason, terminalCause string) (Hypothesis, error) {
+	if d == nil {
+		return Hypothesis{}, fmt.Errorf("no database")
+	}
+	state = strings.TrimSpace(state)
+	if state == "" {
+		state = CloseStateForCause(terminalCause)
+	}
+	if state != "refuted" && state != "blocked" {
+		return Hypothesis{}, fmt.Errorf("close state must be refuted or blocked, got %q", state)
+	}
+	closeReason = strings.TrimSpace(closeReason)
+	if closeReason == "" {
+		return Hypothesis{}, fmt.Errorf("close_reason is required when closing a hypothesis")
+	}
+	terminalCause = strings.TrimSpace(terminalCause)
+	if !validTerminalCauses[terminalCause] {
+		return Hypothesis{}, fmt.Errorf("unknown terminal_cause %q", terminalCause)
+	}
+	res, err := d.ExecContext(ctx, `
+UPDATE hypotheses SET state=$2, close_reason=$3, terminal_cause=$4
+WHERE id=$1 AND state NOT IN ('refuted','blocked')`, id, state, utf8Clean(closeReason), utf8Clean(terminalCause))
+	if err != nil {
+		return Hypothesis{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Hypothesis{}, fmt.Errorf("hypothesis #%d not found or already closed", id)
+	}
+	h, err := d.GetHypothesis(ctx, id)
+	if err != nil {
+		return Hypothesis{}, err
+	}
+	d.markHypothesisCoordinatesTested(ctx, h)
+	return h, nil
+}
+
+// ReopenHypothesis returns a refuted/blocked hypothesis to proposed. Both the new
+// evidence and the reason the old close no longer holds are required, so a reopened
+// direction carries its own justification for the audit trail.
+func (d *DB) ReopenHypothesis(ctx context.Context, id int64, newEvidence, reopenReason string) (Hypothesis, error) {
+	if d == nil {
+		return Hypothesis{}, fmt.Errorf("no database")
+	}
+	newEvidence = strings.TrimSpace(newEvidence)
+	reopenReason = strings.TrimSpace(reopenReason)
+	if newEvidence == "" || reopenReason == "" {
+		return Hypothesis{}, fmt.Errorf("reopening a closed hypothesis requires both new_evidence and reopen_reason")
+	}
+	res, err := d.ExecContext(ctx, `
+UPDATE hypotheses SET state='proposed', new_evidence=$2, reopen_reason=$3
+WHERE id=$1 AND state IN ('refuted','blocked')`, id, utf8Clean(newEvidence), utf8Clean(reopenReason))
+	if err != nil {
+		return Hypothesis{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return Hypothesis{}, fmt.Errorf("hypothesis #%d not found or not closed", id)
+	}
+	return d.GetHypothesis(ctx, id)
+}
+
+// GetHypothesis returns one hypothesis row by id. required_principals is write-only
+// through ProposeHypothesis: pgx stdlib returns bigint[] as text through
+// database/sql, and no read path needs it here (the choice ListTaskCanonicalSurface
+// already makes).
+func (d *DB) GetHypothesis(ctx context.Context, id int64) (Hypothesis, error) {
+	var h Hypothesis
+	err := d.QueryRowContext(ctx, `
+SELECT id, task_id, exploration_id, parent_intent_id, claimed_intent_id, route_id, input_id, matrix_cell_id,
+       vuln_class, precondition_exchange_id, claim_summary, confidence, state, terminal_cause,
+       close_reason, new_evidence, reopen_reason
+FROM hypotheses WHERE id=$1`, id).Scan(
+		&h.ID, &h.TaskID, &h.ExplorationID, &h.ParentIntentID, &h.ClaimedIntentID,
+		&h.RouteID, &h.InputID, &h.MatrixCellID, &h.VulnClass, &h.PreconditionExchangeID,
+		&h.ClaimSummary, &h.Confidence, &h.State, &h.TerminalCause,
+		&h.CloseReason, &h.NewEvidence, &h.ReopenReason)
+	return h, err
+}
+
+// TaskHypotheses lists a task's hypotheses newest-first for the planner overview.
+func (d *DB) TaskHypotheses(ctx context.Context, taskID int64, limit int) ([]Hypothesis, error) {
+	if d == nil || taskID <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT id, task_id, exploration_id, parent_intent_id, claimed_intent_id, route_id, input_id, matrix_cell_id,
+       vuln_class, precondition_exchange_id, claim_summary, confidence, state, terminal_cause,
+       close_reason, new_evidence, reopen_reason
+FROM hypotheses WHERE task_id=$1 ORDER BY id DESC LIMIT $2`, taskID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []Hypothesis{}
+	for rows.Next() {
+		var h Hypothesis
+		if err := rows.Scan(&h.ID, &h.TaskID, &h.ExplorationID, &h.ParentIntentID, &h.ClaimedIntentID,
+			&h.RouteID, &h.InputID, &h.MatrixCellID, &h.VulnClass, &h.PreconditionExchangeID,
+			&h.ClaimSummary, &h.Confidence, &h.State, &h.TerminalCause,
+			&h.CloseReason, &h.NewEvidence, &h.ReopenReason); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// ClosedHypothesesForTask returns the refuted/blocked hypotheses the add_intent
+// guard matches variants against.
+func (d *DB) ClosedHypothesesForTask(ctx context.Context, taskID int64) ([]Hypothesis, error) {
+	if d == nil || taskID <= 0 {
+		return nil, nil
+	}
+	hyps, err := d.TaskHypotheses(ctx, taskID, 500)
+	if err != nil {
+		return nil, err
+	}
+	out := hyps[:0]
+	for _, h := range hyps {
+		if h.State == "refuted" || h.State == "blocked" {
+			out = append(out, h)
+		}
+	}
+	return out, nil
+}
+
+// markHypothesisCoordinatesTested stamps the hypothesis's vuln class onto the
+// tested_classes of its canonical coordinates, so a closed direction leaves the
+// backlog. Best-effort: a hypothesis without coordinates marks nothing.
+func (d *DB) markHypothesisCoordinatesTested(ctx context.Context, h Hypothesis) {
+	class := NormalizeIntentClass(h.VulnClass)
+	if class == "" {
+		class = strings.TrimSpace(h.VulnClass)
+	}
+	if class == "" || (h.RouteID == nil && h.InputID == nil) {
+		return
+	}
+	if h.InputID != nil {
+		_, _ = d.ExecContext(ctx, `
+UPDATE canonical_inputs
+SET tested_classes = (SELECT array(SELECT DISTINCT c FROM unnest(tested_classes || ARRAY[$2]::text[]) AS c)),
+    last_seen_at = now()
+WHERE id = $1 AND NOT ($2 = ANY(tested_classes))`, *h.InputID, class)
+	}
+	if h.RouteID != nil {
+		_, _ = d.ExecContext(ctx, `
+UPDATE canonical_inputs
+SET tested_classes = (SELECT array(SELECT DISTINCT c FROM unnest(tested_classes || ARRAY[$2]::text[]) AS c)),
+    last_seen_at = now()
+WHERE route_id = $1 AND NOT ($2 = ANY(tested_classes))`, *h.RouteID, class)
+	}
 }
 
 // ListTaskCanonicalSurface returns the canonical routes, inputs, and active hypotheses
@@ -544,7 +738,7 @@ FROM canonical_inputs WHERE task_id = $1 ORDER BY is_object_id DESC, id DESC LIM
 	defer iRows.Close()
 	for iRows.Next() {
 		var in CanonicalInput
-		if err := iRows.Scan(&in.ID, &in.TaskID, &in.RouteID, &in.Location, &in.ParamName, &in.InferredType, &in.IsObjectID, &in.IsStateToken, &in.TestedClasses, &in.FirstSeenAt, &in.LastSeenAt); err != nil {
+		if err := iRows.Scan(&in.ID, &in.TaskID, &in.RouteID, &in.Location, &in.ParamName, &in.InferredType, &in.IsObjectID, &in.IsStateToken, (*stringArray)(&in.TestedClasses), &in.FirstSeenAt, &in.LastSeenAt); err != nil {
 			return routes, nil, nil, err
 		}
 		if !allowedRouteIDs[in.RouteID] {
@@ -672,7 +866,7 @@ ORDER BY is_object_id DESC, is_state_token DESC, id ASC LIMIT $2`, taskID, limit
 	var out []CanonicalInput
 	for rows.Next() {
 		var in CanonicalInput
-		if err := rows.Scan(&in.ID, &in.TaskID, &in.RouteID, &in.Location, &in.ParamName, &in.InferredType, &in.IsObjectID, &in.IsStateToken, &in.TestedClasses, &in.FirstSeenAt, &in.LastSeenAt); err != nil {
+		if err := rows.Scan(&in.ID, &in.TaskID, &in.RouteID, &in.Location, &in.ParamName, &in.InferredType, &in.IsObjectID, &in.IsStateToken, (*stringArray)(&in.TestedClasses), &in.FirstSeenAt, &in.LastSeenAt); err != nil {
 			return nil, err
 		}
 		out = append(out, in)

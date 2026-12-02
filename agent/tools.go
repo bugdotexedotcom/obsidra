@@ -503,17 +503,38 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		gsum = append(gsum, g)
 	}
 	out["goals"] = gsum
-	// hypothesеs + coverage ledger: durable leads and the risk-class gap list, so the
-	// planner sees closed hypotheses and unexamined classes without a separate call.
-	if openH, closedH := t.hypothesisOverview(); len(openH) > 0 || len(closedH) > 0 {
-		out["open_hypotheses"] = openH
-		out["closed_hypotheses"] = closedH
+	// Hypotheses + coverage ledger: durable leads and the risk-class gap list. The
+	// counts are always present so the planner knows the ledger exists even while
+	// empty (a gated-on-nonempty section was the cold-start bug: never created →
+	// never shown → never created).
+	openH, closedH := []map[string]any{}, []map[string]any{}
+	if t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
+		if hyps, herr := t.ts.DB().TaskHypotheses(context.Background(), t.taskID, 50); herr == nil {
+			for i := range hyps {
+				h := &hyps[i]
+				m := map[string]any{"id": h.ID, "vuln_class": h.VulnClass, "summary": firstLine(h.ClaimSummary, 120), "state": h.State}
+				if h.State == "refuted" || h.State == "blocked" {
+					m["close_reason"] = firstLine(h.CloseReason, 120)
+					closedH = append(closedH, m)
+				} else {
+					openH = append(openH, m)
+				}
+			}
+		}
 	}
+	out["open_hypotheses"] = openH
+	out["closed_hypotheses"] = closedH
 	// Capability ledger: what the operator can already do, what an open goal still
 	// needs, and what is out of reach. Without it a chain goal has no durable state.
-	if held, required, closedCaps := t.capabilityOverview(); len(held) > 0 || len(required) > 0 || len(closedCaps) > 0 {
+	held, required, closedCaps := t.capabilityOverview()
+	out["capabilities"] = map[string]any{"held": len(held), "required": len(required), "closed": len(closedCaps)}
+	if len(held) > 0 {
 		out["capabilities_held"] = held
+	}
+	if len(required) > 0 {
 		out["capabilities_required"] = required
+	}
+	if len(closedCaps) > 0 {
 		out["capabilities_closed"] = closedCaps
 	}
 	if block := t.coverageLedgerBlock(); block != "" {
@@ -626,7 +647,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			out["class_coverage"] = map[string]any{
 				"dispatched_by_class": classCounts,
 				"never_attempted":     unattempted,
-				"note": "Dispatched intents per vulnerability class this task. A diverse portfolio finds more bugs: when dispatching new intents, prefer classes in never_attempted whose priors fit the target (e.g. file-upload on upload routes, mass-assignment on JSON write APIs, oauth-oidc on SSO flows, object-ID IDOR on untested canonical inputs) over re-dispatching the same class.",
+				"note":                "Dispatched intents per vulnerability class this task. A diverse portfolio finds more bugs: when dispatching new intents, prefer classes in never_attempted whose priors fit the target (e.g. file-upload on upload routes, mass-assignment on JSON write APIs, oauth-oidc on SSO flows, object-ID IDOR on untested canonical inputs) over re-dispatching the same class.",
 			}
 		}
 	}
@@ -636,10 +657,10 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// moment every round instead of discovering it (or not) by accident.
 	if epochID, epochSummary, epochNo := latestTargetEpoch(t.ts); epochID > 0 {
 		out["target_state"] = map[string]any{
-			"epoch":        epochNo,
-			"reset_fact":   epochID,
-			"summary":      epochSummary,
-			"note":         "The target reset during this run. Facts, accounts and surface verdicts recorded BEFORE reset_fact describe state that no longer exists: re-register/re-verify before concluding anything, and never use pre-reset evidence to prove a goal exhausted.",
+			"epoch":      epochNo,
+			"reset_fact": epochID,
+			"summary":    epochSummary,
+			"note":       "The target reset during this run. Facts, accounts and surface verdicts recorded BEFORE reset_fact describe state that no longer exists: re-register/re-verify before concluding anything, and never use pre-reset evidence to prove a goal exhausted.",
 		}
 	}
 	// capability_gates: authorization boundaries the TARGET named in its own 401/403
@@ -1420,8 +1441,11 @@ type intentItem struct {
 	EscalationHypothesis string  `json:"escalation_hypothesis"`
 	ExpectedImpact       string  `json:"expected_impact"`
 	// Hypothesis linkage: a closed hypothesis blocks variants of itself unless both
-	// new_evidence and reopen_reason are supplied, which reopens it.
+	// new_evidence and reopen_reason are supplied, which reopens it. Variants are
+	// matched by shared coordinates (hypotheses.id, canonical route or input), not text.
 	HypothesisID json.RawMessage `json:"hypothesis_id"`
+	RouteID      json.RawMessage `json:"route_id"`
+	InputID      json.RawMessage `json:"input_id"`
 	NewEvidence  string          `json:"new_evidence"`
 	ReopenReason string          `json:"reopen_reason"`
 }
@@ -1434,7 +1458,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary cannot be empty")
 	}
-	if err := t.checkClosedHypothesis(it.Summary, pid(it.HypothesisID), it.NewEvidence, it.ReopenReason); err != nil {
+	if err := t.checkClosedHypothesis(pid(it.HypothesisID), pid(it.RouteID), pid(it.InputID), it.VulnClass, it.NewEvidence, it.ReopenReason); err != nil {
 		return 0, err
 	}
 	// Validate the anchors first (before creating the node, so a bad anchor does not leave an orphan intent).
@@ -1608,7 +1632,9 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"escalation_finding_id": map[string]any{"type": "integer", "description": "escalation intent only: standalone finding id from escalation_candidates"},
 			"escalation_hypothesis": str("escalation intent only: the concrete chain hypothesis to prove"),
 			"expected_impact":       str("escalation intent only: expected impact after the chain, e.g. account takeover / mass data / RCE"),
-			"hypothesis_id":         idp("optional: the upsert_hypothesis node id this direction belongs to. A direction whose hypothesis is CLOSED is refused unless both new_evidence and reopen_reason are given (which reopens it)."),
+			"hypothesis_id":         idp("optional: the hypotheses.id (from upsert_hypothesis/propose_hypothesis) this direction is a variant of. A direction whose hypothesis is CLOSED (refuted/blocked) is refused unless both new_evidence and reopen_reason are given (which reopens it)."),
+			"route_id":              intp("optional canonical_routes.id this intent exercises; combined with vuln_class it ties the intent to the hypothesis guard and the tested-classes backlog."),
+			"input_id":              intp("optional canonical_inputs.id this intent exercises; same guard/backlog linkage as route_id."),
 			"new_evidence":          str("optional: new fact/finding summary that invalidates a closed hypothesis' close_reason"),
 			"reopen_reason":         str("optional: why the closed hypothesis' close_reason no longer holds"),
 		}),
@@ -1941,13 +1967,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if !a.ForceNew {
 			if match, dup := t.fingerprintDuplicate(input); dup {
 				return jsonResult(map[string]any{
-					"finding_id":                0,
-					"duplicate_not_registered":  true,
-					"dedup_source":              "fingerprint",
-					"duplicate_of_finding_id":   match.FindingID,
+					"finding_id":                   0,
+					"duplicate_not_registered":     true,
+					"dedup_source":                 "fingerprint",
+					"duplicate_of_finding_id":      match.FindingID,
 					"duplicate_of_finding_node_id": match.NodeID,
-					"fingerprint":               match.Fingerprint,
-					"note":                      "An existing finding already covers this exact vulnerability class on this endpoint and parameter. Do not re-register it: strengthen the existing finding (update_finding_report / bind_finding_traffic) or escalate it with update_finding_escalation.",
+					"fingerprint":                  match.Fingerprint,
+					"note":                         "An existing finding already covers this exact vulnerability class on this endpoint and parameter. Do not re-register it: strengthen the existing finding (update_finding_report / bind_finding_traffic) or escalate it with update_finding_escalation.",
 				})
 			}
 		}

@@ -10,14 +10,17 @@ import (
 // path existed, tested_classes was a schema column no code ever wrote.
 func TestMarkInputsTestedForIntent(t *testing.T) {
 	d := openScratchDB(t, "_canonical_ledger_it")
-	task, err := d.CreateTask("ledger", "goal", nil, 0, 0)
+	// The goal names the test host: a scope-less task authorizes only hosts its
+	// own description/goal names (explicit-target fallback), and ingest refuses
+	// anything else.
+	task, err := d.CreateTask("ledger", "Test https://api.example.com/api", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID) }()
 
 	routeID, err := d.IngestCanonicalEndpoint(context.Background(), task.ID, nil,
-		"https://api.example.com/api/v3/145681539/products", "GET", "test", nil)
+		"https://api.example.com/api/v3/145681539/products", "GET", "test", []map[string]any{{"name": "id", "location": "query"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -58,7 +61,7 @@ func TestMarkInputsTestedForIntent(t *testing.T) {
 	if _, err := d.MarkInputsTestedForIntent(context.Background(), task.ID, intentID, "sqli"); err != nil {
 		t.Fatal(err)
 	}
-	var classes []string
+	var classes stringArray
 	if err := d.QueryRow(`SELECT tested_classes FROM canonical_inputs WHERE route_id=$1`, routeID).Scan(&classes); err != nil {
 		t.Fatal(err)
 	}

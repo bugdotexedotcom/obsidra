@@ -624,7 +624,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 9
+const toolSchemaRefreshVersion = 10
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {
@@ -652,7 +652,12 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	//     SeedTool is first-insert only, so schemas already seeded in old DBs would otherwise never get this new param.
 	//   - list_facts: switched to pagination, adding limit/before/q; a schema already seeded in old DBs would otherwise
 	//     show "no parameters" on the tool management page, and the model would not get these parameter descriptions.
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true}
+	//   - add_intent + upsert_hypothesis (v10): the hypothesis ledger moved onto the
+	//     hypotheses table; add_intent gained route_id/input_id for the coordinate-based
+	//     closed-hypothesis guard, and upsert_hypothesis gained vuln_class/route_id/
+	//     input_id/terminal_cause. Old seeded schemas would hide the parameters from the
+	//     model, leaving the guard with no inputs.
+	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "add_intent": true, "upsert_hypothesis": true}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
 			continue
