@@ -978,6 +978,34 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 	}
+	// chain_opportunities: deterministic Primitive x Consumer synthesizer pairing held
+	// capabilities, Low/Medium findings, JS mining hints, and capability gates against
+	// observed canonical routes to surface top-EV multi-hop High/Critical chains.
+	if t.ts != nil {
+		var synthRoutes []db.CanonicalRoute
+		var synthGates []db.CapabilityGateRow
+		if t.ts.DB() != nil && t.taskID > 0 {
+			synthRoutes, _, _, _ = t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 120)
+			synthGates, _ = t.ts.DB().ListCapabilityGates(context.Background(), t.taskID, 40)
+		}
+		heldCaps, reqCaps, _ := t.capabilityOverview()
+		hintNodes, _ := t.ts.ListByKind(db.KindHint, 60)
+		if opps := SynthesizeChainOpportunities(ChainSynthesisInput{
+			HeldCapabilities:     heldCaps,
+			RequiredCapabilities: reqCaps,
+			Findings:             vulnNodes,
+			Facts:                factNodes,
+			Hints:                hintNodes,
+			CapabilityGates:      synthGates,
+			Routes:               synthRoutes,
+		}, 8); len(opps) > 0 {
+			out["chain_opportunities"] = map[string]any{
+				"total": len(opps),
+				"items": opps,
+				"note":  "Top-EV 2-step chain opportunities synthesized from held capabilities, non-critical findings, JS hints, capability gates, and observed routes. Dispatch targeted chaining intents for the highest ev_score pairs.",
+			}
+		}
+	}
 	return out
 }
 func inheritedMap(m map[string]any, sourceTaskID int64) map[string]any {

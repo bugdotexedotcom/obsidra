@@ -129,15 +129,40 @@ func (t *ToolSet) recordCapability() actool.CoreTool {
 			if len(a.TrafficRefs) > 0 {
 				p["traffic_refs"] = a.TrafficRefs
 			}
-			id, err := t.ts.AddNode(db.KindFact, p, 0, "confirmed", "planner", pidList(a.AssetIDs))
+			author := "planner"
+			if t.ownerNode > 0 {
+				author = "worker"
+			}
+			id, err := t.ts.AddNode(db.KindFact, p, 0, "confirmed", author, pidList(a.AssetIDs))
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
+			}
+			if t.ownerNode > 0 {
+				_ = t.ts.Link(t.ownerNode, db.RelDerivedFrom, id)
 			}
 			for _, provID := range validProving {
 				_ = t.ts.Link(provID, db.RelDerivedFrom, id)
 			}
+			reopened := 0
+			if status == "held" && verified && t.ts.DB() != nil && t.taskID > 0 {
+				reopened, _ = t.ts.DB().ReopenEscalationsForNewCapability(t.taskID, fmt.Sprintf("%s %s %s", p["holder"], p["verb"], p["object"]), 3)
+			}
+			// Wake the planner immediately when a worker records a held/required capability
+			// so cross-worker chaining happens in the very next planning round.
+			if author == "worker" && (status == "held" || status == "required") {
+				msg := fmt.Sprintf("[capability %s #%d] %s %s %s", status, id, p["holder"], p["verb"], p["object"])
+				if reopened > 0 {
+					msg += fmt.Sprintf(" (reopened %d prior finding escalation(s))", reopened)
+				}
+				switch {
+				case t.notifyHint != nil:
+					t.notifyHint([]string{msg})
+				case t.notify != nil:
+					t.notify()
+				}
+			}
 			return jsonResult(map[string]any{
-				"id": id, "status": status, "verified": verified,
+				"id": id, "status": status, "verified": verified, "reopened_escalations": reopened,
 				"holder": p["holder"], "verb": p["verb"], "object": p["object"],
 			})
 		})

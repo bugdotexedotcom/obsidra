@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -90,6 +91,46 @@ func (d *DB) SetFindingEscalationStatus(findingID int64, status, result string) 
 	}
 	_, err := d.Exec(`UPDATE finding_escalations SET status=$2,result=$3,updated_at=now() WHERE finding_id=$1`, findingID, status, result)
 	return err
+}
+
+// ReopenEscalationsForNewCapability unlocks up to maxReopen non-critical findings on
+// taskID that were previously marked not_escalatable when a genuinely new verified
+// capability is acquired (breaking the one-shot not_escalatable lock so newly discovered
+// second primitives can chain onto earlier Low/Medium/High findings).
+func (d *DB) ReopenEscalationsForNewCapability(taskID int64, capabilitySummary string, maxReopen int) (int, error) {
+	if d == nil || taskID <= 0 || strings.TrimSpace(capabilitySummary) == "" {
+		return 0, nil
+	}
+	if maxReopen <= 0 || maxReopen > 5 {
+		maxReopen = 3
+	}
+	marker := "[new capability] " + strings.TrimSpace(capabilitySummary)
+	res, err := d.Exec(`
+UPDATE finding_escalations e
+SET status = $2,
+    hypothesis = CASE
+      WHEN e.hypothesis = '' THEN $3
+      WHEN position($3 in e.hypothesis) > 0 THEN e.hypothesis
+      ELSE e.hypothesis || E'\n' || $3
+    END,
+    result = 'Reopened for cross-primitive chaining after new verified capability was acquired.',
+    updated_at = now()
+WHERE e.finding_id IN (
+  SELECT fe.finding_id
+  FROM finding_escalations fe
+  JOIN findings f ON f.id = fe.finding_id
+  WHERE f.task_id = $1
+    AND fe.status = $4
+    AND LOWER(COALESCE(f.severity, '')) <> 'critical'
+    AND position($3 in COALESCE(fe.hypothesis, '')) = 0
+  ORDER BY fe.updated_at ASC
+  LIMIT $5
+)`, taskID, EscalationCandidateStatus, marker, EscalationNotEscalatable, maxReopen)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
 }
 
 func (d *DB) GetFindingEscalation(findingID int64) (*FindingEscalation, error) {
