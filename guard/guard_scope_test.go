@@ -14,6 +14,7 @@ import (
 // tooling hosts, loopback, and undeclared scopes stay permissive.
 func TestEgressScopeGate(t *testing.T) {
 	g := New()
+	g.SetScopeMode(ScopeModeBlock)
 	g.SetScopeCheck(func(taskID int64, host string) (bool, bool, error) {
 		if host == "in.example" || strings.HasSuffix(host, ".in.example") {
 			return true, true, nil
@@ -62,6 +63,7 @@ func strconvQuote(s string) string {
 // A placeholder single-label host ("https://api/...") must not block the call.
 func TestEgressScopeGateHelperReaders(t *testing.T) {
 	g := New()
+	g.SetScopeMode(ScopeModeBlock)
 	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) {
 		if host == "in.example" || strings.HasSuffix(host, ".in.example") {
 			return true, true, nil
@@ -102,6 +104,7 @@ func TestEgressScopeGateHelperReaders(t *testing.T) {
 // Bash command aimed at the in-scope host.
 func TestEgressScopeGateExemptsCollaboratorAndPayloadHosts(t *testing.T) {
 	g := New()
+	g.SetScopeMode(ScopeModeBlock)
 	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) {
 		if host == "target.example" || strings.HasSuffix(host, ".target.example") {
 			return true, true, nil
@@ -142,6 +145,7 @@ func TestEgressScopeGateExemptsCollaboratorAndPayloadHosts(t *testing.T) {
 // Task 2519 lost a worker turn to "grep.app is outside this task's declared scope".
 func TestEgressScopeGateExemptsCodeIntelSearch(t *testing.T) {
 	g := New()
+	g.SetScopeMode(ScopeModeBlock)
 	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) {
 		return host == "in.target.io", true, nil
 	})
@@ -169,6 +173,7 @@ func TestEgressScopeGateExemptsCodeIntelSearch(t *testing.T) {
 // www.google.com x3, apkpure.com, repo1.maven.org, vendor doc pages.
 func TestEgressScopeExemptsReconSources(t *testing.T) {
 	g := New()
+	g.SetScopeMode(ScopeModeBlock)
 	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) { return host == "in.target.io", true, nil })
 	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 1})
 	blocked := func(cmd string) bool {
@@ -211,6 +216,7 @@ func TestEgressScopeExtraExemptHosts(t *testing.T) {
 	SetExtraExemptHosts([]string{" .Intel.Corp-Intel.Net ", "vendor-docs.corp-intel.net"})
 	t.Cleanup(func() { SetExtraExemptHosts(nil) })
 	g := New()
+	g.SetScopeMode(ScopeModeBlock)
 	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) { return host == "in.target.io", true, nil })
 	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 1})
 	blocked := func(cmd string) bool {
@@ -226,5 +232,109 @@ func TestEgressScopeExtraExemptHosts(t *testing.T) {
 	}
 	if !blocked(`curl -s https://other.corp-intel.info/api`) {
 		t.Fatal("suffix exemption widened to an unrelated host")
+	}
+}
+
+// SSRF/RCE realism: a payload that NAMES a private/metadata address is data sent to
+// the in-scope target (the target performs the fetch — that is the whole point of the
+// test), while a command that actually CONNECTS to that address must stay refused.
+// Recorded blocks showed 169.254.169.254 x5 and 172.24.192.55 x10 — both classes mixed.
+func TestEgressScopeSeparatesPayloadFromDestination(t *testing.T) {
+	g := New()
+	g.SetScopeMode(ScopeModeBlock)
+	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) { return host == "in.target.io", true, nil })
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 1})
+	blocked := func(cmd string) bool {
+		ev := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":` + strconvQuote(cmd) + `}`)}
+		_, b := g.enforceScope(ctx, ev, cmd)
+		return b
+	}
+	payloads := []string{
+		`curl -s https://in.target.io/api/fetch -d '{"url":"http://169.254.169.254/latest/meta-data/"}'`,
+		`curl -s https://in.target.io/api/fetch --data-raw '{"url":"http://10.0.0.5/admin"}'`,
+		`curl -s https://in.target.io/api -H 'X-Forwarded-Host: internal.corp'`,
+		`curl -s "https://in.target.io/fetch?url=http://169.254.169.254/"`,
+		`curl -s https://in.target.io/ -A "http://127.0.0.1/"`,
+	}
+	for _, cmd := range payloads {
+		if blocked(cmd) {
+			t.Fatalf("payload to the in-scope target was blocked: %s", cmd)
+		}
+	}
+	destinations := []string{
+		`curl -s http://169.254.169.254/latest/meta-data/`,
+		`curl -s http://10.0.0.5/admin`,
+		`curl -s https://in.target.io/ --resolve in.target.io:443:169.254.169.254`,
+		`curl -s https://in.target.io/ --connect-to in.target.io:443:10.0.0.5:443`,
+	}
+	for _, cmd := range destinations {
+		if !blocked(cmd) {
+			t.Fatalf("direct egress to a private/metadata address was allowed: %s", cmd)
+		}
+	}
+	// Loopback stays text-exempt on purpose (workers need `-x http://127.0.0.1:8788`
+	// and the egress gateway); a loopback DESTINATION is refused by the recorder's
+	// netguard veto instead, which sees the parsed request URL, not the shell text.
+	if !blocked(`curl -s http://169.254.169.254/latest/meta-data/`) {
+		t.Fatal("metadata endpoint must stay blocked as a destination")
+	}
+}
+
+// The exact command refused on task 2518 (RDAP lookup for the target's ASN/prefixes)
+// must pass; the recon families cover new registries without a code change.
+func TestEgressScopeAllowsRdapFamily(t *testing.T) {
+	g := New()
+	g.SetScopeMode(ScopeModeBlock)
+	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) { return host == "x.ai", true, nil })
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 1})
+	blocked := func(cmd string) bool {
+		ev := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":` + strconvQuote(cmd) + `}`)}
+		_, b := g.enforceScope(ctx, ev, cmd)
+		return b
+	}
+	for _, cmd := range []string{
+		`curl -sS -m 8 "https://rdap.arin.net/registry/ip/104.18.18.80"`,
+		`curl -sS "https://rdap.org/ip/104.18.18.80"`,
+		`curl -sS "https://rdap.db.ripe.net/ip/104.18.18.80"`,
+		`curl -sS "https://whois.arin.net/rest/nets;q=104.18.18.80"`,
+		`curl -sS "https://dns.google/resolve?name=x.ai&type=TXT"`,
+		`curl -sS "https://cloudflare-dns.com/dns-query?name=x.ai"`,
+	} {
+		if blocked(cmd) {
+			t.Fatalf("RDAP/DNS recon command was blocked: %s", cmd)
+		}
+	}
+	// A target host that merely LOOKS like recon must not be exempted by accident.
+	if !blocked(`curl -s https://evil-rdap.attacker.test/`) {
+		t.Fatal("unrelated host was exempted by a family rule")
+	}
+}
+
+// Default policy: an out-of-scope destination is RECORDED, not refused. Hardcoded host
+// blocking was abandoned because it cannot enumerate recon services (rdap.arin.net,
+// grep.app, html.duckduckgo.com, cloudflare-dns.com all stalled runs) and is not a
+// security boundary — private/metadata destinations are refused at the network layer.
+func TestEgressScopeDefaultWarns(t *testing.T) {
+	g := New() // no SetScopeMode: warn is the default
+	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) { return host == "in.target.io", true, nil })
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 1})
+	ev := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":"curl -s https://random-intel-service.net/api"}`)}
+	if _, blocked := g.enforceScope(ctx, ev, "curl -s https://random-intel-service.net/api"); blocked {
+		t.Fatal("default mode blocked an out-of-scope host; it must warn and record instead")
+	}
+	// The touch is still visible to the operator through the audit trail.
+	found := false
+	for _, e := range g.Audit() {
+		if e.Action == "warn" && strings.Contains(e.Reason, "random-intel-service.net") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("out-of-scope touch was not recorded: %+v", g.Audit())
+	}
+	// Strict mode remains available and does refuse.
+	g.SetScopeMode(ScopeModeBlock)
+	if _, blocked := g.enforceScope(ctx, ev, "curl -s https://random-intel-service.net/api"); !blocked {
+		t.Fatal("strict mode did not block the out-of-scope host")
 	}
 }

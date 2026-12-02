@@ -30,12 +30,21 @@ const judgeWorkerLane = "judge"
 // conversations. Called once per applyLLM so a new LLM config always gets a fresh guard.
 // Chat agents share the task agents' transcript store, so the guard protects the
 // same control-plane roots (revealed account credentials, protected evidence).
+// egressScopeModeSetting selects the task egress policy: "warn" (default) records an
+// out-of-scope destination and lets the call proceed; "block" refuses it.
+const egressScopeModeSetting = "egress_scope_mode"
+
 func (s *Server) chatGuard() *guard.Guard {
 	g := guard.NewWithInterceptor(s.m.interceptor)
 	g.SetPathGuard(pathguard.Default(
 		filepath.Join(s.m.dir, "transcripts"),
 		filepath.Join(s.m.dir, "data", "protected"),
 	))
+	if s.m != nil && s.m.pg != nil {
+		if mode, ok, err := s.m.pg.GetSetting(egressScopeModeSetting); err == nil && ok {
+			g.SetScopeMode(mode)
+		}
+	}
 	return g
 }
 

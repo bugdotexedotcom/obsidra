@@ -11,6 +11,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log"
 	"net"
 	"regexp"
 	"strings"
@@ -45,6 +46,14 @@ type Guard struct {
 	// this package cannot import db or agent, the server wires it; nil disables the
 	// egress gate (bare guard, tests).
 	scopeCheck func(taskID int64, host string) (allowed, declared bool, err error)
+	// scopeMode is "warn" (default) or "block". HARDCODED HOST BLOCKING WAS THE WRONG
+	// MODEL: an allowlist cannot enumerate recon services (rdap.arin.net was refused
+	// minutes after a list update), and it was never a security boundary anyway (a raw
+	// socket bypasses a text scan). The only class that is never a legitimate target —
+	// loopback / private / link-local / CGNAT / cloud metadata — is refused at the
+	// network layer (recorder netguard + host firewall). Everything else is *recorded*
+	// and surfaced to the operator; strict blocking stays available as a setting.
+	scopeMode string
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -78,6 +87,23 @@ func (g *Guard) SetScopeCheck(fn func(taskID int64, host string) (allowed, decla
 	g.scopeCheck = fn
 }
 
+// ScopeModeWarn records an out-of-scope destination and lets the call proceed;
+// ScopeModeBlock refuses it. Warn is the default: the operator sees the audit trail
+// and the agent keeps working instead of burning turns on a hostname list.
+const (
+	ScopeModeWarn  = "warn"
+	ScopeModeBlock = "block"
+)
+
+// SetScopeMode selects warn (default) or block for out-of-scope destinations.
+func (g *Guard) SetScopeMode(mode string) {
+	if strings.EqualFold(strings.TrimSpace(mode), ScopeModeBlock) {
+		g.scopeMode = ScopeModeBlock
+		return
+	}
+	g.scopeMode = ScopeModeWarn
+}
+
 // DomainOfURL returns the lower-case host of a URL ("" when unparseable).
 func DomainOfURL(raw string) string {
 	if m := urlHostPattern.FindStringSubmatch(strings.ToLower(raw)); len(m) > 1 {
@@ -94,7 +120,18 @@ func egressHosts(toolName string, input json.RawMessage, cmd string) []string {
 	var urls []string
 	switch toolName {
 	case "Bash", "shell_open", "shell_send":
-		urls = egressURLPattern.FindAllString(cmd, -1)
+		urls = egressURLPattern.FindAllString(bashEgressText(cmd), -1)
+		// --resolve / --connect-to redirect the actual dial to an attacker-chosen
+		// address while the URL keeps an in-scope hostname: `curl https://in-scope/
+		// --resolve in-scope:443:169.254.169.254` reaches the metadata service. The
+		// redirected address is a destination, so it is scope-checked like one.
+		urls = append(urls, bashRedirectTargets(cmd)...)
+		// NOTE: bare address literals are deliberately NOT scanned here. An SSRF probe
+		// legitimately carries "http://169.254.169.254/" inside a URL parameter for the
+		// TARGET to fetch, and that string is indistinguishable from a raw-socket
+		// dial by text alone. Real egress is stopped at the recorder's netguard veto
+		// (any HTTP client) and by the container/host firewall (raw sockets); the text
+		// gate keeps doing what it can do reliably: scope checking named hosts.
 	case "WebFetch", "browser_session", "browser_navigate":
 		var in struct {
 			URL string `json:"url"`
@@ -191,6 +228,28 @@ func plausibleScopeHost(host string) bool {
 	return strings.Contains(host, ".")
 }
 
+// reconHostFamilies are PREFIX rules for whole classes of recon service, so a new
+// registry/WHOIS/DNS provider is covered without a code change. A literal allowlist
+// cannot work here: rdap.arin.net was refused on task 2518 minutes after the list was
+// extended, because every engagement introduces another intel provider. The rule is a
+// first-label prefix on the host (rdap. covers rdap.arin.net, rdap.org, rdap.db.ripe.net).
+var reconHostFamilies = []string{
+	// Protocol-specific first labels only: a product subdomain is never called
+	// "rdap." or "whois.", so these cannot silently exempt a target asset the way a
+	// broad "docs." / "developer." rule would (targets do publish docs.* hosts).
+	"rdap.", "whois.", "dns.", "doh.", "rdns.", "ptr.", "bgp.",
+}
+
+// matchesReconFamily reports whether host belongs to a recon-service family.
+func matchesReconFamily(host string) bool {
+	for _, prefix := range reconHostFamilies {
+		if strings.HasPrefix(host, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 // extraExemptHosts are operator-supplied recon exceptions (OBSIDRA_EGRESS_EXEMPT_HOSTS,
 // comma-separated). Curated in one place because the needs differ per engagement: a
 // researcher reading a private intel service or a vendor's own documentation portal
@@ -217,6 +276,9 @@ func egressExemptHost(host string) bool {
 		if host == suffix || strings.HasSuffix(host, "."+suffix) {
 			return true
 		}
+	}
+	if matchesReconFamily(host) {
+		return true
 	}
 	if host == "localhost" || host == "0.0.0.0" || host == "::1" || strings.HasPrefix(host, "127.") {
 		return true
@@ -261,6 +323,11 @@ func egressExemptHost(host string) bool {
 		"hackertarget.com", "viewdns.info", "dnsdumpster.com", "securitytrails.com",
 		"crt.sh", "certspotter.com", "whoisxmlapi.com", "domaintools.com",
 		// exposure / attack-surface intel
+		// RDAP / WHOIS registration data (rdap.arin.net x1 blocked on task 2518)
+		"rdap.arin.net", "rdap.org", "rdap.iana.org", "rdap.verisign.com", "rdap.markmonitor.com",
+		"whois.arin.net", "whois.iana.org", "whois.verisign-grs.com", "whois.ripe.net",
+		"rdap.db.ripe.net", "rdap.apnic.net", "rdap.lacnic.net", "rdap.afrinic.net",
+		"e7567.dsca.arin.net", "bgpview.io", "bgp.he.net", "ipinfo.io", "ip-api.com",
 		"leakix.net", "fofa.info", "quake.360.net", "fullhunt.io", "netlas.io",
 		"binaryedge.io", "criminalip.io", "onyphe.io", "hunter.io", "intelx.io",
 		"dehashed.com", "haveibeenpwned.com", "pastebin.com", "urlscan.io",
@@ -302,7 +369,15 @@ func (g *Guard) enforceScope(ctx context.Context, ev hook.Event, cmd string) (ho
 			return g.block(ev.ToolName, "egress scope check failed: "+err.Error(), cmd), true
 		}
 		if declared && !allowed {
-			return g.block(ev.ToolName, "egress scope gate: "+host+" is outside this task's declared scope; add it to the task scope (or if it is an essential first-party CDN/API dependency or self-provisioned sandbox tenant of an in-scope target, call declare_dependency_scope with concrete evidence first) or use an in-scope host", cmd), true
+			msg := "egress scope notice: " + host + " is outside this task's declared scope; it is being recorded as an out-of-scope touch. If it is an essential first-party CDN/API dependency or a self-provisioned sandbox tenant of an in-scope target, call declare_dependency_scope with concrete evidence so it is authorized."
+			if g.scopeMode == ScopeModeBlock {
+				return g.block(ev.ToolName, msg, cmd), true
+			}
+			// Warn mode: record it and continue. The scope ledger still shows every
+			// out-of-scope destination the run touched, which is what an operator needs;
+			// blocking on a hostname list only stalled hunters.
+			g.record(ev.ToolName, "warn", msg, cmd)
+			log.Printf("[egress] task %d out-of-scope host %s (warn mode)", taskID, host)
 		}
 	}
 	return hook.Result{}, false
@@ -532,5 +607,53 @@ func (g *Guard) Audit() []AuditEntry {
 	defer g.mu.Unlock()
 	out := make([]AuditEntry, len(g.audit))
 	copy(out, g.audit)
+	return out
+}
+
+// bashPayloadFlags take a VALUE that is data sent (or a header attached) TO the
+// target, not a destination of its own: curl does not dial a URL that appears in
+// -d/--data/-H/-F. Scanning those values blocked legitimate SSRF testing — a probe
+// like `curl https://target/fetch -d '{"url":"http://169.254.169.254/"}'` was refused
+// even though the only egress is the in-scope target and the target does the fetching.
+var bashPayloadFlags = []string{
+	"-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--data-ascii",
+	"--json", "--header", "-H", "--cookie", "-b", "--form", "-F", "--body",
+	"--upload-file", "-T", "--referer", "-e", "--user-agent", "-A", "--user", "-u",
+}
+
+// bashEgressText returns the part of a Bash command that can actually cause a
+// connection: the command with payload/header argument VALUES removed, plus the hosts
+// named by redirection flags (--resolve / --connect-to), which DO redirect the dial to
+// an attacker-chosen address (e.g. --resolve target.io:443:169.254.169.254).
+func bashEgressText(cmd string) string {
+	keep := cmd
+	for _, flag := range bashPayloadFlags {
+		re := regexp.MustCompile(regexp.QuoteMeta(flag) + `(?:=|\s+)("[^"]*"|'[^']*'|\S+)`)
+		keep = re.ReplaceAllString(keep, " ")
+	}
+	return keep
+}
+
+// bashRedirectTargets returns the addresses named by curl redirection flags as
+// pseudo-URLs, so the scope check sees them as destinations rather than payload.
+func bashRedirectTargets(cmd string) []string {
+	var out []string
+	for _, flag := range []string{"--resolve", "--connect-to"} {
+		re := regexp.MustCompile(regexp.QuoteMeta(flag) + `(?:=|\s+)("[^"]*"|'[^']*'|[^\s'"]+)`)
+		for _, m := range re.FindAllStringSubmatch(cmd, -1) {
+			spec := strings.Trim(m[1], `"'`)
+			parts := strings.Split(spec, ":")
+			if len(parts) < 3 {
+				continue
+			}
+			addr := parts[len(parts)-1]
+			if flag == "--connect-to" && len(parts) >= 4 {
+				addr = parts[2]
+			}
+			if addr = strings.TrimSpace(addr); addr != "" {
+				out = append(out, "http://"+addr)
+			}
+		}
+	}
 	return out
 }

@@ -951,12 +951,22 @@ func unixNanoOrZero(t *time.Time) int64 {
 // transcript store (revealed account credentials, persisted verbatim) and its
 // protected evidence subtree join the guard's protected set — both are platform
 // control-plane data, not target data, and the file tools must not open them.
-func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor, dataDir string, assets *pgdb.AssetStore) *Task {
+func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor, dataDir string, assets *pgdb.AssetStore, pg *pgdb.DB) *Task {
 	g := guard.NewWithInterceptor(ic)
 	g.SetPathGuard(pathguard.Default(
 		filepath.Join(dataDir, "transcripts"),
 		filepath.Join(dataDir, "data", "protected"),
 	))
+	// Scope policy: WARN by default (record every out-of-scope destination, do not stall
+	// the hunt), BLOCK only when the operator asks for it via the egress_scope_mode
+	// setting. Hardcoded host lists were abandoned: they cannot enumerate recon services
+	// and are not a security boundary — private/metadata destinations are refused at the
+	// network layer instead.
+	if pg != nil {
+		if mode, ok, err := pg.GetSetting(egressScopeModeSetting); err == nil && ok {
+			g.SetScopeMode(mode)
+		}
+	}
 	// The RoE scope gate lives here: a declared task scope is default-deny for URL
 	// egress from the shell/browser tools. Undeclared scope keeps the historical
 	// permissive model (the planner declares scope early in a run).
@@ -1048,7 +1058,7 @@ func (m *Manager) CreateTaskWithOptions(description, goal string, opts pgdb.Task
 	if err != nil {
 		return nil, err
 	}
-	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor, m.dir, m.assets)
+	t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor, m.dir, m.assets, m.pg)
 	m.mu.Lock()
 	m.tasks[t.ID] = t
 	m.active = t.ID
@@ -1247,7 +1257,7 @@ func (m *Manager) LoadExisting() []*Task {
 		if _, ok := m.tasks[id]; ok {
 			continue
 		}
-		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor, m.dir, m.assets)
+		t := taskFromPG(pt, m.pg.Exploration(pt.ExplorationID), m.interceptor, m.dir, m.assets, m.pg)
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 		seedPolicyConstraintsForTask(t) // description-only program rules reach reloaded hunts
