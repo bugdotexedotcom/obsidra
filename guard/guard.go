@@ -191,9 +191,33 @@ func plausibleScopeHost(host string) bool {
 	return strings.Contains(host, ".")
 }
 
+// extraExemptHosts are operator-supplied recon exceptions (OBSIDRA_EGRESS_EXEMPT_HOSTS,
+// comma-separated). Curated in one place because the needs differ per engagement: a
+// researcher reading a private intel service or a vendor's own documentation portal
+// should not have to patch the binary. Suffix-matched exactly like the built-ins.
+var extraExemptHosts []string
+
+// SetExtraExemptHosts installs operator-configured recon exemptions (suffix match,
+// lower-case, leading dots stripped). Called once at startup from the environment.
+func SetExtraExemptHosts(hosts []string) {
+	out := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		h = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(h), ".")))
+		if h != "" {
+			out = append(out, h)
+		}
+	}
+	extraExemptHosts = out
+}
+
 // egressExemptHost lists hosts that are never target traffic: loopback/infra and the
 // public tooling endpoints a worker legitimately installs from or reads docs from.
 func egressExemptHost(host string) bool {
+	for _, suffix := range extraExemptHosts {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
+	}
 	if host == "localhost" || host == "0.0.0.0" || host == "::1" || strings.HasPrefix(host, "127.") {
 		return true
 	}
@@ -217,11 +241,34 @@ func egressExemptHost(host string) bool {
 		"urlscan.io", "otx.alienvault.com", "securitytrails.com", "shodan.io",
 		"censys.io", "virustotal.com", "haveibeenpwned.com", "hackerone.com",
 		"bugcrowd.com", "intigriti.com", "yeswehack.com",
-		// public code/intel search: a recon run legitimately greps these for leaked
-		// endpoints, keys and config. They are reference services, never target traffic
-		// (blocking them just burns a worker turn: task 2519 lost one to grep.app).
-		"grep.app", "sourcegraph.com", "searchcode.com", "publicwww.com",
-		"builtwith.com", "wappalyzer.com", "codeberg.org", "gitlab.io",
+		// ---- recon & OSINT reference services ----
+		// A hunter reads these to learn about the target; none of them IS the target, so
+		// gating them only burns worker turns (measured: grep.app x9, html.duckduckgo.com
+		// x9, cloudflare-dns.com x7, www.google.com x3, apkpure.com, repo1.maven.org,
+		// vendor docs pages). Target scope stays strict — these are read-only lookups.
+		// Code & source search
+		"grep.app", "sourcegraph.com", "searchcode.com", "publicwww.com", "codeberg.org",
+		"gitlab.io", "gist.github.com", "ghcr.io", "quay.io", "gcr.io",
+		// package/artifact registries (installing analysis tooling, fetching the app)
+		"repo1.maven.org", "repo.maven.apache.org", "nuget.org", "packagist.org",
+		"pkg.go.dev", "apkpure.com", "apkmirror.com", "apkcombo.com", "f-droid.org",
+		"deb.debian.org", "archive.ubuntu.com", "security.ubuntu.com", "dl.google.com",
+		// search engines & dorking
+		"duckduckgo.com", "google.com", "bing.com", "mojeek.com", "search.brave.com",
+		"startpage.com", "yandex.com", "ecosia.org", "searx.be",
+		// DNS / DoH / domain intel
+		"cloudflare-dns.com", "dns.google", "nextdns.io", "quad9.net", "opendns.com",
+		"hackertarget.com", "viewdns.info", "dnsdumpster.com", "securitytrails.com",
+		"crt.sh", "certspotter.com", "whoisxmlapi.com", "domaintools.com",
+		// exposure / attack-surface intel
+		"leakix.net", "fofa.info", "quake.360.net", "fullhunt.io", "netlas.io",
+		"binaryedge.io", "criminalip.io", "onyphe.io", "hunter.io", "intelx.io",
+		"dehashed.com", "haveibeenpwned.com", "pastebin.com", "urlscan.io",
+		"otx.alienvault.com", "virustotal.com", "shodan.io", "censys.io", "greynoise.io",
+		// web archives / page capture / request echo (SOCKS5-friendly, no target traffic)
+		"web.archive.org", "archive.ph", "r.jina.ai", "jina.ai", "commoncrawl.org",
+		"httpbin.org", "allorigins.win", "api.codetabs.com", "corsproxy.io",
+		"wappalyzer.com", "builtwith.com", "similarweb.com", "crunchbase.com",
 		// out-of-band collaborator transports: these are callback listeners the worker
 		// embeds in payloads, never target endpoints. Without the exemption the raw-text
 		// URL scan blocks the very SSRF/CORS/jku probes that prove out-of-band bugs.

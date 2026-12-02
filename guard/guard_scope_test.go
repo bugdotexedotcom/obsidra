@@ -163,3 +163,68 @@ func TestEgressScopeGateExemptsCodeIntelSearch(t *testing.T) {
 		t.Fatal("unrelated host should still be blocked")
 	}
 }
+
+// Recon sources a hunter legitimately reads must not consume scope-gate turns.
+// Measured bounds this: grep.app x9, html.duckduckgo.com x9, cloudflare-dns.com x7,
+// www.google.com x3, apkpure.com, repo1.maven.org, vendor doc pages.
+func TestEgressScopeExemptsReconSources(t *testing.T) {
+	g := New()
+	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) { return host == "in.target.io", true, nil })
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 1})
+	blocked := func(cmd string) bool {
+		ev := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":` + strconvQuote(cmd) + `}`)}
+		_, b := g.enforceScope(ctx, ev, cmd)
+		return b
+	}
+	allowed := []string{
+		"https://grep.app/api/search?q=target",
+		"https://html.duckduckgo.com/html/?q=site%3Atarget.io",
+		"https://www.google.com/search?q=target.io",
+		"https://cloudflare-dns.com/dns-query?name=target.io",
+		"https://crt.sh/?q=%25.target.io",
+		"https://api.hackertarget.com/hostsearch/?q=target.io",
+		"https://fofa.info/api/v1/search/all",
+		"https://leakix.net/search?scope=leak&q=target",
+		"https://www.apkpure.com/grok-bot/ai.x.grok.bot",
+		"https://repo1.maven.org/maven2/",
+		"https://httpbin.org/get",
+		"https://web.archive.org/cdx/search/cdx?url=target.io",
+	}
+	for _, u := range allowed {
+		if blocked(`curl -s "` + u + `"`) {
+			t.Fatalf("recon source blocked: %s", u)
+		}
+	}
+	if blocked(`curl -s https://in.target.io/api`) {
+		t.Fatal("in-scope target must stay allowed")
+	}
+	// The point of the gate survives: an unrelated host is still refused.
+	if !blocked(`curl -s https://totally-unrelated-host.test/`) {
+		t.Fatal("unrelated host was not blocked")
+	}
+}
+
+// An operator can add their own recon/intel hosts without patching the binary.
+func TestEgressScopeExtraExemptHosts(t *testing.T) {
+	// .example / .test TLDs have their own built-in exemption, so use a real-looking
+	// domain to prove the operator list itself is what matched.
+	SetExtraExemptHosts([]string{" .Intel.Corp-Intel.Net ", "vendor-docs.corp-intel.net"})
+	t.Cleanup(func() { SetExtraExemptHosts(nil) })
+	g := New()
+	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) { return host == "in.target.io", true, nil })
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 1})
+	blocked := func(cmd string) bool {
+		ev := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":` + strconvQuote(cmd) + `}`)}
+		_, b := g.enforceScope(ctx, ev, cmd)
+		return b
+	}
+	if blocked(`curl -s https://intel.corp-intel.net/api`) {
+		t.Fatal("operator-configured exemption was ignored")
+	}
+	if blocked(`curl -s https://docs.vendor-docs.corp-intel.net/page`) {
+		t.Fatal("operator-configured suffix exemption was ignored")
+	}
+	if !blocked(`curl -s https://other.corp-intel.info/api`) {
+		t.Fatal("suffix exemption widened to an unrelated host")
+	}
+}

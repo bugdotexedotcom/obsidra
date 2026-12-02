@@ -20,6 +20,7 @@ import (
 
 	"obsidra/agent"
 	"obsidra/config"
+	"obsidra/guard"
 	"obsidra/server"
 )
 
@@ -66,6 +67,13 @@ func run() int {
 		seedScopeGoals     = flag.Int64("seed-scope-goals", 0, "seed structured goals from the task's imported program scope, then exit")
 	)
 	flag.Parse()
+
+	// Operator-configured recon exemptions: hosts a hunter reads but that are never the
+	// target (private intel services, a vendor docs portal). Comma-separated, suffix
+	// matched; the built-in recon list stays the default.
+	if raw := strings.TrimSpace(os.Getenv("OBSIDRA_EGRESS_EXEMPT_HOSTS")); raw != "" {
+		guard.SetExtraExemptHosts(strings.Split(raw, ","))
+	}
 
 	// hand the build version to the server package so GET /api/health can report it
 	// to the frontend top bar.
