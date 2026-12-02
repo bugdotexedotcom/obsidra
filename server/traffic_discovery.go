@@ -359,8 +359,16 @@ func (s *Server) extractCapabilityGatesAndPrincipals(ctx context.Context, since 
 	if len(scopes) == 0 {
 		return 0, 0
 	}
+	// Provenance is a property of the TARGET, not of task time: "this host demands
+	// registrar_only" and "this account already existed" are true whenever they were
+	// observed. A task scoped to a host inherits ALL of that host's captured gates
+	// and oracle-proven principals in the 24h window, regardless of when the traffic
+	// was recorded relative to the task's creation (Tarnblisset's gates predate the
+	// verification task entirely). Both tables are UNIQUE-deduped, so the full-window
+	// rescan every cycle is idempotent.
+	earliest := time.Now().Add(-24 * time.Hour)
 
-	if gs, err := tr.CapturedCapabilityGates(ctx, since, 5000); err == nil {
+	if gs, err := tr.CapturedCapabilityGates(ctx, earliest, 5000); err == nil {
 		for _, g := range gs {
 			for _, taskID := range captureCandidateTasks(traffic.CapturedEndpoint{Host: g.Host}, scopes) {
 				if err := s.m.pg.RecordCapabilityGate(ctx, db.CapabilityGateRow{
@@ -397,7 +405,7 @@ func (s *Server) extractCapabilityGatesAndPrincipals(ctx context.Context, since 
 		}
 	}
 
-	if ps, err := tr.CapturedSeededPrincipals(ctx, since, 5000); err == nil {
+	if ps, err := tr.CapturedSeededPrincipals(ctx, earliest, 5000); err == nil {
 		for _, p := range ps {
 			for _, taskID := range captureCandidateTasks(traffic.CapturedEndpoint{Host: p.Host}, scopes) {
 				// The Tarnblisset finding-1860 filter: an oracle hit on an identifier this

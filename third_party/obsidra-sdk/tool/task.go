@@ -175,7 +175,7 @@ func withEnv(extra []string) []string {
 			drop[k] = true
 		}
 	}
-	base := stripSensitiveEnv(os.Environ())
+	base := allowlistedEnv(stripSensitiveEnv(os.Environ()))
 	out := make([]string, 0, len(base)+len(nonInteractiveEnv)+len(extra))
 	for _, kv := range base {
 		if k := envKey(kv); k != "" && drop[k] {
@@ -190,6 +190,47 @@ func withEnv(extra []string) []string {
 		out = append(out, kv)
 	}
 	return append(out, extra...)
+}
+
+
+// executorEnvNames is the allowlist of variables an agent shell inherits.
+//
+// The deny list above is a fallback, not the boundary: a target-triggered code
+// execution does not need a variable NAMED like a credential to be useful, and a
+// credential under an unexpected name (GEMINI_KEY, MASTER_KEY, a vendor LICENSE)
+// matches none of its patterns. The boundary is this allowlist — nothing outside
+// it crosses, whatever its name. That is the same conclusion the ArtexPot research
+// reached from the other side: an unisolated agent that pulls target artifacts has
+// already lost the shell, so the environment it can read must be boring.
+//
+// A host that needs another variable for a specific command passes it in Env
+// (ToolContext.Env), which is applied after this filter and wins.
+var executorEnvNames = map[string]bool{
+	"PATH": true, "HOME": true, "USER": true, "LOGNAME": true, "SHELL": true,
+	"XDG_CACHE_HOME": true, "XDG_CONFIG_HOME": true, "TMPDIR": true,
+	"LANG": true, "LANGUAGE": true, "TERM": true, "TZ": true, "COLUMNS": true, "LINES": true,
+	"LC_ALL": true, "LC_CTYPE": true, "LC_NUMERIC": true, "LC_TIME": true, "LC_COLLATE": true,
+	"LC_MONETARY": true, "LC_MESSAGES": true, "LC_PAPER": true, "LC_NAME": true, "LC_ADDRESS": true,
+	"LC_TELEPHONE": true, "LC_MEASUREMENT": true, "LC_IDENTIFICATION": true,
+	"HTTP_PROXY": true, "HTTPS_PROXY": true, "http_proxy": true, "https_proxy": true,
+	"ALL_PROXY": true, "all_proxy": true, "NO_PROXY": true, "no_proxy": true,
+	"NODE_USE_ENV_PROXY": true, "NODE_EXTRA_CA_CERTS": true,
+	"SSL_CERT_FILE": true, "SSL_CERT_DIR": true, "CURL_CA_BUNDLE": true,
+	"REQUESTS_CA_BUNDLE": true, "GIT_SSL_CAINFO": true,
+	"PLAYWRIGHT_BROWSERS_PATH": true,
+	// Mobile device automation reaches the host adb server through this socket.
+	"ADB_SERVER_SOCKET": true,
+}
+
+// allowlistedEnv keeps only the names in executorEnvNames, in their original order.
+func allowlistedEnv(base []string) []string {
+	out := make([]string, 0, len(base))
+	for _, kv := range base {
+		if k := envKey(kv); k != "" && executorEnvNames[k] {
+			out = append(out, kv)
+		}
+	}
+	return out
 }
 
 // stripSensitiveEnv removes the server's own configuration and credentials from an

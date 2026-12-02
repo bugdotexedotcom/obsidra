@@ -401,7 +401,14 @@ func TestBashEnvironmentDoesNotLeakPlatformConfig(t *testing.T) {
 	if !strings.Contains(joined, "HTTP_PROXY=http://127.0.0.1:8788") {
 		t.Fatalf("host-provided proxy missing:\n%s", joined)
 	}
-	if !strings.Contains(joined, "PATH=") || !strings.Contains(joined, "GPG_KEY=") {
-		t.Fatal("ordinary environment was stripped")
+	if !strings.Contains(joined, "PATH=") || !strings.Contains(joined, "HOME=") {
+		t.Fatal("allowlisted ordinary environment was stripped")
+	}
+	// The boundary is the allowlist, not a list of forbidden names: a variable the
+	// allowlist does not name does not cross, even when it looks harmless (GPG_KEY is
+	// the python image's PUBLIC build key). A credential under a name no deny list
+	// recognises therefore cannot reach the shell either — see executorEnvNames.
+	if strings.Contains(joined, "GPG_KEY=") {
+		t.Fatal("a non-allowlisted variable crossed into the agent shell")
 	}
 }
