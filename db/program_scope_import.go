@@ -170,15 +170,14 @@ WHERE NOT EXISTS (
 			continue
 		}
 		if !a.eligible {
-			// Open-scope programs would otherwise authorize the whole company; record
-			// the program's explicit exclusions so a later reachability gate subtracts them.
-			if openScope {
-				if _, err := tx.Exec(`INSERT INTO task_scope_exclusion (task_id, domain, reason, source)
+			// Always record explicit program exclusions (not just for open-scope
+			// programs): a wildcard rule like *.cursor.sh + excluded host
+			// authenticator.cursor.sh would otherwise allow the excluded host!
+			if _, err := tx.Exec(`INSERT INTO task_scope_exclusion (task_id, domain, reason, source)
 SELECT $1,$2,$3,'program'
 WHERE NOT EXISTS (SELECT 1 FROM task_scope_exclusion WHERE task_id=$1 AND domain=$2)`,
-					taskID, domain, fmt.Sprintf("program exclusion %s", a.identifier)); err != nil {
-					return 0, err
-				}
+				taskID, domain, fmt.Sprintf("program exclusion %s", a.identifier)); err != nil {
+				return 0, err
 			}
 			continue
 		}

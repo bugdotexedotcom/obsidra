@@ -69,3 +69,33 @@ func TestMarkInputsTestedForIntent(t *testing.T) {
 		t.Fatalf("tested_classes = %v, want [idor sqli]", classes)
 	}
 }
+
+func TestScoreWildcardHostRanksStagingAndUntestedAuthHosts(t *testing.T) {
+	flagship := WildcardHostScore{
+		Authority:      "www.target.com",
+		TotalRoutes:    12,
+		AuthRoutes:     0,
+		TotalInputs:    2,
+		UntestedInputs: 1,
+		ObjectIDInputs: 0,
+	}
+	stagingAPI := WildcardHostScore{
+		Authority:      "staging-admin-api.target.com",
+		TotalRoutes:    8,
+		AuthRoutes:     5,
+		TotalInputs:    14,
+		UntestedInputs: 10,
+		ObjectIDInputs: 4,
+	}
+	ScoreWildcardHost(&flagship)
+	ScoreWildcardHost(&stagingAPI)
+	if stagingAPI.Score <= flagship.Score {
+		t.Fatalf("expected staging-admin-api (%d) > www (%d)", stagingAPI.Score, flagship.Score)
+	}
+	if len(stagingAPI.NoveltyTags) < 3 {
+		t.Fatalf("expected novelty tags [staging admin api], got %v", stagingAPI.NoveltyTags)
+	}
+	if len(flagship.NoveltyTags) != 0 {
+		t.Fatalf("expected no novelty tags for www.target.com, got %v", flagship.NoveltyTags)
+	}
+}

@@ -2,7 +2,9 @@ package traffic
 
 import (
 	"net"
+	"net/http"
 	"testing"
+	"time"
 )
 
 func TestValidateProxyURL(t *testing.T) {
@@ -116,5 +118,44 @@ func TestUpstreamProxyFailoverAndAutoRecovery(t *testing.T) {
 	tr.invalidateUpstreamHealth()
 	if got := tr.healthyUpstream(); got == nil || got.Host != addr {
 		t.Fatalf("healthyUpstream after recovery = %v, want %s", got, addr)
+	}
+}
+
+func TestHostPolicyHeadersAndRateLimit(t *testing.T) {
+	tr := &Traffic{} // global hostRPS = 0 (unlimited)
+	tr.SetHostPolicy("*.youniqx.com", HostTrafficPolicy{
+		MaxRPS: 20, // 50ms per token after burst=1
+		Burst:  1,
+		RequiredHeaders: map[string]string{
+			"X-HackerOne": "bugdotexe",
+			"User-Agent":  "HackerOne/bugdotexe",
+		},
+	})
+
+	req, _ := http.NewRequest(http.MethodGet, "https://wallet-backend-sandbox.apps.sandbox.nwb.youniqx.com/v1/me", nil)
+	req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/126.0")
+	tr.applyHostPolicyHeaders(req.URL.Hostname(), req)
+
+	if got := req.Header.Get("X-HackerOne"); got != "bugdotexe" {
+		t.Fatalf("X-HackerOne = %q, want bugdotexe", got)
+	}
+	if got := req.Header.Get("User-Agent"); got != "HackerOne/bugdotexe" {
+		t.Fatalf("User-Agent = %q, want HackerOne/bugdotexe", got)
+	}
+
+	// Unrelated host must NOT receive the program's headers.
+	other, _ := http.NewRequest(http.MethodGet, "https://unrelated.example.org/", nil)
+	tr.applyHostPolicyHeaders(other.URL.Hostname(), other)
+	if got := other.Header.Get("X-HackerOne"); got != "" {
+		t.Fatalf("unrelated host leaked X-HackerOne=%q", got)
+	}
+
+	// Per-host RPS must pace even when global hostRPS is 0.
+	start := time.Now()
+	tr.waitHost("wallet-backend-sandbox.apps.sandbox.nwb.youniqx.com")
+	tr.waitHost("wallet-backend-sandbox.apps.sandbox.nwb.youniqx.com")
+	elapsed := time.Since(start)
+	if elapsed < 35*time.Millisecond {
+		t.Fatalf("expected >=35ms pacing for 20 rps with burst 1, got %v", elapsed)
 	}
 }

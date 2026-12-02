@@ -993,6 +993,57 @@ func (s *AssetStore) TaskDeclaresScope(taskID int64) (bool, error) {
 	return n > 0, nil
 }
 
+// AddScopeExclusion records an explicit out-of-scope domain for a task idempotently.
+func (s *AssetStore) AddScopeExclusion(taskID int64, domain, reason, source string) error {
+	if s == nil || taskID <= 0 {
+		return nil
+	}
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	if d == "" {
+		return nil
+	}
+	if source == "" {
+		source = "policy"
+	}
+	_, err := s.db.Exec(`INSERT INTO task_scope_exclusion (task_id, domain, reason, source)
+SELECT $1, $2, $3, $4
+WHERE NOT EXISTS (SELECT 1 FROM task_scope_exclusion WHERE task_id=$1 AND LOWER(domain)=$2)`,
+		taskID, d, reason, source)
+	return err
+}
+
+// TaskExcludesHost reports whether host matches an explicit out-of-scope exclusion row
+// in task_scope_exclusion for this task. Unlike general warn-mode scope notices, an
+// explicit exclusion MUST always be hard-blocked.
+func (s *AssetStore) TaskExcludesHost(taskID int64, host string) (bool, string, error) {
+	if s == nil || taskID <= 0 {
+		return false, "", nil
+	}
+	trimmed := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if trimmed == "" {
+		return false, "", nil
+	}
+	rows, err := s.db.Query(`SELECT COALESCE(domain,''), COALESCE(reason,'') FROM task_scope_exclusion WHERE task_id=$1`, taskID)
+	if err != nil {
+		return false, "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ex, reason string
+		if err := rows.Scan(&ex, &reason); err != nil {
+			return false, "", err
+		}
+		ex = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(ex), "."))
+		if ex != "" && (trimmed == ex || strings.HasSuffix(trimmed, "."+ex)) {
+			if reason == "" {
+				reason = "explicitly excluded out-of-scope asset (" + ex + ")"
+			}
+			return true, reason, nil
+		}
+	}
+	return false, "", rows.Err()
+}
+
 // domainFromAsset derives the host a scope row would carry for an ingested asset.
 func domainFromAsset(assetType, domain, rawURL string) string {
 	switch assetType {

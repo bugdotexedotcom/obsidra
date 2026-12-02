@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"strings"
 )
 
 // Findings and sink citations are the only public evidence a scan emits.
@@ -24,32 +25,49 @@ type secretPattern struct {
 // is skipped wherever its value overlaps a value already attributed, so one
 // token is never reported under two kinds.
 var secretPatterns = []secretPattern{
-	{"aws_access_key_id", regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
+	{"aws_access_key_id", regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`)},
 	{"github_token", regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{36,255}\b`)},
 	{"google_api_key", regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`)},
 	{"slack_token", regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,250}\b`)},
 	{"sendgrid_key", regexp.MustCompile(`\bSG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{16,}\b`)},
-	{"stripe_secret_key", regexp.MustCompile(`\b[sr]k_live_[0-9a-zA-Z]{16,}\b`)},
+	{"stripe_secret_key", regexp.MustCompile(`\b(?:[sr]k_live_|whsec_)[0-9a-zA-Z]{16,}\b`)},
+	{"openai_api_key", regexp.MustCompile(`\bsk-(?:proj|svcacct|live)-[0-9A-Za-z_-]{20,200}\b`)},
+	{"anthropic_api_key", regexp.MustCompile(`\bsk-ant-[0-9A-Za-z_-]{20,200}\b`)},
+	{"supabase_token", regexp.MustCompile(`\bsbp_[0-9a-fA-F]{32,64}\b`)},
+	{"mailgun_key", regexp.MustCompile(`\bkey-[0-9a-f]{32}\b`)},
 	{"jwt", regexp.MustCompile(`\beyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\b`)},
 	{"private_key", regexp.MustCompile(`-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----`)},
-	{"assigned_secret", regexp.MustCompile(`(?i)\b(?:api[_-]?key|apikey|secret|token|password|passwd)\b\s*[:=]\s*["']([^"'\s]{16,256})["']`)},
+	{"basic_auth_url", regexp.MustCompile(`https?://[A-Za-z0-9._-]{2,40}:[^@\s"'/]{4,80}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)},
+	{"assigned_secret", regexp.MustCompile(`(?i)\b(?:api[_-]?key|apikey|secret|token|password|passwd|client_secret|signing_key)\b\s*[:=]\s*["']([^"'\s]{16,256})["']`)},
 }
 
 type sinkPattern struct {
-	kind string
-	re   *regexp.Regexp
+	kind    string
+	re      *regexp.Regexp
+	capture bool // true for non-secret attack-surface leads (GraphQL ops, gRPC methods, cloud buckets)
 }
 
 var sinkPatterns = []sinkPattern{
-	{"eval", regexp.MustCompile(`\beval\s*\(`)},
-	{"new Function", regexp.MustCompile(`\bnew\s+Function\s*\(`)},
-	{"setTimeout-string", regexp.MustCompile("\\bsetTimeout\\s*\\(\\s*[\"'`]")},
-	{"setInterval-string", regexp.MustCompile("\\bsetInterval\\s*\\(\\s*[\"'`]")},
-	{"innerHTML", regexp.MustCompile(`\.innerHTML\s*=`)},
-	{"insertAdjacentHTML", regexp.MustCompile(`\.insertAdjacentHTML\s*\(`)},
-	{"document.write", regexp.MustCompile(`\bdocument\.write(?:ln)?\s*\(`)},
-	{"dangerouslySetInnerHTML", regexp.MustCompile(`\bdangerouslySetInnerHTML\s*[:=]`)},
-	{"postMessage-wildcard", regexp.MustCompile(`\bpostMessage\s*\([^)]{0,200}?["']\*["']\s*[,)]`)},
+	// Classic DOM XSS & code-execution sinks
+	{kind: "eval", re: regexp.MustCompile(`\beval\s*\(`)},
+	{kind: "new Function", re: regexp.MustCompile(`\bnew\s+Function\s*\(`)},
+	{kind: "setTimeout-string", re: regexp.MustCompile("\\bsetTimeout\\s*\\(\\s*[\"'`]")},
+	{kind: "setInterval-string", re: regexp.MustCompile("\\bsetInterval\\s*\\(\\s*[\"'`]")},
+	{kind: "innerHTML", re: regexp.MustCompile(`\.innerHTML\s*=`)},
+	{kind: "insertAdjacentHTML", re: regexp.MustCompile(`\.insertAdjacentHTML\s*\(`)},
+	{kind: "document.write", re: regexp.MustCompile(`\bdocument\.write(?:ln)?\s*\(`)},
+	{kind: "dangerouslySetInnerHTML", re: regexp.MustCompile(`\bdangerouslySetInnerHTML\s*[:=]`)},
+
+	// Cross-origin postMessage receivers & wildcard senders (high-payout DOM-XSS / token theft)
+	{kind: "postMessage-wildcard", re: regexp.MustCompile(`\bpostMessage\s*\([^)]{0,200}?["']\*["']\s*[,)]`)},
+	{kind: "postMessage-listener", re: regexp.MustCompile(`(?:addEventListener\s*\(\s*["']message["']|\.onmessage\s*=)`)},
+
+	// Modern API mining leads (GraphQL operations, gRPC/Connect services, Cloud storage buckets, client auth gates)
+	{kind: "graphql-operation", re: regexp.MustCompile(`\b(?:mutation|query|subscription)\s+([A-Z][A-Za-z0-9_]{2,64})\s*[({]`), capture: true},
+	{kind: "grpc-service", re: regexp.MustCompile(`\btypeName\s*:\s*["']([a-zA-Z0-9_.-]{4,100})["']`), capture: true},
+	{kind: "cloud-storage", re: regexp.MustCompile(`(?:https?://[a-zA-Z0-9.-]+\.(?:s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com|blob\.core\.windows\.net|firebaseio\.com|r2\.dev|supabase\.co)|https?://storage\.googleapis\.com/[A-Za-z0-9._-]+|s3://[a-z0-9][a-z0-9.-]{2,62})`), capture: true},
+	{kind: "client-auth-gate", re: regexp.MustCompile(`\b(?:isAdmin|isSuperAdmin|isStaff|isInternal|hasAdminRole|enableAdmin|canImpersonate|bypassAuth)\b`), capture: true},
+	{kind: "env-public-config", re: regexp.MustCompile(`\b(?:NEXT_PUBLIC|VITE|REACT_APP)_[A-Z0-9_]{3,60}\b`), capture: true},
 }
 
 type scanOutput struct {
@@ -111,7 +129,22 @@ func scanSecretsAndSinks(body []byte, sourceFile string) scanOutput {
 	for _, pattern := range sinkPatterns {
 		for _, location := range pattern.re.FindAllSubmatchIndex(body, -1) {
 			snippet := string(body[location[0]:location[1]])
-			fingerprint := secretFingerprint(pattern.kind, snippet)
+			label := ""
+			if pattern.capture {
+				if len(location) >= 4 && location[2] >= 0 {
+					label = strings.TrimSpace(string(body[location[2]:location[3]]))
+				} else {
+					label = strings.TrimSpace(snippet)
+				}
+				if len(label) > 120 {
+					label = label[:120]
+				}
+			}
+			keyMaterial := snippet
+			if label != "" {
+				keyMaterial = label
+			}
+			fingerprint := secretFingerprint(pattern.kind, keyMaterial)
 			if seenSinks[fingerprint] {
 				continue
 			}
@@ -124,12 +157,16 @@ func scanSecretsAndSinks(body []byte, sourceFile string) scanOutput {
 				}
 				continue
 			}
-			out.sinks = append(out.sinks, map[string]any{
+			entry := map[string]any{
 				"kind":        pattern.kind,
 				"file":        sourceFile,
 				"line":        lineForOffset(body, location[0]),
 				"fingerprint": fingerprint,
-			})
+			}
+			if label != "" {
+				entry["label"] = label
+			}
+			out.sinks = append(out.sinks, entry)
 		}
 	}
 	return out

@@ -127,6 +127,33 @@ func Analyze(file File, body []byte, opts Options) (result Result, err error) {
 				extraction.candidates = append(extraction.candidates, c)
 			}
 		}
+		// Also mine recovered unminified source-map content for secrets, postMessage
+		// listeners, GraphQL mutations, gRPC services, and cloud storage buckets.
+		smScan := scanSecretsAndSinks(sourceMap.content, file.URL+" [sourcemap]")
+		seenSec := make(map[string]bool, len(scan.secrets))
+		for _, s := range scan.secrets {
+			if fp, ok := s["fingerprint"].(string); ok {
+				seenSec[fp] = true
+			}
+		}
+		for _, s := range smScan.secrets {
+			if fp, ok := s["fingerprint"].(string); ok && !seenSec[fp] {
+				seenSec[fp] = true
+				scan.secrets = append(scan.secrets, s)
+			}
+		}
+		seenSink := make(map[string]bool, len(scan.sinks))
+		for _, sk := range scan.sinks {
+			if fp, ok := sk["fingerprint"].(string); ok {
+				seenSink[fp] = true
+			}
+		}
+		for _, sk := range smScan.sinks {
+			if fp, ok := sk["fingerprint"].(string); ok && !seenSink[fp] {
+				seenSink[fp] = true
+				scan.sinks = append(scan.sinks, sk)
+			}
+		}
 	}
 
 	status := db.JSStatusAnalyzed

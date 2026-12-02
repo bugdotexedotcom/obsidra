@@ -975,6 +975,9 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 	// egress from the shell/browser tools. Undeclared scope keeps the historical
 	// permissive model (the planner declares scope early in a run).
 	if assets != nil {
+		g.SetExclusionCheck(func(taskID int64, host string) (bool, string, error) {
+			return assets.TaskExcludesHost(taskID, host)
+		})
 		g.SetScopeCheck(func(taskID int64, host string) (bool, bool, error) {
 			declared, err := assets.TaskDeclaresScope(taskID)
 			if err != nil || !declared {
@@ -1265,6 +1268,7 @@ func (m *Manager) LoadExisting() []*Task {
 		m.tasks[id] = t
 		loaded = append(loaded, t)
 		seedPolicyConstraintsForTask(t) // description-only program rules reach reloaded hunts
+		applyTaskPolicyRuntime(m.pg, m.assets, m.traffic, t)
 	}
 	if m.active == "" {
 		var newest *Task

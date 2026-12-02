@@ -13,9 +13,10 @@ import (
 	"obsidra/traffic"
 )
 
-// trafficDiscoveryInterval is deliberately modest: the traffic index can hold
-// millions of exchanges, and promotion is an idempotent merge, not a race.
-const trafficDiscoveryInterval = 10 * time.Minute
+// trafficDiscoveryInterval runs every 2 minutes so newly captured routes, auth
+// principals, observed objects, capability gates, and JS bundles reach active hunts
+// promptly instead of lagging 10+ minutes behind live workers.
+const trafficDiscoveryInterval = 2 * time.Minute
 
 // startTrafficDiscoveryLoop turnes captured traffic into endpoint assets for
 // tasks whose authorized scope contains the observed host. This is the missing
@@ -38,11 +39,15 @@ func (s *Server) startTrafficDiscoveryLoop(ctx context.Context) {
 			hints := s.extractSchemaOraclesIntoHints(ctx, last)
 			identities := s.captureCreatedIdentities(ctx, last, 1000)
 			gates, principals := s.extractCapabilityGatesAndPrincipals(ctx, last)
-			if identities > 0 || gates > 0 || principals > 0 {
-				log.Printf("[discovery] provenance: %d engine-minted identity row(s), %d capability gate(s), %d seeded principal candidate(s)", identities, gates, principals)
+			authP, obsObjs, cells := s.extractAuthMatrixArtifacts(ctx, last)
+			jsAnalyzed, jsPromoted := s.autoAnalyzeCapturedJS(ctx, 25)
+			if identities > 0 || gates > 0 || principals > 0 || authP > 0 || obsObjs > 0 || cells > 0 {
+				log.Printf("[discovery] provenance: %d identity row(s), %d gate(s), %d seeded principal(s), %d auth principal(s), %d observed object(s), %d auth matrix cell(s)",
+					identities, gates, principals, authP, obsObjs, cells)
 			}
-			if promoted > 0 || skipped > 0 || hints > 0 {
-				log.Printf("[discovery] traffic surface promotion: %d endpoint(s) upserted, %d candidate(s) outside active task scope, %d schema-oracle hint(s) shared", promoted, skipped, hints)
+			if promoted > 0 || skipped > 0 || hints > 0 || jsAnalyzed > 0 || jsPromoted > 0 {
+				log.Printf("[discovery] surface: %d endpoint(s) upserted, %d outside scope, %d schema-oracle hint(s), %d JS bundle(s) auto-analyzed (%d route(s) promoted)",
+					promoted, skipped, hints, jsAnalyzed, jsPromoted)
 			}
 			if ok {
 				last = cycleStart
@@ -422,4 +427,73 @@ func (s *Server) extractCapabilityGatesAndPrincipals(ctx context.Context, since 
 		}
 	}
 	return gates, principals
+}
+
+// extractAuthMatrixArtifacts passively populates test_principals, observed_objects, and
+// auth_matrix_cells from captured 200/201 traffic so cross-worker BOLA/BFLA chaining no
+// longer depends on workers manually calling bookkeeping tools.
+func (s *Server) extractAuthMatrixArtifacts(ctx context.Context, since time.Time) (principalsAdded, objectsAdded, cellsPlanned int) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return 0, 0, 0
+	}
+	tr := s.m.Traffic()
+	if tr == nil {
+		return 0, 0, 0
+	}
+	scopes := s.trafficDiscoveryScopes(ctx)
+	if len(scopes) == 0 {
+		return 0, 0, 0
+	}
+	arts, err := tr.CapturedAuthArtifacts(ctx, since, 1000)
+	if err != nil || len(arts) == 0 {
+		return 0, 0, 0
+	}
+	for _, art := range arts {
+		tasks := captureCandidateTasks(traffic.CapturedEndpoint{Host: art.Host}, scopes)
+		if len(tasks) == 0 {
+			continue
+		}
+		ids := make([]db.ObservedIDInput, 0, len(art.ObservedIDs))
+		for _, r := range art.ObservedIDs {
+			ids = append(ids, db.ObservedIDInput{ObjectType: r.ObjectType, Identifier: r.Identifier})
+		}
+		for _, taskID := range tasks {
+			p, o, c, rerr := s.m.pg.RecordTrafficAuthArtifact(
+				ctx, taskID, art.Host, art.ExchangeID,
+				art.AuthFingerprint, art.AuthScheme, art.PrincipalLabel, art.RoleLabel, ids,
+			)
+			if rerr == nil {
+				principalsAdded += p
+				objectsAdded += o
+				cellsPlanned += c
+			}
+		}
+	}
+	return principalsAdded, objectsAdded, cellsPlanned
+}
+
+// autoAnalyzeCapturedJS runs the built-in js_pipeline automatically for active tasks
+// against newly captured in-scope JavaScript bundles (deduplicated by SHA-256 so each
+// bundle is analyzed at most once), promoting hidden SPA routes into canonical_routes.
+func (s *Server) autoAnalyzeCapturedJS(ctx context.Context, perTaskLimit int) (analyzed, promoted int) {
+	if s == nil || s.m == nil || s.m.pg == nil || s.m.Traffic() == nil {
+		return 0, 0
+	}
+	scopes := s.trafficDiscoveryScopes(ctx)
+	if len(scopes) == 0 {
+		return 0, 0
+	}
+	for taskID := range scopes {
+		if ctx.Err() != nil {
+			break
+		}
+		var expID int64
+		if err := s.m.pg.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil || expID <= 0 {
+			continue
+		}
+		a, p := s.autoRunTaskJSPipeline(ctx, taskID, expID, perTaskLimit)
+		analyzed += a
+		promoted += p
+	}
+	return analyzed, promoted
 }

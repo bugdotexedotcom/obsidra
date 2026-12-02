@@ -1,0 +1,78 @@
+package agent
+
+import (
+	"encoding/json"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"obsidra/db"
+)
+
+func TestSkillRouterMatchesRealSkillsOnDisk(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", "skills"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	SetSkillRoot(root)
+	t.Cleanup(func() { SetSkillRoot("") })
+
+	cases := []struct {
+		class   string
+		summary string
+		want    string
+	}{
+		{"oauth-oidc", "Test accounts.x.ai OAuth redirect_uri and PKCE bypass", "oauth-oidc-attacks"},
+		{"race-condition", "Test parallel coupon redeem TOCTOU", "race-conditions-methodology"},
+		{"idor", "Test cross-tenant BOLA on /v1/orders/{id}", "bola-systematic-enumeration"},
+		{"cache-poisoning", "Test CloudFront cache deception on /v1/me", "cache-poisoning"},
+		{"business-logic", "Analyze Grok Build Electron desktop AppImage IPC", "business-logic-mapper"},
+	}
+
+	for _, tc := range cases {
+		slugs := SelectSkillsForIntent(tc.class, tc.summary, 2)
+		if len(slugs) == 0 || slugs[0] != tc.want {
+			t.Fatalf("SelectSkillsForIntent(%q) = %v, want first=%q", tc.class, slugs, tc.want)
+		}
+		payload, _ := json.Marshal(map[string]any{
+			"summary": tc.summary,
+			"ev":      map[string]any{"class": tc.class},
+		})
+		block := routeWorkerSkillsBlock(&db.Node{Payload: payload})
+		if !strings.Contains(block, "[Skill: "+tc.want+"]") {
+			t.Fatalf("routeWorkerSkillsBlock did not load real SKILL.md for %q (got len=%d)", tc.want, len(block))
+		}
+		if len(block) > 4000 {
+			t.Fatalf("auto-routed skill block too large (%d chars) — must stay bounded", len(block))
+		}
+	}
+}
+
+func TestRecommendUntestedClassesMatchesObservedSignals(t *testing.T) {
+	routes := []db.CanonicalRoute{
+		{Authority: "auth.target.com", Method: "GET", PathTemplate: "/oauth/authorize"},
+		{Authority: "api.target.com", Method: "POST", PathTemplate: "/v1/billing/redeem"},
+		{Authority: "api.target.com", Method: "PATCH", PathTemplate: "/v1/account/profile"},
+		{Authority: "api.target.com", Method: "POST", PathTemplate: "/graphql"},
+		{Authority: "d123.cloudfront.net", Method: "GET", PathTemplate: "/assets/app.js"},
+	}
+	dispatched := map[string]int{"idor": 5, "sqli": 3}
+	recs := RecommendUntestedClasses(routes, dispatched)
+	got := map[string]bool{}
+	for _, r := range recs {
+		got[r["class"]] = true
+	}
+	for _, want := range []string{"oauth-oidc", "race-condition", "mass-assignment", "graphql", "cache-poisoning"} {
+		if !got[want] {
+			t.Fatalf("expected recommended untested class %q, got %v", want, recs)
+		}
+	}
+	// Once dispatched, it must stop being recommended.
+	dispatched["race-condition"] = 1
+	recs2 := RecommendUntestedClasses(routes, dispatched)
+	for _, r := range recs2 {
+		if r["class"] == "race-condition" {
+			t.Fatal("already-dispatched class race-condition was still recommended")
+		}
+	}
+}

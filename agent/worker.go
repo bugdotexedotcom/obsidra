@@ -537,8 +537,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // operation constraints (if any) injected into the system prompt; the worker complies strictly while executing
 	}
-	// Intent block → intent-anchored asset block → startup instruction, appended to the end of system in order (same append method as constraintBlock).
+	// Intent block → auto-routed offensive skill digest → intent-anchored asset block → startup instruction.
 	sysBody += renderIntentTask(intent)
+	sysBody += routeWorkerSkillsBlock(intent)
 	// State the wall-clock budget up front: without it the worker only discovers the
 	// limit when Bash disappears in the wrap-up phase.
 	sysBody += workerBudgetBlock(maxDur)

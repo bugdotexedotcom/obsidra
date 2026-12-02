@@ -204,6 +204,19 @@ type Traffic struct {
 	hostRate   map[string]*hostRateState
 	hostRPS    float64
 	hostBurst  float64
+	// hostPolicies enforces per-program/per-host mandatory headers (e.g. X-HackerOne,
+	// custom User-Agent) and per-host RPS rate limits parsed from task_constraints /
+	// program policies. Keyed by lower-case domain suffix (exact or *.domain).
+	hostPolicyMu sync.RWMutex
+	hostPolicies map[string]HostTrafficPolicy
+}
+
+// HostTrafficPolicy holds deterministic wire-level policy rules for a target host or
+// domain suffix: mandatory researcher headers and a per-host request-rate cap.
+type HostTrafficPolicy struct {
+	MaxRPS          float64
+	Burst           float64
+	RequiredHeaders map[string]string
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -697,10 +710,152 @@ func envFloat(name string, def float64) float64 {
 	return def
 }
 
+// SetHostPolicy registers a deterministic wire-level policy (required headers and/or
+// per-host RPS cap) for host (exact host or domain suffix when prefixed with "*.").
+func (t *Traffic) SetHostPolicy(host string, pol HostTrafficPolicy) {
+	if t == nil {
+		return
+	}
+	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if key == "" {
+		return
+	}
+	if pol.MaxRPS <= 0 && len(pol.RequiredHeaders) == 0 {
+		return
+	}
+	copied := HostTrafficPolicy{MaxRPS: pol.MaxRPS, Burst: pol.Burst}
+	if len(pol.RequiredHeaders) > 0 {
+		copied.RequiredHeaders = make(map[string]string, len(pol.RequiredHeaders))
+		for k, v := range pol.RequiredHeaders {
+			if strings.TrimSpace(k) != "" && strings.TrimSpace(v) != "" {
+				copied.RequiredHeaders[strings.TrimSpace(k)] = strings.TrimSpace(v)
+			}
+		}
+	}
+	t.hostPolicyMu.Lock()
+	if t.hostPolicies == nil {
+		t.hostPolicies = map[string]HostTrafficPolicy{}
+	}
+	// If an existing policy already applies to this key, keep the stricter RPS and merge headers.
+	if prev, ok := t.hostPolicies[key]; ok {
+		if prev.MaxRPS > 0 && (copied.MaxRPS <= 0 || prev.MaxRPS < copied.MaxRPS) {
+			copied.MaxRPS = prev.MaxRPS
+			if prev.Burst > 0 {
+				copied.Burst = prev.Burst
+			}
+		}
+		if len(prev.RequiredHeaders) > 0 {
+			if copied.RequiredHeaders == nil {
+				copied.RequiredHeaders = map[string]string{}
+			}
+			for k, v := range prev.RequiredHeaders {
+				if _, exists := copied.RequiredHeaders[k]; !exists {
+					copied.RequiredHeaders[k] = v
+				}
+			}
+		}
+	}
+	t.hostPolicies[key] = copied
+	t.hostPolicyMu.Unlock()
+}
+
+// hostPolicyFor returns the merged HostTrafficPolicy matching host (exact host first,
+// then any matching "*.suffix" domain policy).
+func (t *Traffic) hostPolicyFor(host string) (HostTrafficPolicy, bool) {
+	if t == nil {
+		return HostTrafficPolicy{}, false
+	}
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" {
+		return HostTrafficPolicy{}, false
+	}
+	t.hostPolicyMu.RLock()
+	defer t.hostPolicyMu.RUnlock()
+	if len(t.hostPolicies) == 0 {
+		return HostTrafficPolicy{}, false
+	}
+	var merged HostTrafficPolicy
+	matched := false
+	merge := func(p HostTrafficPolicy) {
+		matched = true
+		if p.MaxRPS > 0 && (merged.MaxRPS <= 0 || p.MaxRPS < merged.MaxRPS) {
+			merged.MaxRPS = p.MaxRPS
+			merged.Burst = p.Burst
+		}
+		for k, v := range p.RequiredHeaders {
+			if merged.RequiredHeaders == nil {
+				merged.RequiredHeaders = map[string]string{}
+			}
+			if _, exists := merged.RequiredHeaders[k]; !exists {
+				merged.RequiredHeaders[k] = v
+			}
+		}
+	}
+	if p, ok := t.hostPolicies[h]; ok {
+		merge(p)
+	}
+	for k, p := range t.hostPolicies {
+		if strings.HasPrefix(k, "*.") {
+			suffix := strings.TrimPrefix(k, "*.")
+			if h == suffix || strings.HasSuffix(h, "."+suffix) {
+				merge(p)
+			}
+		}
+	}
+	return merged, matched
+}
+
+// applyHostPolicyHeaders injects any missing mandatory program policy headers onto req.
+func (t *Traffic) applyHostPolicyHeaders(host string, req *http.Request) {
+	if req == nil {
+		return
+	}
+	pol, ok := t.hostPolicyFor(host)
+	if !ok || len(pol.RequiredHeaders) == 0 {
+		return
+	}
+	if req.Header == nil {
+		req.Header = http.Header{}
+	}
+	for k, v := range pol.RequiredHeaders {
+		if strings.EqualFold(k, "User-Agent") {
+			// Replace generic/missing UA when program policy requires a specific researcher UA,
+			// while preserving a UA that already carries the required prefix/token.
+			cur := req.Header.Get("User-Agent")
+			if cur == "" || !strings.Contains(strings.ToLower(cur), strings.ToLower(v)) {
+				req.Header.Set("User-Agent", v)
+			}
+			continue
+		}
+		if req.Header.Get(k) == "" {
+			req.Header.Set(k, v)
+		}
+	}
+}
+
 // waitHost blocks until this target host has a token (no-op when pacing is disabled).
 func (t *Traffic) waitHost(host string) {
-	if t.hostRPS <= 0 || host == "" {
+	if host == "" {
 		return
+	}
+	rps := t.hostRPS
+	burst := t.hostBurst
+	if pol, ok := t.hostPolicyFor(host); ok && pol.MaxRPS > 0 && (rps <= 0 || pol.MaxRPS < rps) {
+		rps = pol.MaxRPS
+		if pol.Burst > 0 {
+			burst = pol.Burst
+		} else if burst <= 0 || burst > rps*2 {
+			burst = rps * 2
+			if burst < 1 {
+				burst = 1
+			}
+		}
+	}
+	if rps <= 0 {
+		return
+	}
+	if burst < 1 {
+		burst = 1
 	}
 	for {
 		t.hostRateMu.Lock()
@@ -709,7 +864,7 @@ func (t *Traffic) waitHost(host string) {
 		}
 		st := t.hostRate[host]
 		if st == nil {
-			st = &hostRateState{tokens: t.hostBurst, last: time.Now()}
+			st = &hostRateState{tokens: burst, last: time.Now()}
 			t.hostRate[host] = st
 		}
 		now := time.Now()
@@ -722,9 +877,9 @@ func (t *Traffic) waitHost(host string) {
 			time.Sleep(wait)
 			continue
 		}
-		st.tokens += now.Sub(st.last).Seconds() * t.hostRPS
-		if st.tokens > t.hostBurst {
-			st.tokens = t.hostBurst
+		st.tokens += now.Sub(st.last).Seconds() * rps
+		if st.tokens > burst {
+			st.tokens = burst
 		}
 		st.last = now
 		if st.tokens >= 1 {
@@ -732,7 +887,7 @@ func (t *Traffic) waitHost(host string) {
 			t.hostRateMu.Unlock()
 			return
 		}
-		wait := time.Duration((1 - st.tokens) / t.hostRPS * float64(time.Second))
+		wait := time.Duration((1 - st.tokens) / rps * float64(time.Second))
 		t.hostRateMu.Unlock()
 		if wait < time.Millisecond {
 			wait = time.Millisecond
@@ -769,11 +924,16 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f == nil || f.Request == nil {
 		return
 	}
+	host := ""
 	if f.Request.URL != nil {
-		s.t.waitHost(f.Request.URL.Hostname())
+		host = f.Request.URL.Hostname()
+		s.t.waitHost(host)
 	}
 	req := &http.Request{Header: f.Request.Header}
 	requestpolicy.ApplyAssessmentUserAgent(req, "")
+	if host != "" {
+		s.t.applyHostPolicyHeaders(host, req)
+	}
 	f.Request.Header = req.Header
 }
 

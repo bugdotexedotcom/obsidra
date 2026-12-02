@@ -4,9 +4,11 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
 	pgdb "obsidra/db"
+	"obsidra/traffic"
 )
 
 // uaSuffixRegex finds the token a program requires appended to the User-Agent, e.g.
@@ -139,8 +141,15 @@ func parseOutOfScopeClasses(description string, seen map[string]bool) []policyCo
 
 var policySentenceSplit = regexp.MustCompile(`[.!?\n]+`)
 
-// seedPolicyConstraints persists the description's program rules for a task at launch.
-func (s *Server) seedPolicyConstraints(t *Task) { seedPolicyConstraintsForTask(t) }
+// seedPolicyConstraints persists the description's program rules for a task at launch
+// AND wires deterministic runtime enforcement (out-of-scope host exclusions, mandatory
+// researcher headers, and per-host rate limits on the capture proxy).
+func (s *Server) seedPolicyConstraints(t *Task) {
+	seedPolicyConstraintsForTask(t)
+	if s != nil && s.m != nil {
+		applyTaskPolicyRuntime(s.m.pg, s.m.assets, s.m.traffic, t)
+	}
+}
 
 // seedPolicyConstraintsForTask is the shared, idempotent backfill used both at task
 // launch and when an existing task is reloaded after a restart, so rules stated only in
@@ -291,4 +300,209 @@ func resolveTaskUASuffix(pg *pgdb.DB, description string) string {
 		return ""
 	}
 	return "(" + user + ")"
+}
+
+var (
+	oosAssetsHeadingRe = regexp.MustCompile(`(?i)^out[- ]of[- ]scope\s+assets\b`)
+	oosHostTokenRe     = regexp.MustCompile(`^(?:\*\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)$`)
+	policyReqPerSecRe  = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(?:requests?|reqs?)\s*(?:/|per\s+)(?:s|sec|second)\b`)
+	policyReqPerMinRe  = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(?:requests?|reqs?)\s*(?:/|per\s+)(?:m|min|minute)\b`)
+	policyHeaderKeyRe  = regexp.MustCompile(`(?i)\b(X-HackerOne(?:-Research)?|X-Bugcrowd|X-Intigriti|X-YesWeHack)\s*:\s*([^\s,;."')]+)`)
+	policyH1UserAgent  = regexp.MustCompile(`(?i)User-Agent\s*:\s*HackerOne/([^\s,;."')]+)`)
+)
+
+// parseOutOfScopeHosts extracts explicit out-of-scope hostnames listed under an
+// "Out-of-scope assets" section in the task description (e.g. authenticator.cursor.sh).
+func parseOutOfScopeHosts(description string) []string {
+	var out []string
+	seen := map[string]bool{}
+	inOOS := false
+	for _, rawLine := range strings.Split(description, "\n") {
+		trimmed := strings.TrimSpace(rawLine)
+		if oosAssetsHeadingRe.MatchString(trimmed) {
+			inOOS = true
+			continue
+		}
+		if !inOOS {
+			continue
+		}
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(strings.ToLower(trimmed), "in-scope") {
+			if len(out) > 0 || strings.HasPrefix(trimmed, "#") {
+				break
+			}
+			continue
+		}
+		// Strip bullet markers (`- `, `+ `, `• `, `* `), scheme, path, and trailing annotations (" [URL]").
+		cand := trimmed
+		for _, pref := range []string{"- ", "+ ", "• ", "* "} {
+			if strings.HasPrefix(cand, pref) {
+				cand = strings.TrimSpace(cand[len(pref):])
+				break
+			}
+		}
+		if idx := strings.IndexAny(cand, " \t[("); idx > 0 {
+			cand = cand[:idx]
+		}
+		cand = strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(cand), "https://"), "http://")
+		if slash := strings.IndexByte(cand, '/'); slash > 0 {
+			cand = cand[:slash]
+		}
+		cand = strings.TrimSuffix(strings.TrimSpace(cand), ".")
+		if m := oosHostTokenRe.FindStringSubmatch(cand); len(m) > 1 {
+			host := m[1]
+			if !seen[host] {
+				seen[host] = true
+				out = append(out, host)
+			}
+		}
+	}
+	return out
+}
+
+// parsePolicyRateLimitRPS extracts the strictest explicit request rate limit from a
+// task description or constraint set (in requests per second). Returns 0 if none stated.
+func parsePolicyRateLimitRPS(text string) float64 {
+	best := 0.0
+	consider := func(rps float64) {
+		if rps <= 0 {
+			return
+		}
+		if best == 0 || rps < best {
+			best = rps
+		}
+	}
+	for _, m := range policyReqPerSecRe.FindAllStringSubmatch(text, -1) {
+		if v, err := strconv.ParseFloat(m[1], 64); err == nil && v > 0 {
+			consider(v)
+		}
+	}
+	for _, m := range policyReqPerMinRe.FindAllStringSubmatch(text, -1) {
+		if v, err := strconv.ParseFloat(m[1], 64); err == nil && v > 0 {
+			consider(v / 60.0)
+		}
+	}
+	return best
+}
+
+// parseRequiredPolicyHeaders extracts mandatory researcher identification headers
+// (X-HackerOne, X-HackerOne-Research, User-Agent: HackerOne/<handle>, etc.) and resolves
+// placeholders using the operator's configured HackerOne handle. Never emits placeholders.
+func parseRequiredPolicyHeaders(pg *pgdb.DB, text string) map[string]string {
+	user := hackeroneUsername(pg)
+	headers := map[string]string{}
+
+	resolveVal := func(raw string) string {
+		clean := strings.TrimSpace(raw)
+		low := strings.ToLower(clean)
+		if strings.Contains(clean, "<") || strings.Contains(clean, ">") ||
+			strings.Contains(clean, "{") || strings.Contains(clean, "[") ||
+			strings.Contains(low, "handle") || strings.Contains(low, "username") || strings.Contains(low, "researcher") {
+			return user
+		}
+		return clean
+	}
+
+	for _, m := range policyHeaderKeyRe.FindAllStringSubmatch(text, -1) {
+		key := strings.TrimSpace(m[1])
+		val := resolveVal(m[2])
+		if key != "" && val != "" {
+			headers[key] = val
+		}
+	}
+	if m := policyH1UserAgent.FindStringSubmatch(text); len(m) > 1 {
+		if val := resolveVal(m[1]); val != "" {
+			headers["User-Agent"] = "HackerOne/" + val
+		}
+	}
+	return headers
+}
+
+// applyTaskPolicyRuntime enforces deterministic runtime policies for a task:
+//  1. Syncs explicit out-of-scope hostnames from description + linked company programs
+//     into task_scope_exclusion (hard-blocked by the guard even in warn mode).
+//  2. Registers mandatory researcher headers & per-host RPS caps on the recording proxy
+//     for all of the task's authorized scope hosts.
+func applyTaskPolicyRuntime(pg *pgdb.DB, assets *pgdb.AssetStore, tr *traffic.Traffic, t *Task) {
+	if t == nil {
+		return
+	}
+	tid, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil || tid <= 0 {
+		return
+	}
+
+	// 1. Sync explicit out-of-scope hosts into task_scope_exclusion.
+	if assets != nil {
+		for _, host := range parseOutOfScopeHosts(t.Description) {
+			_ = assets.AddScopeExclusion(tid, host, "description out-of-scope asset", "policy")
+		}
+		if pg != nil {
+			// Also sync any non-submission-eligible program assets for associated companies.
+			rows, qerr := pg.Query(`
+SELECT DISTINCT cps.identifier
+FROM task_scope ts
+JOIN company_programs cp ON cp.company_id = ts.company_id
+JOIN company_program_scope cps ON cps.company_program_id = cp.id
+WHERE ts.task_id = $1 AND ts.kind = 'company' AND cps.eligible_for_submission = false`, tid)
+			if qerr == nil {
+				for rows.Next() {
+					var ident string
+					if rows.Scan(&ident) == nil {
+						cand := strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ident)), "https://"), "http://")
+						if slash := strings.IndexByte(cand, '/'); slash > 0 {
+							cand = cand[:slash]
+						}
+						cand = strings.TrimPrefix(cand, "*.")
+						if oosHostTokenRe.MatchString(cand) {
+							_ = assets.AddScopeExclusion(tid, cand, "program out-of-scope exclusion ("+ident+")", "program")
+						}
+					}
+				}
+				rows.Close()
+			}
+		}
+	}
+
+	// 2. Wire mandatory headers & per-task rate limits into the recording proxy (:8788).
+	if tr == nil || assets == nil {
+		return
+	}
+	var corpus strings.Builder
+	corpus.WriteString(t.Description)
+	if t.Store != nil {
+		if cs, cerr := t.Store.ListConstraints(); cerr == nil {
+			for _, c := range cs {
+				corpus.WriteByte('\n')
+				corpus.WriteString(c.Text)
+			}
+		}
+	}
+	fullText := corpus.String()
+	rps := parsePolicyRateLimitRPS(fullText)
+	headers := parseRequiredPolicyHeaders(pg, fullText)
+	if rps <= 0 && len(headers) == 0 {
+		return
+	}
+	scopeRows, serr := assets.ListTaskScope(tid)
+	if serr != nil {
+		return
+	}
+	pol := traffic.HostTrafficPolicy{MaxRPS: rps, RequiredHeaders: headers}
+	registered := 0
+	for _, r := range scopeRows {
+		dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(r.Domain), "."))
+		if dom == "" {
+			continue
+		}
+		if r.Kind == "root_domain" {
+			tr.SetHostPolicy("*."+dom, pol)
+		} else {
+			tr.SetHostPolicy(dom, pol)
+		}
+		registered++
+	}
+	if registered > 0 {
+		log.Printf("[policy] task %d wired runtime traffic policy onto %d scope host(s): max_rps=%.2f required_headers=%d",
+			tid, registered, rps, len(headers))
+	}
 }

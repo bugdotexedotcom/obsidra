@@ -644,11 +644,19 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 					unattempted = append(unattempted, cls)
 				}
 			}
-			out["class_coverage"] = map[string]any{
+			classCov := map[string]any{
 				"dispatched_by_class": classCounts,
 				"never_attempted":     unattempted,
-				"note":                "Dispatched intents per vulnerability class this task. A diverse portfolio finds more bugs: when dispatching new intents, prefer classes in never_attempted whose priors fit the target (e.g. file-upload on upload routes, mass-assignment on JSON write APIs, oauth-oidc on SSO flows, object-ID IDOR on untested canonical inputs) over re-dispatching the same class.",
+				"note":                "Dispatched intents per vulnerability class this task. A diverse portfolio finds more bugs: when dispatching new intents, prefer classes in recommended_untested_classes or never_attempted whose priors fit the target over re-dispatching the same class.",
 			}
+			if t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
+				if routes, _, _, rerr := t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 150); rerr == nil && len(routes) > 0 {
+					if recs := RecommendUntestedClasses(routes, classCounts); len(recs) > 0 {
+						classCov["recommended_untested_classes"] = recs
+					}
+				}
+			}
+			out["class_coverage"] = classCov
 		}
 	}
 	// target_state: which generation of the target's state this run is attacking. A lab
@@ -690,6 +698,33 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			out["seeded_principals"] = map[string]any{
 				"total": len(ps), "items": items,
 				"note": "Accounts that existed on the target BEFORE this run (existence-oracle proven; this run's own registrations excluded). First-class credential-testing candidates: default/weak credentials, recovery-flow behavior, password spraying within RoE limits.",
+			}
+		}
+		// wildcard_host_triage: on multi-host/wildcard programs, rank discovered hosts by
+		// untested canonical inputs, object-ID density, auth routes, and staging/dev/admin
+		// novelty cues so the planner targets under-tested high-EV hosts instead of
+		// burning turns on hardened marketing/CDN frontends.
+		if ranked, rerr := t.ts.DB().ListWildcardHostTriage(context.Background(), t.taskID, 15); rerr == nil && len(ranked) >= 3 {
+			out["wildcard_host_triage"] = map[string]any{
+				"total_ranked": len(ranked),
+				"top_hosts":    ranked,
+				"note":         "Top-EV hosts ranked by untested canonical inputs, object-ID parameters, auth routes, and staging/dev/admin/api novelty. Prioritize high-score untested hosts over saturated flagship domains.",
+			}
+		}
+		// auth_matrix_summary: traffic-observed principals, reusable object IDs, and
+		// untested cross-principal authorization cells (automatically populated from
+		// captured traffic so BOLA/BFLA chaining works across workers).
+		if ams, aerr := t.ts.DB().AuthMatrixSummaryForTask(context.Background(), t.taskID); aerr == nil &&
+			(ams.PrincipalsCount > 0 || ams.ObservedObjectsCount > 0 || ams.TotalCells > 0) {
+			out["auth_matrix_summary"] = map[string]any{
+				"principals_count":       ams.PrincipalsCount,
+				"observed_objects_count": ams.ObservedObjectsCount,
+				"total_cells":            ams.TotalCells,
+				"untested_cells":         ams.UntestedCells,
+				"anomaly_cells":          ams.AnomalyCells,
+				"principals":             ams.Principals,
+				"top_observed_objects":   ams.TopObservedObjects,
+				"note":                   "Traffic-discovered authenticated principals, object IDs, and planned BOLA/BFLA matrix cells. Use these object IDs and cross-principal pairs directly instead of re-discovering them.",
 			}
 		}
 	}

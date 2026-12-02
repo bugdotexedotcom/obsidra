@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -692,21 +693,34 @@ func (d *DB) ListTaskCanonicalSurface(ctx context.Context, taskID int64, limit i
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	// Collect candidate routes and CLOSE rRows before running any scope authorization
+	// checks: calling TaskAllowsHostAuthorized while holding an open cursor caused
+	// connection starvation and 62% context-deadline-exceeded failures on wildcard tasks.
 	rRows, err := d.QueryContext(ctx, `
 SELECT id, task_id, asset_id, authority, method, path_template, content_type, auth_scheme, seen_count, first_seen_at, last_seen_at
 FROM canonical_routes WHERE task_id = $1 ORDER BY last_seen_at DESC, id DESC LIMIT $2`, taskID, limit*4)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	defer rRows.Close()
-	as := d.Assets()
-	hostAllowed := map[string]bool{}
-	allowedRouteIDs := map[int64]bool{}
+	var candidates []CanonicalRoute
 	for rRows.Next() {
 		var r CanonicalRoute
 		if err := rRows.Scan(&r.ID, &r.TaskID, &r.AssetID, &r.Authority, &r.Method, &r.PathTemplate, &r.ContentType, &r.AuthScheme, &r.SeenCount, &r.FirstSeenAt, &r.LastSeenAt); err != nil {
+			rRows.Close()
 			return nil, nil, nil, err
 		}
+		candidates = append(candidates, r)
+	}
+	if err := rRows.Err(); err != nil {
+		rRows.Close()
+		return nil, nil, nil, err
+	}
+	rRows.Close()
+
+	as := d.Assets()
+	hostAllowed := map[string]bool{}
+	allowedRouteIDs := make([]int64, 0, limit)
+	for _, r := range candidates {
 		if as != nil {
 			h := stripHostPort(r.Authority)
 			ok, seen := hostAllowed[h]
@@ -722,31 +736,35 @@ FROM canonical_routes WHERE task_id = $1 ORDER BY last_seen_at DESC, id DESC LIM
 				continue
 			}
 		}
-		allowedRouteIDs[r.ID] = true
+		allowedRouteIDs = append(allowedRouteIDs, r.ID)
 		routes = append(routes, r)
 		if len(routes) >= limit {
 			break
 		}
 	}
 
-	iRows, err := d.QueryContext(ctx, `
+	if len(allowedRouteIDs) > 0 {
+		idParts := make([]string, len(allowedRouteIDs))
+		for i, id := range allowedRouteIDs {
+			idParts[i] = strconv.FormatInt(id, 10)
+		}
+		idArray := "{" + strings.Join(idParts, ",") + "}"
+		iRows, err := d.QueryContext(ctx, `
 SELECT id, task_id, route_id, location, param_name, inferred_type, is_object_id, is_state_token, tested_classes, first_seen_at, last_seen_at
-FROM canonical_inputs WHERE task_id = $1 ORDER BY is_object_id DESC, id DESC LIMIT $2`, taskID, limit*4)
-	if err != nil {
-		return routes, nil, nil, err
-	}
-	defer iRows.Close()
-	for iRows.Next() {
-		var in CanonicalInput
-		if err := iRows.Scan(&in.ID, &in.TaskID, &in.RouteID, &in.Location, &in.ParamName, &in.InferredType, &in.IsObjectID, &in.IsStateToken, (*stringArray)(&in.TestedClasses), &in.FirstSeenAt, &in.LastSeenAt); err != nil {
+FROM canonical_inputs
+WHERE task_id = $1 AND route_id = ANY($2::bigint[])
+ORDER BY (COALESCE(array_length(tested_classes, 1), 0) = 0) DESC, is_object_id DESC, id DESC
+LIMIT $3`, taskID, idArray, limit*2)
+		if err != nil {
 			return routes, nil, nil, err
 		}
-		if !allowedRouteIDs[in.RouteID] {
-			continue
-		}
-		inputs = append(inputs, in)
-		if len(inputs) >= limit*2 {
-			break
+		defer iRows.Close()
+		for iRows.Next() {
+			var in CanonicalInput
+			if err := iRows.Scan(&in.ID, &in.TaskID, &in.RouteID, &in.Location, &in.ParamName, &in.InferredType, &in.IsObjectID, &in.IsStateToken, (*stringArray)(&in.TestedClasses), &in.FirstSeenAt, &in.LastSeenAt); err != nil {
+				return routes, nil, nil, err
+			}
+			inputs = append(inputs, in)
 		}
 	}
 
@@ -765,6 +783,110 @@ FROM hypotheses WHERE task_id = $1 ORDER BY confidence DESC, id DESC LIMIT $2`, 
 		hypotheses = append(hypotheses, h)
 	}
 	return routes, inputs, hypotheses, nil
+}
+
+// WildcardHostScore summarizes one host's untested attack surface and bug-bounty
+// novelty cues so wildcard tasks focus deep effort on forgotten/staging/API apps
+// instead of burning turns on hardened marketing/CDN frontends.
+type WildcardHostScore struct {
+	Authority      string   `json:"authority"`
+	TotalRoutes    int      `json:"total_routes"`
+	AuthRoutes     int      `json:"auth_routes"`
+	TotalInputs    int      `json:"total_inputs"`
+	UntestedInputs int      `json:"untested_inputs"`
+	ObjectIDInputs int      `json:"object_id_inputs"`
+	NoveltyTags    []string `json:"novelty_tags,omitempty"`
+	Score          int      `json:"score"`
+}
+
+var wildcardNoveltyKeywords = []string{
+	"staging", "stage", "stg", "dev", "sandbox", "preprod", "uat", "beta",
+	"internal", "admin", "portal", "console", "api", "graphql", "auth", "sso", "oauth", "test",
+}
+
+// ScoreWildcardHost computes a deterministic priority score for wildcard host triage.
+func ScoreWildcardHost(h *WildcardHostScore) int {
+	low := strings.ToLower(stripHostPort(h.Authority))
+	labels := strings.FieldsFunc(low, func(r rune) bool { return r == '.' || r == '-' || r == '_' })
+	seen := map[string]bool{}
+	var tags []string
+	for _, lbl := range labels {
+		for _, kw := range wildcardNoveltyKeywords {
+			if lbl == kw && !seen[kw] {
+				seen[kw] = true
+				tags = append(tags, kw)
+			}
+		}
+	}
+	h.NoveltyTags = tags
+	score := h.UntestedInputs*3 + h.ObjectIDInputs*5 + h.AuthRoutes*4 + h.TotalRoutes
+	if len(tags) > 0 {
+		score += 25 + len(tags)*5
+	}
+	h.Score = score
+	return score
+}
+
+// ListWildcardHostTriage ranks distinct canonical authorities for a task by untested
+// input surface, object-ID density, auth routes, and high-EV subdomain novelty cues.
+func (d *DB) ListWildcardHostTriage(ctx context.Context, taskID int64, limit int) ([]WildcardHostScore, error) {
+	if d == nil || taskID <= 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 50 {
+		limit = 15
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT r.authority,
+       COUNT(DISTINCT r.id) AS total_routes,
+       COUNT(DISTINCT r.id) FILTER (WHERE COALESCE(r.auth_scheme, '') <> '') AS auth_routes,
+       COUNT(i.id) AS total_inputs,
+       COUNT(i.id) FILTER (WHERE COALESCE(array_length(i.tested_classes, 1), 0) = 0) AS untested_inputs,
+       COUNT(i.id) FILTER (WHERE i.is_object_id) AS object_id_inputs
+FROM canonical_routes r
+LEFT JOIN canonical_inputs i ON i.route_id = r.id
+WHERE r.task_id = $1 AND r.authority <> ''
+GROUP BY r.authority`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	var all []WildcardHostScore
+	for rows.Next() {
+		var h WildcardHostScore
+		if err := rows.Scan(&h.Authority, &h.TotalRoutes, &h.AuthRoutes, &h.TotalInputs, &h.UntestedInputs, &h.ObjectIDInputs); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		ScoreWildcardHost(&h)
+		all = append(all, h)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+
+	// Filter excluded/unauthorized hosts after closing the cursor.
+	as := d.Assets()
+	out := make([]WildcardHostScore, 0, len(all))
+	for _, h := range all {
+		if as != nil {
+			if ok, err := as.TaskAllowsHostAuthorized(taskID, stripHostPort(h.Authority)); err == nil && !ok {
+				continue
+			}
+		}
+		out = append(out, h)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Score != out[j].Score {
+			return out[i].Score > out[j].Score
+		}
+		return out[i].Authority < out[j].Authority
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
 }
 
 // SyncReconObservationsToCanonical promotes a task's recon_observations (including

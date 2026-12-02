@@ -3,10 +3,14 @@ package server
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -209,6 +213,222 @@ func (s *Server) runJSPipelineFiles(ctx context.Context, runInfo agent.RunInfo, 
 		}
 		run.Totals["promoted"] += len(entry.Promoted)
 		run.Totals["unpromoted"] += len(entry.Unpromoted)
+	}
+}
+
+// autoRunTaskJSPipeline exports newly captured in-scope JavaScript bundles for one task,
+// skips any SHA-256 that already has a persisted js_analysis_records row, analyzes the
+// remaining bundles, and syncs newly discovered routes into canonical_routes.
+func (s *Server) autoRunTaskJSPipeline(ctx context.Context, taskID, expID int64, limit int) (analyzed, promoted int) {
+	if s == nil || s.m == nil || s.m.PG() == nil || s.m.Traffic() == nil || taskID <= 0 {
+		return 0, 0
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 25
+	}
+	var hostSuffixes []string
+	var sinceTS int64
+	if as := s.m.Assets(); as != nil {
+		if scopes, serr := as.ListTaskScope(taskID); serr == nil {
+			for _, sc := range scopes {
+				d := strings.TrimSpace(sc.Domain)
+				if d == "" {
+					d = strings.TrimSpace(sc.Value)
+				}
+				d = strings.TrimPrefix(d, "*.")
+				if d != "" && !strings.ContainsAny(d, "/%_*") {
+					hostSuffixes = append(hostSuffixes, d)
+				}
+			}
+		}
+	}
+	if trow, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok && trow != nil && trow.CreatedAt > 0 {
+		sinceTS = trow.CreatedAt
+	}
+	records, err := s.m.Traffic().ExportJavaScriptScoped(ctx, limit, s.protectedJSDir(taskID), hostSuffixes, sinceTS)
+	if err != nil || len(records) == 0 {
+		return 0, 0
+	}
+	store := s.m.PG().JavaScript()
+	runInfo := agent.RunInfo{TaskID: taskID, ExplorationID: expID}
+	for _, rec := range records {
+		if ctx.Err() != nil {
+			break
+		}
+		if rec.SHA256 == "" {
+			continue
+		}
+		// Skip bundles already analyzed for this task (SHA-256 deduplication).
+		var doneCount int
+		_ = s.m.PG().QueryRowContext(ctx, `
+SELECT COUNT(*) FROM js_files f
+JOIN js_analysis_records r ON r.js_file_id = f.id
+WHERE f.task_id = $1 AND f.sha256 = $2`, taskID, rec.SHA256).Scan(&doneCount)
+		if doneCount > 0 {
+			continue
+		}
+		capturedAt := time.Time{}
+		if rec.TS > 0 {
+			capturedAt = time.Unix(rec.TS, 0).UTC()
+		}
+		file, ferr := store.PutFile(pgdb.JSFile{
+			TaskID:      &taskID,
+			URL:         rec.URL,
+			ContentType: rec.ContentType,
+			SHA256:      rec.SHA256,
+			Path:        rec.Path,
+			Bytes:       rec.Bytes,
+			Status:      rec.Status,
+			Metadata:    map[string]any{"source_exchange": rec.ID, "auto_discovered": true},
+			CapturedAt:  capturedAt,
+		})
+		if ferr != nil {
+			continue
+		}
+		entry, aerr := s.analyzeJSFile(ctx, taskID, runInfo, file)
+		if aerr != nil {
+			continue
+		}
+		analyzed++
+		promoted += len(entry.Promoted)
+		s.emitJSMiningHintsAndFetchLazy(ctx, taskID, expID, file, entry)
+	}
+	if analyzed > 0 {
+		_, _ = s.m.PG().SyncReconObservationsToCanonical(ctx, taskID)
+	}
+	return analyzed, promoted
+}
+
+// emitJSMiningHintsAndFetchLazy turns high-signal JS analysis records (secrets,
+// postMessage listeners, GraphQL ops, gRPC services, cloud buckets, exposed .js.map)
+// into deduped planner hints and opportunistically fetches up to 10 uncached in-scope
+// lazy chunks or source maps through the capture proxy so the chunk graph expands
+// automatically on subsequent discovery cycles.
+func (s *Server) emitJSMiningHintsAndFetchLazy(ctx context.Context, taskID, expID int64, file pgdb.JSFile, entry jsPipelineFileOut) {
+	if s == nil || s.m == nil || s.m.PG() == nil || entry.RecordID <= 0 {
+		return
+	}
+	var chunksRaw, secretsRaw, sinksRaw, metaRaw []byte
+	err := s.m.PG().QueryRowContext(ctx, `
+SELECT chunks, secret_findings, sinks, metadata
+FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secretsRaw, &sinksRaw, &metaRaw)
+	if err != nil {
+		return
+	}
+	var chunks []string
+	var secrets, sinks []map[string]any
+	var meta map[string]any
+	_ = json.Unmarshal(chunksRaw, &chunks)
+	_ = json.Unmarshal(secretsRaw, &secrets)
+	_ = json.Unmarshal(sinksRaw, &sinks)
+	_ = json.Unmarshal(metaRaw, &meta)
+
+	// 1. Collect high-signal non-secret leads for a compact planner hint.
+	highlights := make([]string, 0, 8)
+	if len(secrets) > 0 {
+		kinds := map[string]int{}
+		for _, sec := range secrets {
+			if k, _ := sec["kind"].(string); k != "" {
+				kinds[k]++
+			}
+		}
+		var parts []string
+		for k, n := range kinds {
+			parts = append(parts, fmt.Sprintf("%s x%d", k, n))
+		}
+		highlights = append(highlights, "secrets("+strings.Join(parts, ", ")+")")
+	}
+	sinkLabels := map[string][]string{}
+	for _, sk := range sinks {
+		k, _ := sk["kind"].(string)
+		switch k {
+		case "postMessage-listener", "postMessage-wildcard", "graphql-operation", "grpc-service", "cloud-storage", "client-auth-gate":
+			lbl, _ := sk["label"].(string)
+			if lbl == "" {
+				lbl = k
+			}
+			if len(sinkLabels[k]) < 5 {
+				sinkLabels[k] = append(sinkLabels[k], lbl)
+			}
+		}
+	}
+	for k, vals := range sinkLabels {
+		highlights = append(highlights, fmt.Sprintf("%s: %s", k, strings.Join(vals, ", ")))
+	}
+
+	var fetchTargets []string
+	if sm, ok := meta["source_map"].(map[string]any); ok {
+		if smURL, _ := sm["url"].(string); strings.HasPrefix(smURL, "http://") || strings.HasPrefix(smURL, "https://") {
+			highlights = append(highlights, "source_map: "+smURL)
+			fetchTargets = append(fetchTargets, smURL)
+		}
+	}
+	for _, ch := range chunks {
+		if len(fetchTargets) >= 10 {
+			break
+		}
+		if strings.HasPrefix(ch, "http://") || strings.HasPrefix(ch, "https://") {
+			fetchTargets = append(fetchTargets, ch)
+		}
+	}
+
+	if expID > 0 && len(highlights) > 0 {
+		dedup := fmt.Sprintf("jsmine|%s", file.SHA256)
+		var existing int
+		_ = s.m.PG().QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing)
+		if existing == 0 {
+			text := fmt.Sprintf("JS mining leads from %s (%d endpoints promoted): %s",
+				file.URL, len(entry.Promoted), strings.Join(highlights, " | "))
+			_, _ = s.m.PG().Exploration(expID).AddNode("hint", map[string]any{
+				"text": text, "dedup_key": dedup, "js_file_id": file.ID, "js_url": file.URL,
+			}, 0, "active", "discovery", nil)
+		}
+	}
+
+	// 2. Opportunistically fetch authorized, not-yet-captured lazy chunks / source maps
+	// through the capture proxy so the next cycle expands the JS graph automatically.
+	if len(fetchTargets) == 0 || s.m.Traffic() == nil || s.m.Assets() == nil {
+		return
+	}
+	proxyURL, perr := url.Parse(s.m.Traffic().ProxyAddr())
+	if perr != nil {
+		return
+	}
+	client := &http.Client{
+		Timeout: 8 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	fetched := 0
+	for _, rawURL := range fetchTargets {
+		if fetched >= 8 || ctx.Err() != nil {
+			break
+		}
+		u, uerr := url.Parse(rawURL)
+		if uerr != nil || u.Hostname() == "" {
+			continue
+		}
+		if allowed, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, u.Hostname()); aerr != nil || !allowed {
+			continue
+		}
+		var seen int
+		_ = s.m.PG().QueryRowContext(ctx, `SELECT COUNT(*) FROM js_files WHERE task_id=$1 AND url=$2`, taskID, rawURL).Scan(&seen)
+		if seen > 0 {
+			continue
+		}
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+		if rerr != nil {
+			continue
+		}
+		resp, derr := client.Do(req)
+		if derr != nil || resp == nil {
+			continue
+		}
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<20))
+		resp.Body.Close()
+		fetched++
 	}
 }
 

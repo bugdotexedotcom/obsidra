@@ -1,0 +1,309 @@
+package traffic
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// ObservedIDRef is one domain object identifier observed in a 200/201 JSON response
+// (e.g. account_id, order_id, coverage_agreement, round, external_reference).
+type ObservedIDRef struct {
+	ObjectType string `json:"object_type"`
+	Identifier string `json:"identifier"`
+}
+
+// CapturedAuthArtifact summarizes a principal fingerprint and any object identifiers
+// observed on one captured 200/201 exchange. Raw credentials are hashed to a short
+// fingerprint and never returned verbatim.
+type CapturedAuthArtifact struct {
+	Host            string          `json:"host"`
+	ExchangeID      string          `json:"exchange_id"`
+	Method          string          `json:"method"`
+	URLTemplate     string          `json:"url_template"`
+	Status          int             `json:"status"`
+	AuthFingerprint string          `json:"auth_fingerprint"` // sha256[:12] of credential
+	AuthScheme      string          `json:"auth_scheme"`      // bearer|cookie|api_key
+	PrincipalLabel  string          `json:"principal_label"`
+	RoleLabel       string          `json:"role_label"`
+	ObservedIDs     []ObservedIDRef `json:"observed_ids,omitempty"`
+}
+
+var (
+	authHeaderLineRe   = regexp.MustCompile(`(?im)^Authorization\s*:\s*(.+)$`)
+	cookieHeaderLineRe = regexp.MustCompile(`(?im)^Cookie\s*:\s*(.+)$`)
+	apiKeyHeaderLineRe = regexp.MustCompile(`(?im)^X-(?:API-Key|Auth-Token|Session-Token)\s*:\s*(.+)$`)
+)
+
+// observedIDKeys are JSON key names that carry reusable domain object identifiers.
+var observedIDKeys = map[string]string{
+	"id":                 "object",
+	"uid":                "object",
+	"uuid":               "object",
+	"user_id":            "user",
+	"account_id":         "account",
+	"org_id":             "org",
+	"organization_id":    "org",
+	"tenant_id":          "tenant",
+	"team_id":            "team",
+	"project_id":         "project",
+	"order_id":           "order",
+	"invoice_id":         "invoice",
+	"case_id":            "case",
+	"document_id":        "document",
+	"file_id":            "file",
+	"agreement":          "agreement",
+	"coverage_agreement": "agreement",
+	"settlement":         "settlement",
+	"round":              "round",
+	"dispatch_id":        "dispatch",
+	"external_reference": "reference",
+	"dispatch_reference": "dispatch_reference",
+	"reference":          "reference",
+}
+
+func shortHash(v string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(v)))
+	return hex.EncodeToString(sum[:6]) // 12 hex chars
+}
+
+// decodeJWTClaims best-effort decodes the payload of a 3-segment JWT without verifying
+// signature (read-only metadata extraction for principal/role labeling).
+func decodeJWTClaims(token string) map[string]any {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 {
+		return nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return nil
+	}
+	return claims
+}
+
+// ExtractAuthArtifactFromExchange parses a captured exchange's request headers and
+// JSON response body into a principal fingerprint and observed object IDs.
+func ExtractAuthArtifactFromExchange(host, exID, method, urlTpl string, status int, reqHead string, respBody []byte) *CapturedAuthArtifact {
+	scheme := ""
+	credRaw := ""
+	var jwtClaims map[string]any
+
+	if m := authHeaderLineRe.FindStringSubmatch(reqHead); len(m) > 1 {
+		val := strings.TrimSpace(m[1])
+		if val != "" {
+			low := strings.ToLower(val)
+			if strings.HasPrefix(low, "bearer ") {
+				scheme = "bearer"
+				tok := strings.TrimSpace(val[7:])
+				credRaw = "bearer:" + tok
+				jwtClaims = decodeJWTClaims(tok)
+			} else {
+				scheme = "auth_header"
+				credRaw = "auth:" + val
+			}
+		}
+	}
+	if credRaw == "" {
+		if m := apiKeyHeaderLineRe.FindStringSubmatch(reqHead); len(m) > 1 {
+			val := strings.TrimSpace(m[1])
+			if val != "" {
+				scheme = "api_key"
+				credRaw = "apikey:" + val
+			}
+		}
+	}
+	if credRaw == "" {
+		if m := cookieHeaderLineRe.FindStringSubmatch(reqHead); len(m) > 1 {
+			val := strings.TrimSpace(m[1])
+			if val != "" && (strings.Contains(strings.ToLower(val), "sess") ||
+				strings.Contains(strings.ToLower(val), "token") ||
+				strings.Contains(strings.ToLower(val), "auth") ||
+				strings.Contains(strings.ToLower(val), "sid")) {
+				scheme = "cookie"
+				credRaw = "cookie:" + val
+			}
+		}
+	}
+
+	var ids []ObservedIDRef
+	seenID := map[string]bool{}
+	role := ""
+	principalLabel := ""
+
+	if jwtClaims != nil {
+		for _, k := range []string{"email", "preferred_username", "sub"} {
+			if s, ok := jwtClaims[k].(string); ok && strings.TrimSpace(s) != "" {
+				principalLabel = strings.TrimSpace(s)
+				break
+			}
+		}
+		for _, k := range []string{"role", "scope", "tier"} {
+			if s, ok := jwtClaims[k].(string); ok && strings.TrimSpace(s) != "" {
+				role = strings.TrimSpace(s)
+				break
+			}
+		}
+	}
+
+	trimmedBody := strings.TrimSpace(string(respBody))
+	if strings.HasPrefix(trimmedBody, "{") || strings.HasPrefix(trimmedBody, "[") {
+		var parsed any
+		if json.Unmarshal([]byte(trimmedBody), &parsed) == nil {
+			walkObservedJSON(parsed, "", 0, &ids, seenID, &principalLabel, &role)
+		}
+	}
+
+	if credRaw == "" && len(ids) == 0 {
+		return nil
+	}
+
+	fp := ""
+	if credRaw != "" {
+		fp = shortHash(credRaw)
+	}
+	if principalLabel == "" && fp != "" {
+		principalLabel = "principal_" + fp[:8]
+	}
+	if role == "" {
+		role = inferRoleFromURLOrCred(urlTpl, scheme)
+	}
+
+	return &CapturedAuthArtifact{
+		Host:            strings.ToLower(strings.TrimSpace(host)),
+		ExchangeID:      exID,
+		Method:          strings.ToUpper(strings.TrimSpace(method)),
+		URLTemplate:     urlTpl,
+		Status:          status,
+		AuthFingerprint: fp,
+		AuthScheme:      scheme,
+		PrincipalLabel:  principalLabel,
+		RoleLabel:       role,
+		ObservedIDs:     ids,
+	}
+}
+
+func inferRoleFromURLOrCred(urlTpl, scheme string) string {
+	low := strings.ToLower(urlTpl)
+	switch {
+	case strings.Contains(low, "admin"):
+		return "admin"
+	case strings.Contains(low, "dispatch"):
+		return "dispatcher"
+	case strings.Contains(low, "handset") || strings.Contains(low, "device"):
+		return "handset"
+	case scheme != "":
+		return "member"
+	default:
+		return "anonymous"
+	}
+}
+
+func walkObservedJSON(v any, parentKey string, depth int, out *[]ObservedIDRef, seen map[string]bool, principalLabel, role *string) {
+	if depth > 4 || len(*out) >= 16 {
+		return
+	}
+	switch node := v.(type) {
+	case map[string]any:
+		for k, val := range node {
+			lowK := strings.ToLower(k)
+			if s, ok := val.(string); ok {
+				s = strings.TrimSpace(s)
+				if s == "" || len(s) > 120 {
+					continue
+				}
+				if *principalLabel == "" && (lowK == "email" || lowK == "username") && len(s) <= 80 {
+					*principalLabel = s
+				}
+				if *role == "" && (lowK == "role" || lowK == "credential_type" || lowK == "account_type") && len(s) <= 40 {
+					*role = strings.ToLower(s)
+				}
+				if objType, ok := observedIDKeys[lowK]; ok {
+					// Avoid noisy generic boolean/short values or URLs.
+					if len(s) < 3 || strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.ContainsAny(s, " \t\n") {
+						continue
+					}
+					if objType == "object" && parentKey != "" {
+						objType = strings.ToLower(parentKey)
+					}
+					dedup := objType + "|" + s
+					if !seen[dedup] {
+						seen[dedup] = true
+						*out = append(*out, ObservedIDRef{ObjectType: objType, Identifier: s})
+					}
+				}
+			} else if f, ok := val.(float64); ok && f >= 1 && f == float64(int64(f)) {
+				if objType, ok := observedIDKeys[lowK]; ok && lowK != "id" || (lowK == "id" && parentKey != "") {
+					if objType == "object" && parentKey != "" {
+						objType = strings.ToLower(parentKey)
+					}
+					s := strings.TrimSpace(jsonNumberStr(int64(f)))
+					dedup := objType + "|" + s
+					if !seen[dedup] {
+						seen[dedup] = true
+						*out = append(*out, ObservedIDRef{ObjectType: objType, Identifier: s})
+					}
+				}
+			} else {
+				walkObservedJSON(val, k, depth+1, out, seen, principalLabel, role)
+			}
+		}
+	case []any:
+		limit := len(node)
+		if limit > 8 {
+			limit = 8
+		}
+		for i := 0; i < limit; i++ {
+			walkObservedJSON(node[i], parentKey, depth+1, out, seen, principalLabel, role)
+		}
+	}
+}
+
+func jsonNumberStr(n int64) string {
+	b, _ := json.Marshal(n)
+	return string(b)
+}
+
+// CapturedAuthArtifacts scans recent 200/201 exchanges for authenticated principal
+// fingerprints and structured domain object identifiers.
+func (t *Traffic) CapturedAuthArtifacts(ctx context.Context, since time.Time, limit int) ([]CapturedAuthArtifact, error) {
+	if t == nil || t.db == nil {
+		return nil, errors.New("traffic store is not open")
+	}
+	if limit <= 0 || limit > 5000 {
+		limit = 1000
+	}
+	rows, err := t.db.QueryContext(ctx, `
+SELECT e.id, e.host, e.method, COALESCE(e.url_template, e.url), e.status, b.req_head, b.resp_body
+FROM exchanges e JOIN exchange_bodies b ON b.id = e.id
+WHERE e.ts >= ? AND e.status IN (200, 201)
+  AND (b.req_head LIKE '%Authorization:%' OR b.req_head LIKE '%Cookie:%' OR CAST(b.resp_body AS TEXT) LIKE '{%')
+ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []CapturedAuthArtifact
+	for rows.Next() {
+		var exID, host, method, urlTpl, reqHead string
+		var status int
+		var respBody []byte
+		if err := rows.Scan(&exID, &host, &method, &urlTpl, &status, &reqHead, &respBody); err != nil {
+			return out, err
+		}
+		if art := ExtractAuthArtifactFromExchange(host, exID, method, urlTpl, status, reqHead, respBody); art != nil {
+			out = append(out, *art)
+		}
+	}
+	return out, rows.Err()
+}

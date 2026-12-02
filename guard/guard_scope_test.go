@@ -338,3 +338,38 @@ func TestEgressScopeDefaultWarns(t *testing.T) {
 		t.Fatal("strict mode did not block the out-of-scope host")
 	}
 }
+
+// Explicit program exclusions (task_scope_exclusion) must ALWAYS be hard-blocked even
+// when scopeMode is ScopeModeWarn, while non-excluded recon hosts stay unblocked.
+func TestGuardHardBlocksExplicitExclusionInWarnMode(t *testing.T) {
+	g := New() // default ScopeModeWarn
+	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) {
+		return host == "cursor.sh" || strings.HasSuffix(host, ".cursor.sh"), true, nil
+	})
+	g.SetExclusionCheck(func(_ int64, host string) (bool, string, error) {
+		if host == "authenticator.cursor.sh" {
+			return true, "program out-of-scope exclusion (authenticator.cursor.sh)", nil
+		}
+		return false, "", nil
+	})
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 2518})
+
+	// Excluded host inside an otherwise-wildcard domain MUST be hard-blocked.
+	oosEv := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":"curl -s https://authenticator.cursor.sh/login"}`)}
+	res, blocked := g.enforceScope(ctx, oosEv, "curl -s https://authenticator.cursor.sh/login")
+	if !blocked || res.Decision != "block" || !strings.Contains(res.Message, "program policy exclusion") {
+		t.Fatalf("expected explicit exclusion hard-block, got blocked=%v res=%+v", blocked, res)
+	}
+
+	// Sibling in-scope host stays allowed.
+	okEv := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":"curl -s https://api2.cursor.sh/health"}`)}
+	if _, blocked := g.enforceScope(ctx, okEv, "curl -s https://api2.cursor.sh/health"); blocked {
+		t.Fatal("in-scope sibling host was blocked")
+	}
+
+	// Non-excluded recon host still warns without blocking in default ScopeModeWarn.
+	reconEv := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":"curl -s https://random-recon-api.org/search"}`)}
+	if _, blocked := g.enforceScope(ctx, reconEv, "curl -s https://random-recon-api.org/search"); blocked {
+		t.Fatal("non-excluded recon host should not be hard-blocked in warn mode")
+	}
+}

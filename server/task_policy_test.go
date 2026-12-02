@@ -154,3 +154,50 @@ func TestResolveTaskUASuffixIdentityRules(t *testing.T) {
 		t.Fatalf("placeholder literal = %q, want resolved (alice7)", got)
 	}
 }
+
+func TestParseOutOfScopeHostsAndRuntimePolicy(t *testing.T) {
+	desc2518 := `In-scope assets:
+cursor.sh
+*.x.ai
+
+Out-of-scope assets (NOT authorized — do not test; listed only to avoid them):
+authenticator.cursor.sh
+https://legacy.example.org/admin
+- *.blocked-partner.net [WILDCARD]`
+
+	hosts := parseOutOfScopeHosts(desc2518)
+	want := map[string]bool{
+		"authenticator.cursor.sh": true,
+		"legacy.example.org":      true,
+		"blocked-partner.net":     true,
+	}
+	if len(hosts) != len(want) {
+		t.Fatalf("parseOutOfScopeHosts = %v, want 3 hosts", hosts)
+	}
+	for _, h := range hosts {
+		if !want[h] {
+			t.Fatalf("unexpected OOS host %q in %v", h, hosts)
+		}
+	}
+
+	// Rate limit: picks strictest across RPS (2/s) and RPM (60/min = 1/s).
+	desc2519 := `Do not exceed 2 requests per second per endpoint and 60 requests per minute per source IP.
+Requests to program APIs may only be sent when carrying the headers User-Agent: HackerOne/<researcher-handle> and X-HackerOne: <researcher-handle>.`
+	if got := parsePolicyRateLimitRPS(desc2519); got < 0.99 || got > 1.01 {
+		t.Fatalf("parsePolicyRateLimitRPS = %v, want 1.0 (strictest of 2/s and 60/min)", got)
+	}
+	if got := parsePolicyRateLimitRPS("rate limit is 20 requests/second (bursts to 40)"); got != 20 {
+		t.Fatalf("parsePolicyRateLimitRPS(20/s) = %v, want 20", got)
+	}
+
+	// Required headers resolve from configured handle and never emit placeholders.
+	t.Setenv("OBSIDRA_HACKERONE_USERNAME", "")
+	if hdrs := parseRequiredPolicyHeaders(nil, desc2519); len(hdrs) != 0 {
+		t.Fatalf("unconfigured handle must not emit placeholder headers, got %v", hdrs)
+	}
+	t.Setenv("OBSIDRA_HACKERONE_USERNAME", "bugdotexe")
+	hdrs := parseRequiredPolicyHeaders(nil, desc2519)
+	if hdrs["X-HackerOne"] != "bugdotexe" || hdrs["User-Agent"] != "HackerOne/bugdotexe" {
+		t.Fatalf("parseRequiredPolicyHeaders = %v, want X-HackerOne=bugdotexe and User-Agent=HackerOne/bugdotexe", hdrs)
+	}
+}

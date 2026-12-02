@@ -46,14 +46,11 @@ type Guard struct {
 	// this package cannot import db or agent, the server wires it; nil disables the
 	// egress gate (bare guard, tests).
 	scopeCheck func(taskID int64, host string) (allowed, declared bool, err error)
-	// scopeMode is "warn" (default) or "block". HARDCODED HOST BLOCKING WAS THE WRONG
-	// MODEL: an allowlist cannot enumerate recon services (rdap.arin.net was refused
-	// minutes after a list update), and it was never a security boundary anyway (a raw
-	// socket bypasses a text scan). The only class that is never a legitimate target —
-	// loopback / private / link-local / CGNAT / cloud metadata — is refused at the
-	// network layer (recorder netguard + host firewall). Everything else is *recorded*
-	// and surfaced to the operator; strict blocking stays available as a setting.
-	scopeMode string
+	// exclusionCheck reports whether a host is EXPLICITLY excluded out-of-scope by the
+	// program policy (task_scope_exclusion). Unlike unknown recon/CDN hosts (which warn
+	// in default ScopeModeWarn), explicit program exclusions are ALWAYS hard-blocked.
+	exclusionCheck func(taskID int64, host string) (excluded bool, reason string, err error)
+	scopeMode      string
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -85,6 +82,12 @@ func (g *Guard) Hooks() *hook.Registry { return g.reg }
 // declared scope stays permissive (the historical model), a declared scope is default-deny.
 func (g *Guard) SetScopeCheck(fn func(taskID int64, host string) (allowed, declared bool, err error)) {
 	g.scopeCheck = fn
+}
+
+// SetExclusionCheck wires the per-task explicit out-of-scope deny check. Hosts matched
+// here are always blocked even when scopeMode is ScopeModeWarn.
+func (g *Guard) SetExclusionCheck(fn func(taskID int64, host string) (excluded bool, reason string, err error)) {
+	g.exclusionCheck = fn
 }
 
 // ScopeModeWarn records an out-of-scope destination and lets the call proceed;
@@ -354,9 +357,10 @@ func egressExemptHost(host string) bool {
 	return false
 }
 
-// enforceScope blocks a tool call whose URL hosts are outside the task's declared scope.
+// enforceScope checks URL hosts against explicit program exclusions (always hard-blocked)
+// and the task's declared scope (warn by default, block in ScopeModeBlock).
 func (g *Guard) enforceScope(ctx context.Context, ev hook.Event, cmd string) (hook.Result, bool) {
-	if g.scopeCheck == nil {
+	if g.scopeCheck == nil && g.exclusionCheck == nil {
 		return hook.Result{}, false
 	}
 	taskID := runctx.From(ctx).TaskID
@@ -364,6 +368,19 @@ func (g *Guard) enforceScope(ctx context.Context, ev hook.Event, cmd string) (ho
 		return hook.Result{}, false
 	}
 	for _, host := range egressHosts(ev.ToolName, ev.Input, cmd) {
+		// 1. Explicit program out-of-scope exclusions ALWAYS hard-block (even in warn mode).
+		if g.exclusionCheck != nil {
+			excluded, reason, err := g.exclusionCheck(taskID, host)
+			if err != nil {
+				return g.block(ev.ToolName, "out-of-scope exclusion check failed: "+err.Error(), cmd), true
+			}
+			if excluded {
+				return g.block(ev.ToolName, "program policy exclusion: "+host+" is explicitly out of scope ("+reason+"); do not probe or target excluded assets", cmd), true
+			}
+		}
+		if g.scopeCheck == nil {
+			continue
+		}
 		allowed, declared, err := g.scopeCheck(taskID, host)
 		if err != nil {
 			return g.block(ev.ToolName, "egress scope check failed: "+err.Error(), cmd), true
