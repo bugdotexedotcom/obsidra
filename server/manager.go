@@ -495,6 +495,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		m.globalProxy = strings.TrimSpace(v)
 	}
 	if m.traffic != nil {
+		m.traffic.SetUpstreamFailOpen(true)
 		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
 			log.Printf("[proxy] global proxy %q is invalid, ignored: %v", m.globalProxy, err)
 		}
@@ -843,6 +844,9 @@ func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 func (m *Manager) ProxyAddr() string {
 	if m.traffic != nil && m.TrafficEnabled() {
 		return m.traffic.ProxyAddr()
+	}
+	if m.traffic != nil {
+		return m.traffic.HealthyUpstreamProxy()
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()

@@ -1,6 +1,9 @@
 package traffic
 
-import "testing"
+import (
+	"net"
+	"testing"
+)
 
 func TestValidateProxyURL(t *testing.T) {
 	ok := []string{
@@ -76,5 +79,42 @@ func TestProxyAddr(t *testing.T) {
 		if got != c.want {
 			t.Errorf("ProxyAddr(%q) = %q, want %q", c.addr, got, c.want)
 		}
+	}
+}
+
+func TestUpstreamProxyFailoverAndAutoRecovery(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	tr := &Traffic{}
+	tr.SetUpstreamFailOpen(true)
+	if err := tr.SetUpstreamProxy("http://" + addr); err != nil {
+		t.Fatalf("SetUpstreamProxy: %v", err)
+	}
+
+	// 1. Upstream listener is alive -> returns the configured proxy URL.
+	if got := tr.healthyUpstream(); got == nil || got.Host != addr {
+		t.Fatalf("healthyUpstream when alive = %v, want %s", got, addr)
+	}
+
+	// 2. Upstream listener dies and health cache is invalidated (as on RequestError) ->
+	// automatically fails over to nil (direct dial) instead of blackholing with 502.
+	_ = ln.Close()
+	tr.invalidateUpstreamHealth()
+	if got := tr.healthyUpstream(); got != nil {
+		t.Fatalf("healthyUpstream when down = %v, want nil (direct dial failover)", got)
+	}
+
+	// 3. Upstream listener restarts on the same address -> automatically recovers.
+	ln2, err := net.Listen("tcp", addr)
+	if err != nil {
+		t.Skipf("could not rebind %s for recovery check: %v", addr, err)
+	}
+	defer ln2.Close()
+	tr.invalidateUpstreamHealth()
+	if got := tr.healthyUpstream(); got == nil || got.Host != addr {
+		t.Fatalf("healthyUpstream after recovery = %v, want %s", got, addr)
 	}
 }

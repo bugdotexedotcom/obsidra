@@ -187,6 +187,16 @@ type Traffic struct {
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
 	// so no host escapes it. Hot-swappable at runtime via SetUpstreamProxy.
 	upstream atomic.Pointer[url.URL]
+	// upstreamFailOpen controls whether an unreachable upstream proxy falls back to
+	// direct dialing (true for the instance-wide recording proxy :8788 so a dead or
+	// restarting egress gateway never blackholes hunting/browsing with 502) or fails
+	// closed (false, the default for per-task jump hosts tested by TestTaskJumpFailsClosed).
+	upstreamFailOpen        atomic.Bool
+	upstreamHealthMu        sync.Mutex
+	upstreamHealthHost      string
+	upstreamHealthReachable bool
+	upstreamHealthCheckedAt time.Time
+	upstreamHealthLogged    bool
 	// picker, when set, chooses the upstream per request (a task's rotating proxy
 	// pool). It takes precedence over the static upstream.
 	picker     atomic.Pointer[func(*http.Request) (*url.URL, error)]
@@ -260,7 +270,7 @@ func Open(dir, addr string) (*Traffic, error) {
 		if fn := t.picker.Load(); fn != nil {
 			return (*fn)(r)
 		}
-		return t.upstream.Load(), nil
+		return t.healthyUpstream(), nil
 	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
@@ -485,6 +495,13 @@ func (t *Traffic) ProxyAddr() string {
 	return "http://" + t.addr
 }
 
+// SetUpstreamFailOpen enables or disables automatic failover to direct dialing
+// when the configured upstream proxy's TCP listener is unreachable.
+func (t *Traffic) SetUpstreamFailOpen(v bool) {
+	t.upstreamFailOpen.Store(v)
+	t.invalidateUpstreamHealth()
+}
+
 // SetUpstreamProxy points every captured request at a global egress proxy
 // (http/https/socks5, optional user:pass in the URL). An empty raw string clears
 // it, restoring direct dialing. The change is atomic and takes effect on the next
@@ -493,6 +510,7 @@ func (t *Traffic) ProxyAddr() string {
 func (t *Traffic) SetUpstreamProxy(raw string) error {
 	if strings.TrimSpace(raw) == "" {
 		t.upstream.Store(nil)
+		t.invalidateUpstreamHealth()
 		return nil
 	}
 	u, err := ValidateProxyURL(raw)
@@ -500,7 +518,97 @@ func (t *Traffic) SetUpstreamProxy(raw string) error {
 		return err
 	}
 	t.upstream.Store(u)
+	t.invalidateUpstreamHealth()
 	return nil
+}
+
+func (t *Traffic) invalidateUpstreamHealth() {
+	t.upstreamHealthMu.Lock()
+	t.upstreamHealthCheckedAt = time.Time{}
+	t.upstreamHealthMu.Unlock()
+}
+
+func upstreamDialAddr(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if u.Port() != "" {
+		return u.Host
+	}
+	switch u.Scheme {
+	case "https":
+		return net.JoinHostPort(u.Hostname(), "443")
+	case "socks5":
+		return net.JoinHostPort(u.Hostname(), "1080")
+	default:
+		return net.JoinHostPort(u.Hostname(), "80")
+	}
+}
+
+// healthyUpstream returns the configured global upstream proxy when its TCP
+// listener is reachable, or nil (direct dial failover) when the proxy is down.
+// Reachability is cached for 5s when healthy and re-probed every 2s when down
+// (or immediately after a request error) so recovery is automatic.
+func (t *Traffic) healthyUpstream() *url.URL {
+	u := t.upstream.Load()
+	if u == nil {
+		return nil
+	}
+	if !t.upstreamFailOpen.Load() {
+		return u
+	}
+	addr := upstreamDialAddr(u)
+	if addr == "" {
+		return nil
+	}
+	now := time.Now()
+	t.upstreamHealthMu.Lock()
+	ttl := 5 * time.Second
+	if !t.upstreamHealthReachable {
+		ttl = 2 * time.Second
+	}
+	if t.upstreamHealthHost == addr && !t.upstreamHealthCheckedAt.IsZero() && now.Sub(t.upstreamHealthCheckedAt) < ttl {
+		ok := t.upstreamHealthReachable
+		t.upstreamHealthMu.Unlock()
+		if ok {
+			return u
+		}
+		return nil
+	}
+	t.upstreamHealthMu.Unlock()
+
+	conn, err := net.DialTimeout("tcp", addr, 600*time.Millisecond)
+	if err == nil {
+		_ = conn.Close()
+	}
+	reachable := err == nil
+
+	t.upstreamHealthMu.Lock()
+	if !reachable && (t.upstreamHealthHost != addr || t.upstreamHealthReachable || !t.upstreamHealthLogged) {
+		log.Printf("[traffic] upstream proxy %s unreachable (%v); failing over to direct egress (auto-recovery probing every 2s)", addr, err)
+		t.upstreamHealthLogged = true
+	} else if reachable && t.upstreamHealthHost == addr && !t.upstreamHealthReachable && t.upstreamHealthLogged {
+		log.Printf("[traffic] upstream proxy %s recovered; resuming proxied egress", addr)
+		t.upstreamHealthLogged = false
+	}
+	t.upstreamHealthHost = addr
+	t.upstreamHealthReachable = reachable
+	t.upstreamHealthCheckedAt = time.Now()
+	t.upstreamHealthMu.Unlock()
+
+	if reachable {
+		return u
+	}
+	return nil
+}
+
+// HealthyUpstreamProxy returns the configured upstream proxy URL string when
+// its TCP listener is reachable, or "" when unconfigured or currently down.
+func (t *Traffic) HealthyUpstreamProxy() string {
+	if u := t.healthyUpstream(); u != nil {
+		return u.String()
+	}
+	return ""
 }
 
 // ValidateProxyURL parses and checks a proxy URL (http/https/socks5, optional
@@ -685,7 +793,10 @@ func (s *sink) Response(f *mproxy.Flow) {
 // the failure looks proxy/protocol-caused (h2 quirks, HEAD-with-body, protocol
 // errors) — not a plain target-unreachable error — we flag the host for
 // transparent passthrough so future requests to it succeed instead of dying.
-func (s *sink) RequestError(f *mproxy.Flow, err error) { s.t.maybePassthrough(f, err) }
+func (s *sink) RequestError(f *mproxy.Flow, err error) {
+	s.t.invalidateUpstreamHealth()
+	s.t.maybePassthrough(f, err)
+}
 
 // maybePassthrough marks a host to be tunneled transparently on the next
 // connection, but only for errors the proxy itself caused — a target that is
