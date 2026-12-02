@@ -2650,3 +2650,20 @@ CREATE INDEX IF NOT EXISTS idx_coverage_ledger_history_task ON coverage_ledger_h
 
 ALTER TABLE tasks ADD COLUMN IF NOT EXISTS end_reason TEXT NOT NULL DEFAULT '';
 
+
+-- 43: identities the engine itself minted on a target (accounts, centres, tenants), so a
+-- self-poisoned existence oracle ("409 email_taken") is never mistaken for a seeded
+-- tenant. Fed from captured traffic (POST /accounts|/signup|/centres 201) and from the
+-- test-account vault, never from model prose.
+CREATE TABLE IF NOT EXISTS target_identities (
+    id            BIGSERIAL PRIMARY KEY,
+    task_id       BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    kind          TEXT NOT NULL DEFAULT 'account' CHECK (kind IN ('account','centre','tenant')),
+    identifier    TEXT NOT NULL,
+    host          TEXT NOT NULL DEFAULT '',
+    source        TEXT NOT NULL DEFAULT 'traffic' CHECK (source IN ('traffic','agent','vault')),
+    first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, kind, identifier)
+);
+CREATE INDEX IF NOT EXISTS idx_target_identities_task ON target_identities(task_id, kind);

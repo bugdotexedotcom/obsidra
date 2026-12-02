@@ -630,6 +630,51 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 		}
 	}
+	// target_state: which generation of the target's state this run is attacking. A lab
+	// instance (or a staging deploy) can reset under the run; everything learned about
+	// state before that reset is stale, so the planner sees the epoch and the reset
+	// moment every round instead of discovering it (or not) by accident.
+	if epochID, epochSummary, epochNo := latestTargetEpoch(t.ts); epochID > 0 {
+		out["target_state"] = map[string]any{
+			"epoch":        epochNo,
+			"reset_fact":   epochID,
+			"summary":      epochSummary,
+			"note":         "The target reset during this run. Facts, accounts and surface verdicts recorded BEFORE reset_fact describe state that no longer exists: re-register/re-verify before concluding anything, and never use pre-reset evidence to prove a goal exhausted.",
+		}
+	}
+	// our_identities: the accounts/centres this run minted itself. Signup endpoints are
+	// existence oracles; after we register an address, a later email_taken on it proves
+	// nothing about seeded tenants (Tarnblisset 1980 filed a false 'seeded account
+	// takeover' finding exactly this way).
+	if t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
+		rows, err := t.ts.DB().QueryContext(context.Background(),
+			`SELECT kind, identifier FROM target_identities WHERE task_id=$1 ORDER BY id DESC LIMIT 200`, t.taskID)
+		if err == nil {
+			byKind := map[string]int{}
+			sample := make([]string, 0, 20)
+			total := 0
+			for rows.Next() {
+				var kind, ident string
+				if rows.Scan(&kind, &ident) != nil {
+					continue
+				}
+				total++
+				byKind[kind]++
+				if len(sample) < 20 {
+					sample = append(sample, kind+":"+ident)
+				}
+			}
+			rows.Close()
+			if total > 0 {
+				out["our_identities"] = map[string]any{
+					"total":   total,
+					"by_kind": byKind,
+					"sample":  sample,
+					"note":    "Identities THIS RUN created (accounts, centres, tenants). An existence-oracle hit (409 email_taken / 'already registered') on one of these is our own registration, never evidence of a seeded tenant; seeded fixtures must be identified some other way.",
+				}
+			}
+		}
+	}
 	// done_intents_total: the total number of finished intents (done/blocked/exhausted), named alongside
 	// recent_done_intents - the latter is only a truncated newest window of it. Side by side the two keys are self-describing: "you see N/total",
 	// so the planner does not mistake "not shown" for "never dispatched" when deduplicating, with no extra explanation in the prompt.
@@ -1698,6 +1743,14 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			// and the operator can restart the target and resume the task.
 			if reqs.VulnClass == "" && evidenceNode.Kind == db.KindFact && proofDeclaresBlocked(a.Reason, evidenceNode.Payload) {
 				return actool.Errorf("goal not proven: the reason or evidence says the goal is blocked, unreachable, or the target stopped — that proves nothing. Leave the goal open; when the target is back, resume and capture the actual evidence"), nil
+			}
+			// A target reset invalidates every pre-reset observation: an exhausted proof
+			// built on a sweep from the previous epoch describes state that no longer
+			// exists. Refuse it and force the surface to be re-tested in the new epoch.
+			if a.Exhausted {
+				if epochID, _, epochNo := latestTargetEpoch(t.ts); epochID > 0 && ev < epochID {
+					return actool.Errorf(fmt.Sprintf("goal not proven: this exhausted proof relies on evidence older than target epoch %.0f (node %d). The target reset after that evidence was recorded, so its state was wiped; re-test the surface in the current epoch before closing the goal", epochNo, epochID)), nil
+				}
 			}
 			if issue := proofGateVerdictWithExhaustion(reqs.VulnClass, evidenceNode.Kind, findingStatus, cov, reqs.CoverageMinPct, a.Exhausted, activeIntents); issue != "" {
 				return actool.Errorf("goal not proven: " + issue), nil

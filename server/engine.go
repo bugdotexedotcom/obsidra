@@ -148,6 +148,12 @@ type Engine struct {
 	workMu sync.Mutex
 	work   map[int64]*workExecution
 
+	// Target lifecycle tracking: the last probe class per task and the epoch counter
+	// bumped on every detected reset. See server/target_state.go.
+	targetStateStarted sync.Map // taskID -> bool, dedupes the probe loop
+	targetState        sync.Map // taskID -> string, last probe class
+	targetEpoch        sync.Map // taskID -> int64, current epoch
+
 	// steerBox queues planner course-corrections for a running work (keyed by intent
 	// id). The worker's PreToolUse hook drains it before its next tool call and hands
 	// the message to the model (blocking that call) so it re-plans — no kill needed.
@@ -906,6 +912,7 @@ func (e *Engine) Run(ctx context.Context, t *Task) {
 		runTaskRoutine(rt, func(loopCtx context.Context) { e.workerLoop(loopCtx, t, name) })
 	}
 	e.startDeadlineCoordinator(ctx, t) // task-level timeout timer (only when timeout>0; deduped)
+	e.startTargetStateMonitor(ctx, t)  // target epoch/reset detection (deduped)
 	e.startNoResultCoordinator(ctx, t) // idle-findings checkpoint (only when configured; deduped)
 	// Only kick the first planning round when there is no active intent at all (open+running). For a task with a seed intent the seed is already
 	// open, or a worker started above already claimed it and made it running — both count as "there is work", so always skip

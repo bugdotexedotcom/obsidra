@@ -25,7 +25,7 @@ import (
 // database (a new column, constraint, index or trigger, or a data backfill) and bump
 // schemaVersion. Even a new CREATE TABLE IF NOT EXISTS needs a bump: a database created
 // before it must run the script once more to get the table.
-const schemaVersion = 42 // 42: coverage_ledger, coverage_ledger_history, task_credentials, tasks.end_reason
+const schemaVersion = 43 // 43: target_identities (engine-minted accounts/centres)
 // 41: canonical_routes, canonical_inputs, test_principals, observed_objects, auth_matrix_cells, hypotheses
 
 // 37: host-executed artifact receipts (finding_receipts)

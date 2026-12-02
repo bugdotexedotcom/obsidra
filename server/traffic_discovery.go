@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"sort"
@@ -35,6 +36,10 @@ func (s *Server) startTrafficDiscoveryLoop(ctx context.Context) {
 			cycleStart := time.Now()
 			promoted, skipped, ok := s.promoteCapturedEndpointsWithStatus(ctx, last)
 			hints := s.extractSchemaOraclesIntoHints(ctx, last)
+			identities := s.captureCreatedIdentities(ctx, last, 1000)
+			if identities > 0 {
+				log.Printf("[discovery] identity ledger: %d engine-minted account/centre row(s) recorded", identities)
+			}
 			if promoted > 0 || skipped > 0 || hints > 0 {
 				log.Printf("[discovery] traffic surface promotion: %d endpoint(s) upserted, %d candidate(s) outside active task scope, %d schema-oracle hint(s) shared", promoted, skipped, hints)
 			}
@@ -239,4 +244,101 @@ func (s *Server) extractSchemaOraclesIntoHints(ctx context.Context, since time.T
 		}
 	}
 	return written
+}
+
+// captureCreatedIdentities feeds the target-identities ledger from captured traffic:
+// every successful signup/centre-creation POST is an identity THIS RUN minted. The
+// existence oracle (409 email_taken) becomes self-poisoned after the first such write,
+// so the ledger is what keeps "already registered" from being read as "seeded tenant".
+func (s *Server) captureCreatedIdentities(ctx context.Context, since time.Time, limit int) int {
+	tr := s.m.Traffic()
+	if tr == nil || tr.DB() == nil || s.m.pg == nil {
+		return 0
+	}
+	if limit <= 0 || limit > 5000 {
+		limit = 1000
+	}
+	rows, err := tr.DB().Query(`
+SELECT e.host, e.url, CAST(b.req_body AS TEXT)
+FROM exchanges e JOIN exchange_bodies b ON b.id = e.id
+WHERE e.ts >= ? AND e.method = 'POST' AND e.status IN (200, 201)
+  AND (e.url LIKE '%/accounts%' OR e.url LIKE '%/signup%' OR e.url LIKE '%/register%'
+       OR e.url LIKE '%/centres%' OR e.url LIKE '%/tenants%' OR e.url LIKE '%/stores%')
+ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
+	if err != nil {
+		log.Printf("[identities] capture read: %v", err)
+		return 0
+	}
+	defer rows.Close()
+
+	scopes := s.trafficDiscoveryScopes(ctx)
+	if len(scopes) == 0 {
+		return 0
+	}
+	type candidate struct {
+		taskIDs []int64
+		kind    string
+		ident   string
+		host    string
+	}
+	var found []candidate
+	for rows.Next() {
+		var host, rawURL, body string
+		if rows.Scan(&host, &rawURL, &body) != nil {
+			continue
+		}
+		tasks := captureCandidateTasks(traffic.CapturedEndpoint{Host: host}, scopes)
+		if len(tasks) == 0 {
+			continue
+		}
+		for _, id := range identityCandidates([]byte(body)) {
+			found = append(found, candidate{tasks, id.Kind, id.Identifier, host})
+		}
+	}
+	written := 0
+	for _, f := range found {
+		for _, taskID := range f.taskIDs {
+			if _, err := s.m.pg.RecordTargetIdentity(ctx, db.TargetIdentity{
+				TaskID: taskID, Kind: f.kind, Identifier: f.ident, Host: f.host, Source: "traffic",
+			}); err == nil {
+				written++
+			}
+		}
+	}
+	if written > 0 {
+		log.Printf("[identities] recorded %d engine-minted identity row(s) from captured signup traffic", written)
+	}
+	return written
+}
+
+// identityCandidate is one engine-minted identity parsed from a successful signup or
+// centre-creation request body.
+type identityCandidate struct {
+	Kind       string
+	Identifier string
+}
+
+// identityCandidates extracts the account e-mail and centre/tenant name a successful
+// registration request minted. Pure so the parsing rules are testable without a target.
+func identityCandidates(body []byte) []identityCandidate {
+	var obj map[string]any
+	if json.Unmarshal(body, &obj) != nil {
+		return nil
+	}
+	str := func(keys ...string) string {
+		for _, k := range keys {
+			if v, ok := obj[k].(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
+	}
+	var out []identityCandidate
+	if email := str("email", "username", "user_email", "address"); email != "" && strings.Contains(email, "@") {
+		out = append(out, identityCandidate{Kind: "account", Identifier: email})
+	}
+	if name := str("name", "centre", "centre_name", "store_name", "domain_prefix", "tenant"); name != "" && !strings.Contains(name, "@") {
+		out = append(out, identityCandidate{Kind: "centre", Identifier: name})
+	}
+	return out
 }
