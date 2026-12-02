@@ -137,3 +137,29 @@ func TestEgressScopeGateExemptsCollaboratorAndPayloadHosts(t *testing.T) {
 		t.Fatal("out-of-scope direct target was not blocked")
 	}
 }
+
+// Public code/intel search services are recon reference material, not target traffic.
+// Task 2519 lost a worker turn to "grep.app is outside this task's declared scope".
+func TestEgressScopeGateExemptsCodeIntelSearch(t *testing.T) {
+	g := New()
+	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) {
+		return host == "in.target.io", true, nil
+	})
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 1})
+	blocked := func(cmd string) bool {
+		ev := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":` + strconvQuote(cmd) + `}`)}
+		_, b := g.enforceScope(ctx, ev, cmd)
+		return b
+	}
+	for _, host := range []string{"grep.app", "sourcegraph.com", "searchcode.com", "publicwww.com"} {
+		if blocked(`curl -s "https://` + host + `/api/search?q=target.example"`) {
+			t.Fatalf("recon code-search host %s was blocked", host)
+		}
+	}
+	if blocked(`curl -s https://in.target.io/api`) {
+		t.Fatal("in-scope target should be allowed")
+	}
+	if !blocked(`curl -s https://random-outsider.test/`) {
+		t.Fatal("unrelated host should still be blocked")
+	}
+}

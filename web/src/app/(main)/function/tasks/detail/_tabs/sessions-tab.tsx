@@ -649,6 +649,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // SSE connection state — surfaced so a dropped realtime link is visible, never
   // silently shown as "no messages".
   const [sseLive, setSseLive] = React.useState(false);
+  // Bumping this re-runs the bootstrap effect, which rebuilds the snapshot cursor and
+  // reopens the task SSE with fresh handlers. Used when a stream has to be recreated
+  // (tab regained focus, or a dead stream must be replaced) — EventSource cannot have
+  // its URL or handlers swapped in place.
+  const [streamEpoch, setStreamEpoch] = React.useState(0);
   // Whole-task token total (all agents), polled from the backend aggregate.
   const [taskTokens, setTaskTokens] = React.useState<TokenTotal | null>(null);
   const [sessionTokens, setSessionTokens] = React.useState<Record<string, SessionTokenUsage>>({});
@@ -885,6 +890,37 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     return () => clearInterval(id);
   }, []);
 
+  // A hidden tab must not hold a stream: Chrome allows only 6 HTTP/1.1 connections per
+  // host, and this console is served over plain HTTP (no multiplexing). With several
+  // Obsidra tabs open, every background tab's long-lived SSE ate a slot until the
+  // visible tab's stream could not reconnect — the permanent "Reconnecting" badge.
+  // Close the stream while hidden and rebuild it on return; a watchdog does the same
+  // for a stream that dies while the tab IS visible.
+  React.useEffect(() => {
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        esRef.current?.close();
+        esRef.current = null;
+        setSseLive(false);
+      } else {
+        setStreamEpoch((n) => n + 1);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => document.removeEventListener("visibilitychange", onVisibility);
+  }, []);
+
+  React.useEffect(() => {
+    if (sseLive) return;
+    const timer = setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      // Rebuild the stream through the bootstrap effect: closes the dead one and reopens
+      // at a freshly read cursor, so a lost link cannot leave the badge stuck forever.
+      setStreamEpoch((n) => n + 1);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [sseLive]);
+
   // ── first load + single task SSE ────────────────────────────────────────────────
   // On task open: load Main's latest page, take the task-level snapshot cursor from
   // it, THEN open ONE task SSE at since=snapshot_cursor. History covers id≤cursor and
@@ -1062,7 +1098,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       esRef.current?.close();
       esRef.current = null;
     };
-  }, [taskId, patchStore]);
+  }, [taskId, patchStore, streamEpoch]);
 
   React.useEffect(() => {
     let active = true;

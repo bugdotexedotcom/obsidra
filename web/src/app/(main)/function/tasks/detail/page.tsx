@@ -303,7 +303,21 @@ function TaskDetailInner() {
         .task(id)
         .then((task) => {
           if (taskLoadInFlight.current !== id) return;
-          setTask(task);
+          // The task row does NOT carry engine_mode / in_flight / goal counters (they
+          // are computed by /api/stats). Replacing state wholesale therefore wiped the
+          // live values on every 5s poll and the header fell back to "Idle" between the
+          // task poll and the stats poll — the badge flapped Idle↔Exploring all day.
+          // Keep the last server-computed values when this payload does not carry them.
+          setTask((prev) => {
+            if (!prev || prev.id !== id) return task;
+            return {
+              ...task,
+              engine_mode: task.engine_mode ?? prev.engine_mode,
+              in_flight: task.in_flight ?? prev.in_flight,
+              goals_total: task.goals_total ?? prev.goals_total,
+              goals_met: task.goals_met ?? prev.goals_met,
+            };
+          });
           setPaused(task.paused ?? false);
         })
         .catch(() => {

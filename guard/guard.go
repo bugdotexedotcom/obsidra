@@ -217,6 +217,11 @@ func egressExemptHost(host string) bool {
 		"urlscan.io", "otx.alienvault.com", "securitytrails.com", "shodan.io",
 		"censys.io", "virustotal.com", "haveibeenpwned.com", "hackerone.com",
 		"bugcrowd.com", "intigriti.com", "yeswehack.com",
+		// public code/intel search: a recon run legitimately greps these for leaked
+		// endpoints, keys and config. They are reference services, never target traffic
+		// (blocking them just burns a worker turn: task 2519 lost one to grep.app).
+		"grep.app", "sourcegraph.com", "searchcode.com", "publicwww.com",
+		"builtwith.com", "wappalyzer.com", "codeberg.org", "gitlab.io",
 		// out-of-band collaborator transports: these are callback listeners the worker
 		// embeds in payloads, never target endpoints. Without the exemption the raw-text
 		// URL scan blocks the very SSRF/CORS/jku probes that prove out-of-band bugs.
