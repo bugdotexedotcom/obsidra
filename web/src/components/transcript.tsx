@@ -19,7 +19,7 @@ import {
 import { toast } from "sonner";
 
 import { ApprovalDetail } from "@/components/approval-records";
-import { ContentValue } from "@/components/content/content-value";
+import { type ContentSection, ContentValue } from "@/components/content/content-value";
 import { Markdown } from "@/components/markdown";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -372,6 +372,7 @@ function ToolBlock({
   const [open, setOpen] = React.useState(focused);
   const targetRef = React.useRef<HTMLElement>(null);
   const [detail, setDetail] = React.useState<string | null>(null);
+  const [sections, setSections] = React.useState<ContentSection[] | null>(null);
   // what we last loaded, keyed by the underlying step seqs. When the tool result
   // arrives after we expanded mid-run (command only), this key changes and the
   // effect below re-fetches — so the output shows up instead of being cached out.
@@ -397,9 +398,25 @@ function ToolBlock({
   React.useEffect(() => {
     if (!open || loadedKey.current === detailKey) return;
     let live = true;
-    const segs: { label: string; seq: number }[] = [];
-    if (use) segs.push({ label: "Command", seq: use.seq });
-    if (result) segs.push({ label: "Output" + (result.is_error ? " ✕" : " ✓"), seq: result.seq });
+    const segs: { label: string; rawLabel: string; seq: number; kind: ContentSection["kind"]; tone: ContentSection["tone"] }[] = [];
+    if (use) {
+      segs.push({
+        label: toolName === "Bash" ? "Command" : "Arguments",
+        rawLabel: "Command",
+        seq: use.seq,
+        kind: toolName === "Bash" ? "shell" : "auto",
+        tone: "neutral",
+      });
+    }
+    if (result) {
+      segs.push({
+        label: "Output",
+        rawLabel: "Output" + (result.is_error ? " ✕" : " ✓"),
+        seq: result.seq,
+        kind: "auto",
+        tone: result.is_error ? "error" : "ok",
+      });
+    }
     void Promise.all(
       segs.map((x) =>
         getDetail(x.seq)
@@ -408,11 +425,14 @@ function ToolBlock({
       ),
     ).then((parts) => {
       if (!live) return;
-      setDetail(
-        segs
-          .map((x, i) => `[${x.label}]\n${x.label === "Command" ? toolInputText(toolName, parts[i]) : parts[i]}`)
-          .join("\n\n"),
-      );
+      const builtSections: ContentSection[] = segs.map((x, i) => ({
+        label: x.label,
+        kind: x.kind,
+        tone: x.tone,
+        text: x.rawLabel === "Command" ? toolInputText(toolName, parts[i]) : parts[i],
+      }));
+      setSections(builtSections);
+      setDetail(builtSections.map((s, i) => `[${segs[i].rawLabel}]\n${s.text}`).join("\n\n"));
       loadedKey.current = detailKey;
     });
     return () => {
@@ -479,7 +499,7 @@ function ToolBlock({
       </button>
       {open && (
         <div className="ml-7 mb-1">
-          <ContentValue text={detail ?? ""} label="Tool call details" />
+          <ContentValue text={detail ?? ""} sections={sections ?? undefined} label="Tool call details" />
         </div>
       )}
     </section>
@@ -499,6 +519,7 @@ function MessageBlock({
 }) {
   const [open, setOpen] = React.useState(false);
   const [detail, setDetail] = React.useState<string | null>(null);
+  const [sections, setSections] = React.useState<ContentSection[] | null>(null);
   // like ToolBlock: keyed by the group's step seqs so streamed steps arriving
   // after an early expand re-fetch instead of being cached out.
   const loadedKey = React.useRef<string | null>(null);
@@ -521,6 +542,14 @@ function MessageBlock({
       ),
     ).then((parts) => {
       if (!live) return;
+      setSections(
+        group.steps.map((s, i) => ({
+          label: kindLabel(s.kind),
+          kind: "prose",
+          tone: s.is_error ? "error" : "neutral",
+          text: parts[i],
+        })),
+      );
       setDetail(group.steps.map((s, i) => `[${kindLabel(s.kind)}]\n${parts[i]}`).join("\n\n"));
       loadedKey.current = detailKey;
     });
@@ -548,7 +577,7 @@ function MessageBlock({
       </button>
       {open && (
         <div className="ml-7 mb-1">
-          <ContentValue text={detail ?? ""} label="Tool call details" />
+          <ContentValue text={detail ?? ""} sections={sections ?? undefined} label="Message details" />
         </div>
       )}
     </div>

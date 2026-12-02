@@ -1,3 +1,13 @@
+function isNarrativeLabel(label: string, trailing: string): boolean {
+  const clean = label.trim();
+  if (clean.length < 2 || clean.length > 48) return false;
+  if (!/^[A-Za-z]/.test(clean)) return false;
+  if (/["'${}=;|<>\\()[\]]/.test(clean)) return false;
+  const after = trailing.trimStart();
+  if (/^(?:;|&&|\|\||,|\)|\])/.test(after)) return false;
+  return true;
+}
+
 export interface EvidenceEndpoint {
   method: string;
   url: string;
@@ -18,8 +28,11 @@ export interface EvidenceStep {
 
 export interface EvidenceTranscriptBlock {
   title?: string;
+  method?: string;
   command?: string;
+  status?: number;
   response?: string;
+  responseJson?: unknown;
   note?: string;
 }
 
@@ -253,7 +266,7 @@ export function parsePocFlow(raw: string): PocFlow {
     };
   }
 
-  const response = raw.match(/->\s*HTTP\s+(\d{3})(?:\s*\(([^)]+)\))?/i);
+  const response = raw.match(/(?:->|=>|→)\s*(?:HTTP(?:\/[\d.]+)?\s+)?(\d{3})(?:\s*\(([^)]+)\))?/i);
   if (response) {
     const bodyStart = raw.indexOf("{", (response.index ?? 0) + response[0].length);
     flow.response = {
@@ -361,13 +374,38 @@ function parseJsonEvidence(raw: string): EvidenceModel | null {
   };
 }
 
+function extractResponseParts(text: string): { status?: number; json?: unknown; text: string } {
+  const statusMatch = text.match(/^(?:HTTP(?:\/[\d.]+)?\s+)?(\d{3})\b/i);
+  const status = statusMatch ? Number(statusMatch[1]) : undefined;
+  const brace = text.indexOf("{");
+  const jsonObj = brace >= 0 ? readJsonObject(text, brace) : null;
+  return { status, json: jsonObj?.value, text };
+}
+
+function parseInlineRequestArrow(text: string): { method: string; command: string; response: string } | null {
+  const arrow = text.match(/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(.+?)\s*(?:->|=>|→)\s*(.+)$/i);
+  if (!arrow) return null;
+  return {
+    method: arrow[1].toUpperCase(),
+    command: `${arrow[1].toUpperCase()} ${arrow[2].trim()}`,
+    response: arrow[3].trim(),
+  };
+}
+
 function parseTranscriptEvidence(raw: string): EvidenceModel | null {
   const lines = raw.split("\n");
   const blocks: EvidenceTranscriptBlock[] = [];
   let current: EvidenceTranscriptBlock | null = null;
   let sawSignal = false;
   const flush = () => {
-    if (current) blocks.push(current);
+    if (current) {
+      if (current.response && (current.status === undefined || current.responseJson === undefined)) {
+        const parts = extractResponseParts(current.response);
+        if (current.status === undefined) current.status = parts.status;
+        if (current.responseJson === undefined) current.responseJson = parts.json;
+      }
+      blocks.push(current);
+    }
     current = null;
   };
 
@@ -375,10 +413,25 @@ function parseTranscriptEvidence(raw: string): EvidenceModel | null {
     const trimmed = line.trim();
     if (!trimmed) continue;
 
-    const numbered = trimmed.match(/^\d+\)\s*(.+)$/);
+    const numbered = trimmed.match(/^(\d+)\)\s*(.+)$/);
     if (numbered) {
       flush();
-      current = { title: numbered[1] };
+      const rest = numbered[2].trim();
+      const inline = parseInlineRequestArrow(rest);
+      if (inline) {
+        sawSignal = true;
+        const parts = extractResponseParts(inline.response);
+        blocks.push({
+          title: `Step ${numbered[1]}`,
+          method: inline.method,
+          command: inline.command,
+          status: parts.status,
+          response: inline.response,
+          responseJson: parts.json,
+        });
+      } else {
+        current = { title: rest };
+      }
       continue;
     }
 
@@ -390,11 +443,18 @@ function parseTranscriptEvidence(raw: string): EvidenceModel | null {
       continue;
     }
 
-    const arrow = trimmed.match(/^(GET|POST|PUT|PATCH|DELETE|HEAD)\s+(\S+)\s*->\s*(.+)$/i);
-    if (arrow) {
+    const inline = parseInlineRequestArrow(trimmed);
+    if (inline) {
       sawSignal = true;
       flush();
-      blocks.push({ command: `${arrow[1].toUpperCase()} ${arrow[2]}`, response: arrow[3] });
+      const parts = extractResponseParts(inline.response);
+      blocks.push({
+        method: inline.method,
+        command: inline.command,
+        status: parts.status,
+        response: inline.response,
+        responseJson: parts.json,
+      });
       continue;
     }
 
@@ -429,13 +489,18 @@ function parseTranscriptEvidence(raw: string): EvidenceModel | null {
 }
 
 export function parseNarrativeEvidence(raw: string): NarrativeEvidenceModel | null {
-  const markers = [...raw.matchAll(/(?:^|\n)\s*\[([^\]\n]+)\]\s*/g)];
+  const markers = [...raw.matchAll(/(?:^|\n)\s*\[([^\]\n]+)\]([^\n]*)/g)].filter((m) =>
+    isNarrativeLabel(m[1], m[2] ?? ""),
+  );
   if (markers.length === 0) return null;
   const blocks: { label?: string; text: string }[] = [];
   const prefix = raw.slice(0, markers[0].index).trim();
   if (prefix) blocks.push({ label: "Context", text: prefix });
   markers.forEach((marker, index) => {
-    const start = (marker.index ?? 0) + marker[0].length;
+    // Advance past the `[label]` token itself (preserving any trailing text on the same line).
+    const full = marker[0];
+    const closeIdx = full.indexOf("]");
+    const start = (marker.index ?? 0) + closeIdx + 1;
     const end = markers[index + 1]?.index ?? raw.length;
     const text = raw.slice(start, end).trim();
     if (text) blocks.push({ label: marker[1].trim(), text });

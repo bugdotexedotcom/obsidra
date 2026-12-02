@@ -145,4 +145,23 @@ describe("parseNarrativeEvidence", () => {
   it("does not create a narrative view for plain unstructured text", () => {
     assert.equal(parseNarrativeEvidence("A single evidence paragraph."), null);
   });
+
+  it("does not shatter bash scripts or JSON arrays into bogus narrative cards", () => {
+    const bash = 'cd /tmp\n[ "$code" = "200" ] && echo ok\n["a", "b"]\n[200] done';
+    assert.equal(parseNarrativeEvidence(bash), null);
+  });
+
+  it("structures numbered HTTP steps with -> and => arrows and extracts status + JSON", () => {
+    const raw = `1) GET /v1/settlement/claims (no param) -> 422 {"error":"validation_failed","field":"agreement"}
+2) POST /v1/me/api-credentials {"label":"d1"} => 201 {"token":"e421bb04"}`;
+    const model = parseEvidence(raw);
+    assert.equal(model.kind, "transcript");
+    assert.equal(model.transcript.blocks.length, 2);
+    assert.equal(model.transcript.blocks[0].method, "GET");
+    assert.equal(model.transcript.blocks[0].status, 422);
+    assert.deepEqual(model.transcript.blocks[0].responseJson, { error: "validation_failed", field: "agreement" });
+    assert.equal(model.transcript.blocks[1].method, "POST");
+    assert.equal(model.transcript.blocks[1].status, 201);
+    assert.deepEqual(model.transcript.blocks[1].responseJson, { token: "e421bb04" });
+  });
 });

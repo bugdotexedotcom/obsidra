@@ -13,7 +13,9 @@ import {
   ShieldAlertIcon,
 } from "lucide-react";
 
+import { parseJsonDocument, parseProbeSegments } from "@/components/content/content-model";
 import { ScrollableJson } from "@/components/content/json-value";
+import { ProbeSegmentsList } from "@/components/content/probe-output-viewer";
 import { HighlightedLine, TextBlock } from "@/components/content/text-block";
 import { CopyButton } from "@/components/copy-button";
 import { StatusBadge } from "@/components/status-badge";
@@ -73,14 +75,9 @@ function RawLines({ lines }: { lines: string[] }) {
         <BracesIcon className="size-3" aria-hidden="true" />
         Raw step evidence
       </summary>
-      <textarea
-        readOnly
-        aria-label="Raw step evidence"
-        value={lines.join("\n")}
-        rows={Math.min(8, Math.max(3, lines.length))}
-        spellCheck={false}
-        className="mt-2 max-h-56 w-full resize-y overflow-auto rounded-md border bg-background p-2.5 font-mono text-[10px] break-words whitespace-pre-wrap text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-      />
+      <div className="mt-2">
+        <TextBlock text={lines.join("\n")} label="Raw step evidence" lineNumbers maxHeight="max-h-56" />
+      </div>
     </details>
   );
 }
@@ -466,20 +463,6 @@ function PocFlowPanel({ flow }: { flow: PocFlow }) {
   );
 }
 
-function CodeBlock({ text, label, rows = 4 }: { text: string; label: string; rows?: number }) {
-  const lineCount = text.split("\n").length;
-  return (
-    <textarea
-      readOnly
-      aria-label={label}
-      value={text}
-      rows={Math.min(12, Math.max(2, Math.min(rows, lineCount)))}
-      spellCheck={false}
-      className="w-full resize-y rounded-md border bg-background p-3 font-mono text-[10px] leading-relaxed whitespace-pre-wrap break-words text-foreground/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-    />
-  );
-}
-
 function JsonEvidence({ model }: { model: EvidenceModel }) {
   const json = model.json;
   if (!json) return null;
@@ -525,48 +508,124 @@ function JsonEvidence({ model }: { model: EvidenceModel }) {
   );
 }
 
+function statusPillClass(status: number): string {
+  if (status >= 500) return "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-400";
+  if (status >= 400) return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400";
+  if (status >= 300) return "border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300";
+  if (status >= 200) return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400";
+  return "border-border bg-muted text-muted-foreground";
+}
+
 function TranscriptEvidence({ model }: { model: EvidenceModel }) {
   const blocks = model.transcript?.blocks ?? [];
   return (
-    <div className="flex flex-col gap-3">
+    <ol className="flex flex-col gap-3">
       {blocks.map((block, index) => (
-        <section
+        <li
           key={`${index}-${block.command ?? block.title ?? ""}`}
-          className="rounded-lg border border-border/70 bg-muted/10 p-3"
+          className="overflow-hidden rounded-lg border border-border/80 bg-card/70"
         >
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-[11px] font-medium text-foreground">{block.title ?? `Step ${index + 1}`}</h3>
+          <div className="flex flex-wrap items-center gap-2 border-b bg-muted/20 px-3 py-1.5">
+            <span className="shrink-0 font-mono text-[9px] text-muted-foreground tabular-nums">
+              {String(index + 1).padStart(2, "0")}
+            </span>
+            {block.method && <MethodBadge method={block.method} />}
+            <h3 className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+              {block.title ?? (index === 0 && !block.command ? "Context" : `Step ${index + 1}`)}
+            </h3>
+            {block.status !== undefined && (
+              <span
+                className={cn(
+                  "inline-flex shrink-0 items-center rounded border px-1.5 py-0.5 font-mono text-[9px] font-semibold leading-none",
+                  statusPillClass(block.status),
+                )}
+              >
+                HTTP {block.status}
+              </span>
+            )}
             {block.command && (
               <CopyButton
                 text={block.command}
                 successMessage="Command copied"
                 variant="ghost"
-                className="h-6 px-2 text-[10px]"
+                className="h-5 px-1.5 text-[10px]"
               />
             )}
           </div>
-          {block.command && (
-            <div className="flex items-start gap-2 rounded-md border bg-background px-2.5 py-2">
-              <span className="mt-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-400" aria-hidden="true">
-                $
-              </span>
-              <code className="min-w-0 font-mono text-[10px] leading-relaxed break-all text-foreground/90">
-                {block.command}
-              </code>
-            </div>
-          )}
-          {block.response && (
-            <div className="mt-2">
-              <div className="mb-1 font-mono text-[8px] uppercase tracking-[0.12em] text-muted-foreground">
-                Response / observation
+          <div className="flex flex-col gap-2.5 p-3">
+            {block.command && (
+              <div className="flex items-start gap-2 rounded-md border bg-background px-2.5 py-2">
+                <span className="mt-0.5 shrink-0 font-mono text-[10px] font-semibold text-signal" aria-hidden="true">
+                  {block.method ? "›" : "$"}
+                </span>
+                <code className="min-w-0 font-mono text-[11px] leading-relaxed break-all text-foreground/95">
+                  <HighlightedLine line={block.command} />
+                </code>
               </div>
-              <CodeBlock text={block.response} label="Response or observation" rows={4} />
-            </div>
-          )}
-          {block.note && <p className="mt-2 text-[11px] text-muted-foreground">{block.note}</p>}
-        </section>
+            )}
+            {block.responseJson !== undefined ? (
+              <div className="flex flex-col gap-1.5">
+                <div className="font-mono text-[9px] uppercase tracking-[0.12em] text-muted-foreground">
+                  Response payload
+                </div>
+                <ScrollableJson value={block.responseJson} label={`Step ${index + 1} response JSON`} />
+              </div>
+            ) : block.response ? (
+              <div className="flex flex-col gap-1">
+                <div className="font-mono text-[9px] uppercase tracking-[0.12em] text-muted-foreground">
+                  Response / observation
+                </div>
+                <TextBlock
+                  text={block.response}
+                  label={`Step ${index + 1} response`}
+                  lineNumbers={block.response.includes("\n")}
+                  maxHeight="max-h-56"
+                />
+              </div>
+            ) : null}
+            {block.note && <p className="text-[11px] text-muted-foreground">{block.note}</p>}
+          </div>
+        </li>
       ))}
-    </div>
+    </ol>
+  );
+}
+
+function NarrativeBlockBody({ label, text }: { label: string; text: string }) {
+  const trimmed = text.trim();
+  const json = parseJsonDocument(trimmed);
+  if (json.ok && json.value !== null && typeof json.value === "object") {
+    return <ScrollableJson value={json.value} label={`${label} JSON`} className="mt-2.5" />;
+  }
+  const probe = parseProbeSegments(trimmed);
+  if (probe) {
+    return (
+      <div className="mt-2.5">
+        <ProbeSegmentsList segments={probe} label={label} />
+      </div>
+    );
+  }
+  const looksLikeCode =
+    /^(?:HTTP\/[\d.]+\s+\d{3}|(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+\S+\s+HTTP\/|cd |curl |python3? |bash |sh |for |if |export |cat |grep |awk |sed |#!\/)/m.test(
+      trimmed,
+    ) || trimmed.includes("\n  ");
+  if (looksLikeCode) {
+    return (
+      <div className="mt-2.5">
+        <TextBlock text={trimmed} label={label} lineNumbers={trimmed.includes("\n")} maxHeight="max-h-72" />
+      </div>
+    );
+  }
+  const lines = text.split("\n");
+  return (
+    <p className="mt-2.5 font-sans text-[13px] leading-6 break-words whitespace-pre-wrap text-foreground/90">
+      {lines.map((line, index) => (
+        <React.Fragment key={index}>
+          <HighlightedLine line={line} />
+          {index < lines.length - 1 ? "\n" : null}
+        </React.Fragment>
+      ))}
+    </p>
   );
 }
 
@@ -575,12 +634,12 @@ function GenericEvidence({ model }: { model: EvidenceModel }) {
     return (
       <ol className="flex flex-col gap-3">
         {model.narrative.blocks.map((block, index) => (
-          <li key={`${block.label ?? "context"}-${index}`} className="rounded-lg border bg-muted/15 p-3.5">
+          <li key={`${block.label ?? "context"}-${index}`} className="rounded-lg border bg-card/70 p-3.5">
             <div className="flex min-w-0 flex-wrap items-center gap-2 border-b pb-2">
               <span className="shrink-0 font-mono text-[9px] text-muted-foreground tabular-nums">
                 {String(index + 1).padStart(2, "0")}
               </span>
-              <span className="font-sans text-sm font-medium text-foreground">{block.label ?? "Context"}</span>
+              <span className="font-sans text-xs font-semibold text-foreground">{block.label ?? "Context"}</span>
               <CopyButton
                 text={block.text}
                 successMessage={`${block.label ?? "Context"} copied`}
@@ -588,14 +647,7 @@ function GenericEvidence({ model }: { model: EvidenceModel }) {
                 className="ml-auto h-6 px-2 text-[10px]"
               />
             </div>
-            <p className="mt-2.5 font-sans text-[13px] leading-6 break-words whitespace-pre-wrap text-foreground/90">
-              {block.text.split("\n").map((line, index) => (
-                <React.Fragment key={`${block.label ?? "context"}-${index}`}>
-                  <HighlightedLine line={line} />
-                  {index < block.text.split("\n").length - 1 ? "\n" : null}
-                </React.Fragment>
-              ))}
-            </p>
+            <NarrativeBlockBody label={block.label ?? "Context"} text={block.text} />
           </li>
         ))}
       </ol>
@@ -617,11 +669,14 @@ function GenericEvidence({ model }: { model: EvidenceModel }) {
       )}
       <div className="flex flex-col gap-3">
         {blocks.map((block, index) => (
-          <section key={`${index}-${block.slice(0, 24)}`} className="rounded-lg border bg-muted/15 p-3">
-            <div className="mb-1.5 font-mono text-[8px] uppercase tracking-[0.12em] text-muted-foreground">
-              Evidence segment {index + 1}
+          <section key={`${index}-${block.slice(0, 24)}`} className="rounded-lg border bg-card/70 p-3">
+            <div className="mb-1.5 flex items-center justify-between gap-2">
+              <span className="font-mono text-[9px] uppercase tracking-[0.12em] text-muted-foreground">
+                Segment {String(index + 1).padStart(2, "0")}
+              </span>
+              <CopyButton text={block} successMessage={`Segment ${index + 1} copied`} variant="ghost" className="h-5 px-1.5 text-[10px]" />
             </div>
-            <p className="text-[11px] leading-relaxed break-words whitespace-pre-wrap text-foreground/90">{block}</p>
+            <NarrativeBlockBody label={`Segment ${index + 1}`} text={block} />
           </section>
         ))}
       </div>
@@ -698,14 +753,7 @@ export function EvidenceViewer({ text, vulnclass, assets, compact = false }: Evi
           <GenericEvidence model={model} />
         )
       ) : (
-        <textarea
-          readOnly
-          aria-label="Raw evidence"
-          value={displayedRaw}
-          rows={18}
-          spellCheck={false}
-          className="max-h-[60vh] min-h-72 w-full resize-y overflow-auto rounded-lg border bg-muted/20 p-3 font-mono text-[11px] leading-relaxed break-words whitespace-pre-wrap text-foreground/90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-        />
+        <TextBlock text={displayedRaw} label="Raw evidence" lineNumbers maxHeight="max-h-[60vh]" />
       )}
     </div>
   );

@@ -1,8 +1,10 @@
 import {
   detectContentKind,
   highlightHttpTokens,
+  isNarrativeLabel,
   parseHttpMessage,
   parseJsonDocument,
+  parseProbeSegments,
   payloadSummary,
   toolInputPreview,
 } from "./content-model.ts";
@@ -168,5 +170,42 @@ describe("detectContentKind", () => {
   it("treats empty and whitespace content as prose", () => {
     assert.equal(detectContentKind(""), "prose");
     assert.equal(detectContentKind("   \n  "), "prose");
+  });
+
+  it("does not misclassify bash test brackets, python lists, or log timestamps as narrative", () => {
+    assert.equal(isNarrativeLabel('"$code" = "200"', " && echo ok"), false);
+    assert.equal(isNarrativeLabel("200", " ok"), false);
+    assert.equal(isNarrativeLabel("2026-12-02", " started"), false);
+    assert.equal(isNarrativeLabel("'a', 'b'", ""), false);
+    assert.equal(detectContentKind('if\n[ "$code" = "200" ]; then echo ok; fi'), "prose");
+  });
+
+  it("classifies multi-probe tool output with === headers and JSON bodies as probe", () => {
+    const raw = `=== baseline valid DR
+{"handset_credential":"24a7","receipt":"BBCTF{abc}"}
+
+HTTP 201
+=== round override -> Farrowdeen
+{"error":"invalid_round"}
+
+HTTP 422`;
+    assert.equal(detectContentKind(raw), "probe");
+    const segs = parseProbeSegments(raw);
+    assert.ok(segs);
+    assert.equal(segs.length, 2);
+    assert.equal(segs[0].title, "baseline valid DR");
+    assert.deepEqual(segs[0].badges, [{ text: "HTTP 201", tone: "ok" }]);
+    assert.equal(segs[0].blocks[0].kind, "json");
+    assert.equal(segs[1].title, "round override -> Farrowdeen");
+    assert.deepEqual(segs[1].badges, [{ text: "HTTP 422", tone: "warn" }]);
+  });
+
+  it("parses exit=0 + JSON response output as probe", () => {
+    const raw = `exit=0\n{"desk":"/v1/regions/Clatterwold/dispatch","status":"accepted"}`;
+    const segs = parseProbeSegments(raw);
+    assert.ok(segs);
+    assert.equal(segs.length, 1);
+    assert.deepEqual(segs[0].badges, [{ text: "exit=0", tone: "ok" }]);
+    assert.equal(segs[0].blocks[0].kind, "json");
   });
 });
