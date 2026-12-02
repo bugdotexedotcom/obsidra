@@ -2,16 +2,16 @@
 
 # Obsidra
 
-Autonomous black-box bug bounty hunting system. Multi-agent LLM, Go backend, Next.js frontend.
+Autonomous black-box bug bounty hunting platform (Go monolith + embedded Next.js console + PostgreSQL).
 
-Autonomous black-box bug bounty hunter (Go backend + Next.js frontend).
-
-[![Release](https://img.shields.io/github/v/release/obsidra/obsidra)](https://github.com/obsidra/obsidra/releases)
+[![Release](https://img.shields.io/github/v/release/bugdotexedotcom/obsidra)](https://github.com/bugdotexedotcom/obsidra/releases)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-blue)](LICENSE)
 
 </div>
 
-Obsidra is a multi-agent system for autonomous black-box bug bounty hunting: a planner and workers share an asset graph and an exploration graph, with human-in-the-loop approval and full traffic recording. It ships as one binary or a Docker Compose stack.
+Obsidra is a multi-agent autonomous black-box bug bounty hunter: a planner, parallel workers, and a triager share an **asset graph**, an **exploration graph**, a **canonical route/input matrix**, a **passive auth/object matrix**, and a **primitive-to-chain synthesizer**, backed by deterministic wire-level policy enforcement, 409 auto-routed offensive skills, deep JS/chunk/sourcemap mining, human-in-the-loop approval, and full MITM traffic recording. It ships as one binary or a Docker Compose stack.
+
+> See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete system architecture, database model, policy pipeline, and subsystem reference.
 
 ---
 
@@ -72,7 +72,7 @@ Sync asset data from an external asset-sync service instead of collecting it aga
 ### Option 1: one-command install script (recommended)
 
 ```bash
-git clone https://github.com/obsidra/obsidra
+git clone https://github.com/bugdotexedotcom/obsidra
 cd obsidra
 ./install.sh
 ```
@@ -87,7 +87,7 @@ Once installed, open **http://localhost:8787** (the first visit goes to `/setup`
 ### Option 2: Docker Compose (recommended)
 
 ```bash
-git clone https://github.com/obsidra/obsidra
+git clone https://github.com/bugdotexedotcom/obsidra
 cd obsidra
 cp .env.example .env          # set POSTGRES_PASSWORD and optionally ANTHROPIC_API_KEY
 docker compose up -d          # pull the obsidra image + postgres
@@ -159,7 +159,7 @@ docker image prune -f          # clean up old images (optional)
 
 ### Option 3: rebuild and swap the binary
 
-Download the new version's zip from [Releases](https://github.com/obsidra/obsidra/releases), stop the old process, then overwrite `obsidra` and `skills/` (keeping your `config.json` and `data/`) and restart:
+Download the new version's zip from [Releases](https://github.com/bugdotexedotcom/obsidra/releases), stop the old process, then overwrite `obsidra` and `skills/` (keeping your `config.json` and `data/`) and restart:
 
 ```bash
 cp -r <extract dir>/skills ./ && cp <extract dir>/obsidra ./
@@ -345,48 +345,62 @@ This version's history is viewed through the finding detail and the session, and
 
 ## System architecture
 
-Obsidra is an **LLM multi-agent driven autonomous bug bounty hunter**: a Go monolith backend (with an embedded Next.js frontend) plus PostgreSQL, where agent capabilities come from the `obsidra-sdk` SDK (`agentcore` / `tool` / `permission` / `harness` / `memory` / `transcript`). At its core is a **dual-graph architecture** and the two autonomy mechanisms built around it: **process-level information exchange between workers** and the **planner's multi-round shared todolist that keeps the attack chain stable**.
+Obsidra is an **LLM multi-agent autonomous black-box bug bounty platform**: a Go monolith backend (with an embedded Next.js console) plus PostgreSQL and a recording MITM proxy (`:8788`), where agent capabilities come from `obsidra-sdk` (`agentcore` / `tool` / `permission` / `harness` / `memory` / `transcript`). For full architectural detail, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+Core capabilities built around the dual-graph engine:
+- **Deterministic policy & scope enforcement:** program out-of-scope exclusions (`task_scope_exclusion`) are always hard-blocked by `guard` even in default `ScopeModeWarn`; mandatory researcher headers (`X-HackerOne`, custom `User-Agent`) and per-host RPS rate limits are enforced directly on the wire inside `:8788`.
+- **Canonical surface matrix & wildcard host triage:** collapses numeric, UUID, hex, and prefixed SaaS IDs (`WO_...`, `AGR-...`, `cus_...`, `acct_...`) into canonical templates (`{id}`), tracks tested inputs per class, and ranks multi-subdomain targets by untested inputs, object-ID density, auth routes, and staging/dev/admin/api novelty.
+- **Auto-routed 409-skill playbook engine & class diversity:** automatically matches and injects relevant local `skills/*/SKILL.md` tactical digests into worker prompts and recommends untested modern bounty classes (`oauth-oidc`, `race-condition`, `graphql`, `mass-assignment`, `cache-poisoning`, `cors`, `request-smuggling`) from observed route signals.
+- **Passive traffic-to-auth-matrix & deep JS/sourcemap mining:** automatically extracts principals and reusable object IDs from 200/201 exchanges (`test_principals`, `observed_objects`, `auth_matrix_cells`), runs SHA-deduped JS analysis across bundles and recovered `.js.map` source maps (secrets, `postMessage` listeners, GraphQL ops, gRPC services, cloud buckets), and fetches authorized lazy chunks and source maps through `:8788`.
+- **Worker capability ledger & Primitive x Consumer chain synthesis:** both workers and the planner write to `record_capability`; verified capabilities wake the planner, reopen stale `not_escalatable` findings for cross-primitive chaining, and feed a zero-LLM-cost `chain_opportunities` board in `graph_overview`.
 
 ### Overall layering
 
 ```mermaid
 flowchart TB
-  subgraph FE["frontend Next.js (go:embed single binary)"]
-    UI["dashboard · tasks · assets · coverage graph · traffic · workspace · system settings"]
+  subgraph FE["Frontend: Next.js (go:embed single binary · :8787)"]
+    UI["Dashboard · Tasks · Sessions · Structured Evidence · Findings · Assets · Traffic · Approvals · Skills (409) · Settings"]
   end
-  subgraph SRV["server (Go net/http)"]
-    API["REST /api/* JWT auth SSE"]
-    ENG["engine scheduling loop"]
-    MGR["Manager task/engine/store lifecycle"]
+  subgraph SRV["Server (Go net/http)"]
+    API["REST /api/* · JWT Auth · Immediate-Flush SSE"]
+    ENG["Event-Driven Engine (Planner Loop + N Workers)"]
+    MGR["Manager (Lifecycle · Policy Seeding · Proxy Failover)"]
+    DISC["Traffic Discovery (2m) · Auto JS/Chunk/Sourcemap Miner"]
   end
-  subgraph AG["agent (obsidra-sdk)"]
-    GO["goals: objective decomposition + scope extraction"]
-    PL["planner: the only intent producer"]
-    WK["worker: executor xN"]
-    MA["mainagent: human in the loop"]
+  subgraph AG["Agents (obsidra-sdk)"]
+    GO["goals: objective decomposition + scope/exclusion extraction"]
+    PL["planner: wildcard triage + chain synthesizer + intent frontier"]
+    WK["worker xN: auto-routed skills + record_capability + Bash/Browser/Mobile"]
+    TR["triager & retester: proof gate + re-openable escalations"]
+    MA["mainagent: human-in-the-loop chat"]
   end
-  subgraph DB["PostgreSQL"]
-    AGRAPH["asset graph: assets / companies / task_scope"]
-    EGRAPH["exploration graph: exploration_nodes / anchors / activity"]
+  subgraph DB["PostgreSQL (Schema v45)"]
+    AGRAPH["asset graph: companies · assets · task_scope · task_scope_exclusion"]
+    CGRAPH["canonical & auth: canonical_routes · canonical_inputs · test_principals · observed_objects · auth_matrix_cells"]
+    EGRAPH["exploration graph: goals · intents · facts · capabilities · findings · finding_escalations"]
   end
-  subgraph SUB["supporting subsystems"]
-    PROXY["traffic recording proxy: MITM + CA trail"]
-    GUARD["guard / intercept: tool approval gate"]
-    ENR["enrich: async DNS / HTTP completion"]
-    EXT["MCP · skills · memory · report"]
+  subgraph SUB["Supporting Subsystems"]
+    PROXY["Recording MITM Proxy (:8788): Per-Host Headers/RPS + Upstream Fail-Open"]
+    GUARD["Guard / Intercept: OOS Exclusion Hard-Block + Approval Gate"]
+    ENR["Enrich + OOB Collaborator (HTTP + optional DNS :53)"]
+    EXT["MCP · 409 Local Skills · Hunt Memory · Report"]
   end
 
-  UI -->|HTTP| API
+  UI -->|HTTP / SSE| API
   API --> MGR --> ENG
   ENG --> PL
   ENG --> WK
+  ENG --> TR
   API --> MA
   API --> GO
   PL --> DB
   WK --> DB
+  TR --> DB
   MA --> DB
   GO --> DB
-  WK -->|"Bash / HTTP fully recorded"| PROXY
+  WK -->|"All HTTP / CLI / Browser traffic"| PROXY
+  DISC --> PROXY
+  DISC --> DB
   WK --> GUARD
   WK --> ENR
   PL -.-> EXT
@@ -396,36 +410,45 @@ flowchart TB
 
 | Layer | Responsibility |
 | --- | --- |
-| **Frontend** | Next.js static export embedded into the single binary with `go:embed`; visualizes tasks/assets/exploration chain/coverage graph and the human-in-the-loop chat |
-| **server** | `net/http` routing + JWT auth + SSE; `Manager` owns the lifecycle of tasks, engines and DB stores |
-| **engine** | one `plannerLoop` plus N worker goroutines per task; intent claiming, timeouts/pause/drain |
-| **agent** | goals / planner / worker / mainagent, with a `ToolSet` exposing both graphs as LLM tools |
-| **db** | the two graphs landed in Postgres (pgx); the schema is idempotently migrated on every start via `go:embed` |
-| **support** | recording MITM proxy, approval gate, async enrichment, MCP/skills/memory/report |
+| **Frontend** | Next.js static export embedded into the single binary with `go:embed`; live fleet telemetry, structured tool/probe/JSON evidence viewer, tasks/assets/coverage graph, traffic inspector, and human-in-the-loop chat |
+| **server** | `net/http` routing + JWT auth + immediate-flush SSE; `Manager` owns task lifecycle, runtime policy seeding, and 2-minute traffic discovery (endpoint/auth/JS/sourcemap automation) |
+| **engine** | one `plannerLoop` plus N parallel worker goroutines per task; event-driven claiming, timeouts/pause/drain, and triager/retester lanes |
+| **agent** | goals / planner / worker / triager / retester / mainagent on `obsidra-sdk` with auto-routed skills, worker capability ledger, and deterministic `SynthesizeChainOpportunities` |
+| **db** | asset graph, canonical route/input matrix, passive auth/object matrix, scope exclusions, and exploration graph in Postgres (`pgx`); idempotently migrated on every start via `go:embed` |
+| **support** | recording MITM proxy (`:8788`) with per-host policy headers/RPS & upstream fail-open, explicit OOS hard-block guard, async enrichment, OOB collaborator, MCP/409 skills/hunt memory |
 
-### Dual-graph architecture: exploration graph + asset graph
+### Dual-graph & canonical auth-matrix architecture
 
-The system splits "**what the target is**" and "**how far it has been tested**" into two graphs that are independent yet joined by anchors:
+The system splits **target truth**, **canonical parameterized surface**, **authorization state**, and **per-task exploration** into linked layers:
 
-- **Asset graph (globally shared)**: the single source of asset truth across tasks. Nodes are `root_domain / subdomain / ip / service / app / endpoint` and belong to a company; the parent-child relations and dedup keys from domain to subdomain to service to endpoint are all computed by the program, and the agent only submits raw information.
-- **Exploration graph (per task)**: the "thinking and advancing" of one task. Nodes are `goal / intent / fact / finding / hint`, joined by edges such as `spawns / derived_from / yields / proves` into a **lineage chain** answering "which direction derived from which facts and produced what".
-- **The two graphs are joined by anchors**: `exploration_anchors(node_id, asset_id)` anchors intents/facts/findings onto concrete assets -- so you can see which assets an exploration direction hits, and also look up from an asset which intents tested it in this task and which facts came out of it. This also powers **asset test coverage** and the **asset coverage graph** (in-scope assets + tested highlighting).
+- **Asset graph (globally shared):** single source of asset truth (`root_domain / subdomain / ip / service / app / endpoint`) scoped per company, with explicit `task_scope_exclusion` rows always subtracted and hard-blocked.
+- **Canonical surface & auth matrix (per task):** `canonical_routes` (`authority x method x path_template` with numeric/UUID/hex/prefixed-ID collapsing) and `canonical_inputs` (9 parameter locations + `is_object_id` + `tested_classes`), paired with traffic-derived `test_principals`, `observed_objects`, and `auth_matrix_cells`.
+- **Exploration graph (per task):** `goal / intent / fact / capability / finding / hint` joined by `spawns / derived_from / yields / proves` edges and anchored to assets via `exploration_anchors`.
 
 ```mermaid
 flowchart LR
-  subgraph EG["exploration graph (per task · advancement chain)"]
+  subgraph EG["Exploration Graph (per task · advancement & chaining)"]
     direction TB
-    G["goal objective"]
+    G["goal"]
     I1["intent A"]
-    F1["fact"]
-    I2["intent B"]
-    FD["finding vulnerability"]
+    F1["fact / capability (held/required)"]
+    CH["chain_opportunities (top-8 EV)"]
+    I2["intent B (chain / escalation)"]
+    FD["finding + finding_escalations"]
     G -->|spawns| I1
     I1 -->|yields| F1
-    F1 -->|derived_from| I2
+    F1 --> CH --> I2
     I2 -->|proves| FD
   end
-  subgraph AG["asset graph (globally shared · source of truth)"]
+  subgraph CS["Canonical Surface & Auth Matrix"]
+    direction TB
+    CR["canonical_routes ({id}/{uuid})"]
+    CI["canonical_inputs (tested_classes)"]
+    AM["test_principals · observed_objects · auth_matrix_cells"]
+    CR --> CI
+    CR --> AM
+  end
+  subgraph AG["Asset Graph (globally shared)"]
     direction TB
     RD["root_domain"]
     SD["subdomain"]
@@ -434,38 +457,38 @@ flowchart LR
     RD --> SD --> SV --> EP
   end
   I1 -. anchor .-> SD
-  F1 -. anchor .-> SV
-  I2 -. anchor .-> EP
+  EP -. normalized .-> CR
+  F1 -. anchor .-> EP
   FD -. anchor .-> EP
 ```
 
-> Division of labour: the **planner** reads the exploration graph situation, judges the objective and only dispatches an **intent** into the frontier when there is an uncovered new direction; a **worker** claims **one intent**, executes it with real tools and stops once the new assets/facts/findings are written back to both graphs. The asset graph is shared truth; the exploration graph is the per-task advancement chain.
+> Division of labour: the **planner** reads `graph_overview` (including `wildcard_host_triage`, `recommended_untested_classes`, `auth_matrix_summary`, and `chain_opportunities`) and dispatches focused **intents** into the frontier; each **worker** claims **one intent**, receives auto-routed playbooks from Obsidra's 409 local skills, executes probes through `:8788`, and writes back assets, facts, capabilities (`record_capability`), hypotheses, and findings.
 
-### Engine and intent lifecycle (the loop of one exploration)
-
-The engine is an **event-driven** loop: any graph change wakes the planner, the planner dispatches intents, workers claim and execute them and write back, and the write-back triggers the next round -- until the objective is proven (`prove_goal`).
+### Engine, discovery & chaining lifecycle
 
 ```mermaid
 sequenceDiagram
   autonumber
   participant EV as graph-change debounce
-  participant P as planner
+  participant TD as traffic discovery (2m)
+  participant P as planner + chain synthesizer
   participant FR as frontier intent queue
-  participant W as worker
-  participant PX as recording proxy
-  participant DB as both graphs + activity
+  participant W as worker (auto-routed skills)
+  participant PX as proxy :8788 (headers + RPS + record)
+  participant DB as PostgreSQL graphs + ledgers
 
   EV-->>P: wake
-  P->>DB: read situation (graph_overview prefetch + coverage/scope)
-  P->>FR: dispatch 0..N intents (with asset_ids)
-  Note over P,FR: most wakes dispatch 0 -- no new direction means done
+  P->>DB: read graph_overview (wildcard triage + auth matrix + chain_opportunities)
+  P->>FR: dispatch 0..N prioritized intents
   W->>FR: claimNext claims one intent
-  W->>DB: fetch the raw assets for the intent's asset_ids as initial info
-  W->>PX: real tool execution (Kali / Bash / HTTP)
-  PX-->>W: response (fully recorded + CA verified)
-  W->>DB: write back fact / asset / finding + per-step activity
-  DB-->>EV: graph change
-  EV-->>P: wake again (loop)
+  W->>W: auto-inject matched SKILL.md playbooks (409-skill catalog)
+  W->>PX: execute Bash / HTTP / Browser probes (OOS exclusions hard-blocked)
+  PX-->>W: response (policy headers + per-host RPS enforced, exchange recorded)
+  W->>DB: write fact / capability / hypothesis / finding
+  Note over W,DB: verified held capability wakes planner & reopens stale not_escalatable findings
+  TD->>PX: mine recent traffic (endpoints, auth principals, objects, JS bundles & .js.map)
+  TD->>DB: upsert canonical_routes, auth_matrix, JS leads & hints
+  DB-->>EV: graph change -> wake again
 ```
 
 ### Process-level information exchange between workers

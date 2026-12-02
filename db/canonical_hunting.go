@@ -134,7 +134,7 @@ func DeriveCanonicalRouteAndInputs(rawURL, method string, params []map[string]an
 		return "", "", nil
 	}
 	authority = utf8Clean(strings.ToLower(u.Host))
-	pathTemplate = utf8Clean(u.Path)
+	pathTemplate = TemplatePath(utf8Clean(u.Path))
 	if pathTemplate == "" {
 		pathTemplate = "/"
 	}

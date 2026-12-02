@@ -99,3 +99,35 @@ func TestScoreWildcardHostRanksStagingAndUntestedAuthHosts(t *testing.T) {
 		t.Fatalf("expected no novelty tags for www.target.com, got %v", flagship.NoveltyTags)
 	}
 }
+
+func TestTemplatePathAndDeriveCanonicalCollapsesPrefixedObjectIDs(t *testing.T) {
+	cases := []struct {
+		raw      string
+		wantPath string
+		wantObj  bool
+	}{
+		{"https://api.example.com/v1/work-orders/WO_2da66aa2b7027d0a", "/v1/work-orders/{id}", true},
+		{"https://api.example.com/v1/agreements/AGR-d54f72a71b8a/claims", "/v1/agreements/{id}/claims", true},
+		{"https://api.example.com/v1/customers/cus_9s6XKzkNRiz8i3", "/v1/customers/{id}", true},
+		{"https://api.example.com/v1/rounds/round_c8fec161/status", "/v1/rounds/{id}/status", true},
+		{"https://api.example.com/v1/users/user_01J8X9A2B3C4", "/v1/users/{id}", true},
+		// Normal route words MUST NOT be collapsed.
+		{"https://api.example.com/v1/me/api-credentials", "/v1/me/api-credentials", false},
+		{"https://api.example.com/v1/work-orders/export_summary", "/v1/work-orders/export_summary", false},
+	}
+	for _, tc := range cases {
+		_, gotPath, inputs := DeriveCanonicalRouteAndInputs(tc.raw, "GET", nil)
+		if gotPath != tc.wantPath {
+			t.Fatalf("DeriveCanonicalRouteAndInputs(%q) path = %q, want %q", tc.raw, gotPath, tc.wantPath)
+		}
+		hasObj := false
+		for _, in := range inputs {
+			if in.IsObjectID && in.Location == "path" {
+				hasObj = true
+			}
+		}
+		if hasObj != tc.wantObj {
+			t.Fatalf("DeriveCanonicalRouteAndInputs(%q) hasObj = %v, want %v (inputs=%+v)", tc.raw, hasObj, tc.wantObj, inputs)
+		}
+	}
+}

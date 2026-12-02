@@ -71,11 +71,34 @@ func TechKey(name, version string) string {
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
 var (
-	reNumeric = regexp.MustCompile(`^\d+$`)
-	reUUID    = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	reHex     = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
-	reLong    = regexp.MustCompile(`^[A-Za-z0-9_-]{24,}$`)
+	reNumeric          = regexp.MustCompile(`^\d+$`)
+	reUUID             = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reHex              = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
+	rePrefixedHexID    = regexp.MustCompile(`^[A-Za-z]{2,12}[_-][0-9a-fA-F]{6,32}$`)
+	rePrefixedAlnumID  = regexp.MustCompile(`^[A-Za-z]{2,10}_[A-Za-z0-9]{8,32}$`)
+	reLong             = regexp.MustCompile(`^[A-Za-z0-9_-]{24,}$`)
 )
+
+// isPrefixedObjectID matches modern SaaS / API prefixed resource identifiers such as
+// Stripe (cus_9s6XKzkNRiz8i3, acct_0ee83932), Clerk/WorkOS (user_01J8X9A2B3), or
+// custom domain IDs (WO_2da66aa2b7027d0a, AGR-d54f72a71b8a, round_c8fec161), while
+// leaving normal route words (work-orders, api-credentials, v2_beta) untouched.
+func isPrefixedObjectID(s string) bool {
+	if rePrefixedHexID.MatchString(s) {
+		return true
+	}
+	if rePrefixedAlnumID.MatchString(s) {
+		// Require at least one digit in the suffix so snake_case English phrases never match.
+		if idx := strings.IndexByte(s, '_'); idx > 0 {
+			for i := idx + 1; i < len(s); i++ {
+				if s[i] >= '0' && s[i] <= '9' {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 // TemplatePath collapses high-cardinality path segments into placeholders so the
 // graph is not flooded by instances: /user/123 -> /user/{id}.
@@ -94,6 +117,8 @@ func TemplatePath(path string) string {
 			segs[i] = "{uuid}"
 		case reHex.MatchString(s):
 			segs[i] = "{hex}"
+		case isPrefixedObjectID(s):
+			segs[i] = "{id}"
 		case reLong.MatchString(s):
 			segs[i] = "{token}"
 		}
