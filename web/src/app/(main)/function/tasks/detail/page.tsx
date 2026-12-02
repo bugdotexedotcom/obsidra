@@ -414,7 +414,13 @@ function TaskDetailInner() {
   if (archiveLifecycleEligible && task.archive_blocked_by_task_id) {
     archiveDisabledReason = `Task #${task.archive_blocked_by_task_id} (unarchived) inherits this task; archive the dependency first`;
   }
-  const engineMode = paused ? "paused" : (task.engine_mode ?? "idle");
+  const engineMode = paused
+    ? "paused"
+    : task.engine_mode === "stalled"
+      ? "stalled"
+      : !terminal && ((task.in_flight ?? 0) > 0 || task.engine_mode === "exploring")
+        ? "exploring"
+        : (task.engine_mode ?? "idle");
   let controlVariant: "default" | "secondary" | "outline" = "outline";
   let controlIcon = <PauseIcon data-icon="inline-start" />;
   let controlLabel = "Pause";

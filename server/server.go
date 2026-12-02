@@ -1197,13 +1197,15 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 	stalled := running && activeCalls == 0 && inFlight > 0 && last > 0 && time.Now().Unix()-last > 120
 
 	// engine_mode follows the spec enum (exploring|paused|stalled|idle).
+	// A task with running worker intents (inFlight > 0) is actively exploring even
+	// between LLM streaming calls while workers execute Bash/tool steps.
 	engineMode := "idle"
 	switch {
 	case paused:
 		engineMode = "paused"
 	case stalled:
 		engineMode = "stalled"
-	case running && activeCalls > 0:
+	case running && (activeCalls > 0 || inFlight > 0):
 		engineMode = "exploring"
 	}
 	out["engine_mode"] = engineMode
@@ -3400,6 +3402,12 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	// overlap by skipping channel events whose id was already replayed.
 	ch, unsub := s.engine.Broadcaster().Subscribe(t.ID)
 	defer unsub()
+
+	// Write an initial SSE comment immediately so browsers (especially Firefox/Gecko)
+	// receive the first body chunk and fire EventSource.onopen right away instead of
+	// staying in CONNECTING ("Reconnecting") until the 20s ping ticker fires.
+	fmt.Fprint(w, ": connected\n\n")
+	flusher.Flush()
 
 	// Emit a standard SSE id: line so the browser echoes it as Last-Event-ID on
 	// auto-reconnect (see cursor precedence above).
