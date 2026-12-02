@@ -503,6 +503,22 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		gsum = append(gsum, g)
 	}
 	out["goals"] = gsum
+	// hypothesеs + coverage ledger: durable leads and the risk-class gap list, so the
+	// planner sees closed hypotheses and unexamined classes without a separate call.
+	if openH, closedH := t.hypothesisOverview(); len(openH) > 0 || len(closedH) > 0 {
+		out["open_hypotheses"] = openH
+		out["closed_hypotheses"] = closedH
+	}
+	// Capability ledger: what the operator can already do, what an open goal still
+	// needs, and what is out of reach. Without it a chain goal has no durable state.
+	if held, required, closedCaps := t.capabilityOverview(); len(held) > 0 || len(required) > 0 || len(closedCaps) > 0 {
+		out["capabilities_held"] = held
+		out["capabilities_required"] = required
+		out["capabilities_closed"] = closedCaps
+	}
+	if block := t.coverageLedgerBlock(); block != "" {
+		out["coverage_ledger"] = block
+	}
 	// hints: strategic hints the human/main agent attached to the graph through add_hint; folded in so the
 	// planner reads them every round when generating intents (otherwise they are written but never read).
 	hints, _ := t.ts.ListByKind(db.KindHint, 50)
@@ -1328,6 +1344,11 @@ type intentItem struct {
 	EscalationFindingID  int64   `json:"escalation_finding_id"`
 	EscalationHypothesis string  `json:"escalation_hypothesis"`
 	ExpectedImpact       string  `json:"expected_impact"`
+	// Hypothesis linkage: a closed hypothesis blocks variants of itself unless both
+	// new_evidence and reopen_reason are supplied, which reopens it.
+	HypothesisID json.RawMessage `json:"hypothesis_id"`
+	NewEvidence  string          `json:"new_evidence"`
+	ReopenReason string          `json:"reopen_reason"`
 }
 
 // addOneIntent creates one intent node and links its upstream lineage, returning the id.
@@ -1337,6 +1358,9 @@ type intentItem struct {
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary cannot be empty")
+	}
+	if err := t.checkClosedHypothesis(it.Summary, pid(it.HypothesisID), it.NewEvidence, it.ReopenReason); err != nil {
+		return 0, err
 	}
 	// Validate the anchors first (before creating the node, so a bad anchor does not leave an orphan intent).
 	parents := pidList(it.ParentIDs)
@@ -1509,6 +1533,9 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"escalation_finding_id": map[string]any{"type": "integer", "description": "escalation intent only: standalone finding id from escalation_candidates"},
 			"escalation_hypothesis": str("escalation intent only: the concrete chain hypothesis to prove"),
 			"expected_impact":       str("escalation intent only: expected impact after the chain, e.g. account takeover / mass data / RCE"),
+			"hypothesis_id":         idp("optional: the upsert_hypothesis node id this direction belongs to. A direction whose hypothesis is CLOSED is refused unless both new_evidence and reopen_reason are given (which reopens it)."),
+			"new_evidence":          str("optional: new fact/finding summary that invalidates a closed hypothesis' close_reason"),
+			"reopen_reason":         str("optional: why the closed hypothesis' close_reason no longer holds"),
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1615,6 +1642,15 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			evidenceNode, err := t.ts.GetNodeWithSources(ev)
 			if err != nil || evidenceNode == nil || (evidenceNode.Kind != db.KindFact && evidenceNode.Kind != db.KindFinding) {
 				return actool.Errorf("evidence_id must be a fact/vulnerability node of this task or a directly linked task"), nil
+			}
+			// A capability proves a goal only when something backstops it: an unproven
+			// (or closed) capability is a claim, and completion ends all hunting.
+			if cp, isCap := isCapabilityNode(evidenceNode); isCap && !cp.Verified {
+				why := "it has no proving finding/fact or traffic reference"
+				if cp.Status == "closed" {
+					why = "it was closed as unreachable (" + cp.CloseReason + ")"
+				}
+				return actool.Errorf(fmt.Sprintf("goal not proven: capability #%d (%s %s %s) is not verified: %s. Attach proving_ids (a confirmed finding/fact node id) or traffic_refs, then prove again.", ev, cp.Holder, cp.Verb, cp.Object, why)), nil
 			}
 			// Gate the proof before recording it. Completion ends all hunting, so the
 			// evidence has to hold up: a class goal needs a finding rather than a fact, a
@@ -1765,6 +1801,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
 			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
 			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
+			ForceNew                                     bool              `json:"force_new"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
@@ -1815,6 +1852,22 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs),
 			Description: a.Description, Impact: a.Impact, Remediation: a.Remediation}
+		// Deterministic duplicate suppression runs BEFORE any write: a reworded
+		// re-verification of the same class on the same endpoint and parameter is a
+		// duplicate, and registering it again buries the canonical finding on the board.
+		if !a.ForceNew {
+			if match, dup := t.fingerprintDuplicate(input); dup {
+				return jsonResult(map[string]any{
+					"finding_id":                0,
+					"duplicate_not_registered":  true,
+					"dedup_source":              "fingerprint",
+					"duplicate_of_finding_id":   match.FindingID,
+					"duplicate_of_finding_node_id": match.NodeID,
+					"fingerprint":               match.Fingerprint,
+					"note":                      "An existing finding already covers this exact vulnerability class on this endpoint and parameter. Do not re-register it: strengthen the existing finding (update_finding_report / bind_finding_traffic) or escalate it with update_finding_escalation.",
+				})
+			}
+		}
 		if TriageAgentEnabled {
 			// The triager decides the status; host keyword gates must not.
 			input.Status = db.FindingPending
@@ -2719,7 +2772,13 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// list_untested_assets: look up untested assets in this task's scope on demand (type + paging) and decide whether to test more.
 		t.listUntestedAssets(),
 		// canonical surface & hypothesis ledger (v41): structured route/input denominator and durable leads.
-		t.canonicalSurfaceMatrix(), t.proposeHypothesis(),
+		t.canonicalSurfaceMatrix(), t.proposeHypothesis(), t.upsertHypothesis(),
+		// capability ledger (#613): the chain state a goal-proof can rest on.
+		t.recordCapability(),
+		t.knowledgeLookup(),
+	}
+	if !t.coverageDisabled {
+		tools = append(tools, t.recordCoverage())
 	}
 	// Cross-task memory and out-of-band proof: what earlier tasks learned about these
 	// hosts, and the collaborator that proves a blind class the planner files itself.

@@ -38,3 +38,13 @@ const (
 	RelProves      = "proves"
 	RelCovers      = "covers" // digest --covers--> member (cold-digest-spec §1); source of truth for "which digest folds node X"
 )
+
+// Fact subtypes stored in exploration_nodes.payload->>'subtype' on kind='fact' nodes.
+const (
+	FactSubtypeHypothesis        = "hypothesis"
+	FactSubtypeCapability        = "capability"
+	FactSubtypeGateConstant      = "gate_constant"
+	FactSubtypeTargetFingerprint = "target_fingerprint"
+	FactSubtypeDiscoveryCoverage = "discovery_coverage"
+)
+

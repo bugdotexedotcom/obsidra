@@ -474,8 +474,10 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.probeGateway(),
 		// canonical surface & hypothesis ledger (v41): structured route/input denominator and durable leads.
 		t.canonicalSurfaceMatrix(), t.proposeHypothesis(),
-		// The following tools are still [not given] to worker and are left to planner/main (reading context and cross-work review are planning duties;
-		// the worker only executes and writes back a single intent): list_facts / list_companies / list_worker_traces.
+		t.knowledgeLookup(),
+	}
+	if !t.coverageDisabled {
+		tools = append(tools, t.recordCoverage())
 	}
 	// OOB collaboration and cross-task memory are appended only when wired: a tool that
 	// cannot reach its service is worse than no tool.

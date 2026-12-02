@@ -152,6 +152,13 @@ var blockedProofMarkers = []string{
 	"goal not achieved", "not achieved", "not obtained", "unreachable",
 	"context deadline exceeded", "task timed out with", "ran out of budget",
 	"out_of_budget", "out of budget",
+	// Exhaustion is a class-goal concept: for a capture goal the evidence must CONTAIN
+	// the artifact, so "exhausted / nothing found" phrasings are proof of nothing.
+	// (Tarnblisset 1980: three "Capture the Nth flag" goals were closed with a discovery
+	// sweep that found nothing.)
+	"exhausted:", "exhausted.", "exhausted with", "surface exhausted", "surface is exhausted",
+	"exhaustively tested", "exhausted the", "exhaustion:", "found no new", "found nothing",
+	"no flag", "not found", "nothing found", "no further evidence", "no remaining surface",
 }
 
 // proofDeclaresBlocked reports whether the planner's reason or the evidence text declares

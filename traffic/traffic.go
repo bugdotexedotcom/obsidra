@@ -55,6 +55,7 @@ CREATE TABLE IF NOT EXISTS exchanges (
   req_ua       TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_ex_host ON exchanges(host);
+CREATE INDEX IF NOT EXISTS idx_ex_host_ts ON exchanges(host, ts);
 CREATE INDEX IF NOT EXISTS idx_ex_tmpl ON exchanges(host, url_template);
 CREATE INDEX IF NOT EXISTS idx_ex_ts   ON exchanges(ts);
 CREATE INDEX IF NOT EXISTS idx_ex_status ON exchanges(status);
@@ -159,7 +160,8 @@ type Traffic struct {
 	// fts reports whether the full-text index is available. False on a driver
 	// build without FTS5: recording and metadata search still work, body search
 	// degrades to unsupported rather than erroring.
-	fts bool
+	fts  bool
+	ftsq *ftsQueue
 	// reaping tracks background reclamation of legacy trees and index space, so
 	// shutdown and tests can wait for it instead of racing it.
 	reaping sync.WaitGroup
@@ -231,6 +233,10 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	if t.fts {
+		t.ftsq = newFTSQueue(t)
+		t.ftsq.resume()
 	}
 
 	p, err := mproxy.NewProxy(&mproxy.Options{
@@ -382,6 +388,10 @@ func (t *Traffic) initIndex() error {
 	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
 		log.Printf("[traffic] full-text index unavailable, body search will be disabled (metadata search is unaffected): %v", err)
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, ftsPendingSchema); err != nil {
+		log.Printf("[traffic] full-text pending queue table unavailable: %v", err)
 		return nil
 	}
 	t.fts = ensureFTSHealthy(ctx, conn)
@@ -541,6 +551,9 @@ func (t *Traffic) Stop() error {
 func (t *Traffic) Close() error {
 	if t.closed != nil {
 		t.closeOnce.Do(func() { close(t.closed) })
+	}
+	if t.ftsq != nil {
+		t.ftsq.close()
 	}
 	t.reaping.Wait()
 	return t.db.Close()
@@ -1042,6 +1055,14 @@ func pathExt(path string) string {
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
 func (t *Traffic) record(f *mproxy.Flow) {
+	reqIdx, reqDecoded := indexBody(f.Request.Header, f.Request.Body)
+	respIdx, respDecoded := indexBody(f.Response.Header, f.Response.Body)
+	var job *ftsJob
+	defer func() {
+		if job != nil && t.ftsq != nil {
+			t.ftsq.add(*job)
+		}
+	}()
 	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
 	// can run under the same lock without racing a concurrent record.
 	t.wmu.Lock()
@@ -1060,6 +1081,12 @@ func (t *Traffic) record(f *mproxy.Flow) {
 	// work and must not sit inside the SQLite write lock.
 	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
 	respB := t.spill(f.Response.Body, ct)
+	if reqDecoded {
+		reqB.index = reqIdx
+	}
+	if respDecoded {
+		respB.index = respIdx
+	}
 
 	tx, err := t.db.Begin()
 	if err != nil {
@@ -1107,15 +1134,19 @@ VALUES(?,?,?,?,?,?,?)`,
 	}
 
 	if t.fts {
-		// The index is fed from memory, so a body that spilled to _blobs is still
-		// fully searchable even though only its preview is stored inline.
-		// A corrupted FTS index must never cost us the exchange itself: the bodies and
-		// metadata are the evidence; losing them because a derived index failed was the
-		// 2026-11-30 incident (recorder silently dropped 50 minutes of traffic).
 		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
-		if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
-			log.Printf("[traffic] full-text index write failed; recording the exchange without it: %v", err)
-			t.noteRecordFailure(err)
+		if t.ftsq != nil {
+			if _, err := tx.Exec(`INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content) VALUES(?,?,?)`, rowid, id, idx); err != nil {
+				log.Printf("[traffic] full-text pending write failed; recording the exchange without it: %v", err)
+				t.noteRecordFailure(err)
+			} else {
+				job = &ftsJob{rowid: rowid, id: id}
+			}
+		} else {
+			if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
+				log.Printf("[traffic] full-text index write failed; recording the exchange without it: %v", err)
+				t.noteRecordFailure(err)
+			}
 		}
 	}
 
@@ -1409,6 +1440,84 @@ func (t *Traffic) Search(host string, page, size int) ([]ExchangeMeta, error) {
 	return out, rows.Err()
 }
 
+// ResponseContaining finds a recorded exchange in [fromTS, toTS] whose response
+// side contains one of lines, including decoded compressed responses.
+func (t *Traffic) ResponseContaining(lines []string, fromTS, toTS int64) (id string, ok bool, err error) {
+	if t == nil || len(lines) == 0 {
+		return "", false, nil
+	}
+	for _, line := range lines {
+		cond, arg, hasFTS := t.ftsFilter(line)
+		if !hasFTS {
+			return "", false, nil
+		}
+		rows, qerr := t.db.Query(`SELECT id FROM exchanges
+WHERE ts>=? AND ts<=? AND `+cond+`
+ORDER BY ts DESC LIMIT 8`, fromTS, toTS, arg)
+		if qerr != nil {
+			return "", false, qerr
+		}
+		ids := make([]string, 0, 8)
+		for rows.Next() {
+			var cand string
+			if serr := rows.Scan(&cand); serr != nil {
+				rows.Close()
+				return "", false, serr
+			}
+			ids = append(ids, cand)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return "", false, err
+		}
+		for _, cand := range ids {
+			_, resp, gerr := t.Get(cand)
+			if gerr != nil {
+				continue
+			}
+			if strings.Contains(resp, line) || t.decodedResponseContains(cand, line) {
+				return cand, true, nil
+			}
+		}
+	}
+	return "", false, nil
+}
+
+func (t *Traffic) decodedResponseContains(id, line string) bool {
+	_, dec, ok := t.decodedResponse(id)
+	return ok && strings.Contains(string(dec), line)
+}
+
+func (t *Traffic) decodedResponse(id string) (head string, body []byte, ok bool) {
+	var respHead string
+	var respBody []byte
+	var respBlob sql.NullString
+	if err := t.db.QueryRow(`SELECT resp_head,resp_body,resp_blob FROM exchange_bodies WHERE id=?`, id).
+		Scan(&respHead, &respBody, &respBlob); err != nil {
+		return "", nil, false
+	}
+	h := http.Header{}
+	h.Set("Content-Encoding", headerValueFromStoredHead(respHead, "Content-Encoding"))
+	ct := headerValueFromStoredHead(respHead, "Content-Type")
+	if h.Get("Content-Encoding") == "" || isBinaryBody(ct, nil) {
+		return "", nil, false
+	}
+	if respBlob.Valid && respBlob.String != "" {
+		p, err := t.blobPath(respBlob.String)
+		if err != nil {
+			return "", nil, false
+		}
+		if respBody, err = os.ReadFile(p); err != nil {
+			return "", nil, false
+		}
+	}
+	dec, ok := decodeBody(h, respBody, maxIndexBody)
+	if !ok || isBinaryBody(ct, dec) {
+		return "", nil, false
+	}
+	return respHead, dec, true
+}
+
 // ftsFilter builds the SQL condition restricting rows to those whose indexed
 // text matches term. ok is false when full-text search cannot serve the term —
 // no FTS index on this build, or fewer than three characters, which the trigram
@@ -1417,6 +1526,9 @@ func (t *Traffic) ftsFilter(term string) (cond string, arg any, ok bool) {
 	term = strings.TrimSpace(term)
 	if !t.fts || utf8.RuneCountInString(term) < minTrigram {
 		return "", nil, false
+	}
+	if t.ftsq != nil {
+		t.ftsq.wait()
 	}
 	return `rowid IN (SELECT rowid FROM ex_fts WHERE ex_fts MATCH ?)`, ftsQuote(term), true
 }
@@ -2750,7 +2862,12 @@ func (t *Traffic) Tools() []actool.CoreTool {
 			if IsImportedTrafficID(a.ID) {
 				note = ImportedTrafficCaveat + "\n"
 			}
-			return actool.Text(note + "=== REQUEST ===\n" + clip(req, 2500) + "\n\n=== RESPONSE ===\n" + clip(resp, 4000)), nil
+			respTitle := "=== RESPONSE ==="
+			if respHead, dec, ok := t.decodedResponse(a.ID); ok {
+				respTitle = "=== RESPONSE (body decoded from its Content-Encoding) ==="
+				resp = respHead + "\n" + string(dec)
+			}
+			return actool.Text(note + "=== REQUEST ===\n" + clip(req, 2500) + "\n\n" + respTitle + "\n" + clip(resp, 4000)), nil
 		},
 	})
 

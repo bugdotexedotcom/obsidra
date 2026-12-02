@@ -2218,6 +2218,12 @@ func (s *ExplorationStore) EscalationByNode() (map[int64]*FindingEscalation, err
 	return s.db.EscalationByNodeForExploration(s.expID)
 }
 
+// UpdateNodePayload updates a node's JSON payload and bumps content_version.
+func (s *ExplorationStore) UpdateNodePayload(id int64, raw json.RawMessage) error {
+	_, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, string(raw), id, s.expID)
+	return err
+}
+
 // RequeueInterruptedIntents returns running intents of live, unpaused tasks to the
 // frontier. It is the authoritative shutdown step: the process may exit before the
 // per-intent goroutines observe context cancellation, so relying on them leaves rows

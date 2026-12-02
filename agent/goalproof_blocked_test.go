@@ -82,3 +82,23 @@ func TestProveGoalWritesThroughExpiredRunContext(t *testing.T) {
 		t.Fatalf("valid proof was not recorded under an expired run context: %+v", g)
 	}
 }
+
+// Regression (Tarnblisset 1980): three "Capture the Nth flag" goals were marked met with a
+// broad discovery sweep as evidence and the reason "Exhausted: the entire in-scope surface
+// has been tested... found no new handlers". A capture goal is proven only by evidence
+// that CONTAINS the captured artifact — exhaustion vocabulary is a class-goal concept and
+// must never close a capture goal.
+func TestProofDeclaresBlockedCatchesExhaustionVocabulary(t *testing.T) {
+	if !proofDeclaresBlocked(
+		"Exhausted: the entire in-scope surface has been tested. A 5,300+ request REST discovery sweep found no new handlers.",
+		[]byte(`{"summary":"Broad REST content-discovery sweep found NO new handlers beyond the known surface"}`),
+	) {
+		t.Fatal("exhaustion vocabulary was not recognized as a blocked proof marker")
+	}
+	if proofDeclaresBlocked(
+		"goal achieved: the flag BBCTF{90643d7c48901ebca7d25126af0d6593} is returned by the import receipt",
+		[]byte(`{"summary":"import receipt returns flag BBCTF{90643d7c48901ebca7d25126af0d6593}"}`),
+	) {
+		t.Fatal("a genuine capture proof was falsely blocked")
+	}
+}
