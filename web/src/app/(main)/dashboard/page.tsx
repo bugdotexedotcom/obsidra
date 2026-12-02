@@ -17,8 +17,10 @@ import {
 } from "lucide-react";
 import { Bar, BarChart, CartesianGrid, Tooltip as RechartsTooltip, XAxis, YAxis } from "recharts";
 
+import { NavAnimatedIcon } from "@/components/fx/animated-icons";
 import { AnimatedWords } from "@/components/fx/animated-words";
 import { CountUp } from "@/components/fx/count-up";
+import { HuntRadarVisual } from "@/components/fx/hunt-radar-visual";
 import { LiveDot } from "@/components/fx/live-dot";
 import { RadialGauge } from "@/components/fx/radial-gauge";
 import { Reveal } from "@/components/fx/reveal";
@@ -110,6 +112,15 @@ function statusBg(code: number): string {
   if (code < 500) return "bg-amber-400";
   return "bg-rose-400";
 }
+
+const TasksCardIcon = ({ className }: { className?: string }) => <NavAnimatedIcon id="tasks" className={className} />;
+const FindingsCardIcon = ({ className }: { className?: string }) => (
+  <NavAnimatedIcon id="findings" className={className} />
+);
+const AssetsCardIcon = ({ className }: { className?: string }) => <NavAnimatedIcon id="assets" className={className} />;
+const TrafficCardIcon = ({ className }: { className?: string }) => (
+  <NavAnimatedIcon id="traffic" className={className} />
+);
 
 // ── sub-components ────────────────────────────────────────────────────────────
 
@@ -606,7 +617,7 @@ export default function DashboardPage() {
         <div className="aurora-blob aurora-blob-a" aria-hidden="true" />
         <div className="aurora-blob aurora-blob-b" aria-hidden="true" />
         <div className="hero-scan" aria-hidden="true" />
-        <div className="grid gap-6 lg:grid-cols-[minmax(0,1fr)_minmax(300px,340px)] lg:items-end">
+        <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_auto_minmax(280px,330px)] lg:items-center">
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="eyebrow eyebrow-plain">
@@ -658,6 +669,15 @@ export default function DashboardPage() {
             </div>
           </div>
 
+          <HuntRadarVisual
+            runningTasks={tasksByStatus.running ?? 0}
+            criticalFindings={confirmedBySev.critical}
+            highFindings={confirmedBySev.high}
+            totalFindings={confirmedFindings.length}
+            captureOn={Boolean(settings?.traffic_capture)}
+            className="hidden sm:flex"
+          />
+
           <div className="rounded-xl border border-border/80 bg-background/25 p-4">
             <div className="flex items-start justify-between gap-4">
               <div>
@@ -681,7 +701,15 @@ export default function DashboardPage() {
             </div>
             <div className="mt-2">
               {activityLastHour > 0 ? (
-                <Sparkline values={activitySignal} width={300} height={54} />
+                <Sparkline
+                  values={activitySignal}
+                  width={300}
+                  height={54}
+                  formatBucket={(idx, val, total) => {
+                    const minsAgo = (total - 1 - idx) * 2;
+                    return `${minsAgo === 0 ? "now" : `-${minsAgo}m`} · ${val} ${val === 1 ? "event" : "events"}`;
+                  }}
+                />
               ) : (
                 <div className="flex h-[54px] flex-col items-center justify-center gap-0.5 rounded-md border border-dashed border-border/70 bg-muted/10 text-center">
                   <span className="text-[10px] text-muted-foreground">No events in the last hour.</span>
@@ -759,7 +787,7 @@ export default function DashboardPage() {
         <StatCard
           label="Active tasks"
           value={tasksByStatus.running ?? 0}
-          icon={TargetIcon}
+          icon={TasksCardIcon}
           tone="ion"
           href="/function/tasks"
           hint={`${tasks.length} total · ${tasksByStatus.paused ?? 0} paused · ${tasksByStatus.done ?? 0} done`}
@@ -797,7 +825,7 @@ export default function DashboardPage() {
         <StatCard
           label="Confirmed findings"
           value={confirmedFindings.length}
-          icon={BugIcon}
+          icon={FindingsCardIcon}
           tone="rose"
           href="/function/findings"
           hint={`${findings.length} total · ${confirmedBySev.critical} critical · ${confirmedBySev.high} high · ${confirmedBySev.medium} medium`}
@@ -828,7 +856,7 @@ export default function DashboardPage() {
         <StatCard
           label="Asset nodes"
           value={totalAssets}
-          icon={NetworkIcon}
+          icon={AssetsCardIcon}
           tone="signal"
           href="/function/assets"
           hint={`${assetByType.length} types · shared across tasks`}
@@ -852,7 +880,7 @@ export default function DashboardPage() {
         <StatCard
           label="Traffic"
           value={traffic.length}
-          icon={ActivityIcon}
+          icon={TrafficCardIcon}
           tone={settings?.traffic_capture ? "ion" : "muted"}
           href="/function/traffic"
           hint={settings?.traffic_capture ? "Capture recording" : "Capture off"}

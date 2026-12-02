@@ -1,8 +1,9 @@
 "use client";
 
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useState } from "react";
 
 import { AnimatedWords } from "@/components/fx/animated-words";
+import { ObsidraLogo } from "@/components/fx/obsidra-logo";
 import { APP_CONFIG } from "@/config/app-config";
 
 const VERSION = APP_CONFIG.version;
@@ -77,32 +78,74 @@ function BrandPanel() {
 
 function RadarDial() {
   const size = "clamp(240px, 34vh, 360px)";
+  const [pulseKey, setPulseKey] = useState(0);
+  const [azimuth, setAzimuth] = useState<number | null>(null);
+
+  const handlePointerMove = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const dx = e.clientX - (rect.left + rect.width / 2);
+    const dy = e.clientY - (rect.top + rect.height / 2);
+    const deg = (Math.round((Math.atan2(dy, dx) * 180) / Math.PI) + 450) % 360;
+    setAzimuth(deg);
+  }, []);
 
   return (
-    <div aria-hidden="true" className="relative flex items-center justify-center" style={{ width: size, height: size }}>
+    <div
+      onPointerMove={handlePointerMove}
+      onPointerLeave={() => setAzimuth(null)}
+      onClick={() => setPulseKey((n) => n + 1)}
+      className="group/dial relative flex cursor-pointer items-center justify-center"
+      style={{ width: size, height: size }}
+      title="Interactive Obsidra emblem — move pointer to tilt, click to ping"
+    >
       <div className="absolute inset-x-[-18%] top-1/2 h-px -translate-y-1/2 bg-gradient-to-r from-transparent via-white/10 to-transparent" />
+      <div className="absolute inset-y-[-10%] left-1/2 w-px -translate-x-1/2 bg-gradient-to-b from-transparent via-white/10 to-transparent" />
 
       <div
-        className="absolute inset-0 rounded-full"
+        className="obsidra-radar-sweep absolute inset-0 rounded-full opacity-80 transition-opacity duration-300 group-hover/dial:opacity-100"
         style={{
           background:
             "conic-gradient(from 0deg, transparent 0deg 288deg, rgba(155, 92, 255, 0.08) 300deg, rgba(155, 92, 255, 0.3) 342deg, rgba(244, 91, 224, 0.48) 356deg, rgba(244, 91, 224, 0.62) 360deg)",
           WebkitMaskImage: "radial-gradient(circle at center, transparent 0 26%, black 62%)",
           maskImage: "radial-gradient(circle at center, transparent 0 26%, black 62%)",
-          animation: "radar-spin 2.4s linear 2 both",
         }}
       />
 
+      {/* Pointer azimuth tracking needle */}
+      {azimuth !== null && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 rounded-full transition-transform duration-75"
+          style={{ transform: `rotate(${azimuth}deg)` }}
+        >
+          <div className="mx-auto h-1/2 w-px bg-gradient-to-t from-transparent via-cyan-300/60 to-cyan-300" />
+        </div>
+      )}
+
+      {pulseKey > 0 && (
+        <div
+          key={`dial-sonar-${pulseKey}`}
+          aria-hidden="true"
+          className="obsidra-sonar-ring pointer-events-none absolute inset-[14%] rounded-full border border-fuchsia-400/65"
+        />
+      )}
+
       <div className="absolute inset-0 rounded-full border border-white/[0.08]" />
-      <div className="absolute inset-[13%] rounded-full border border-white/[0.11]" />
+      <div className="absolute inset-[13%] rounded-full border border-dashed border-white/[0.11]" />
       <div className="absolute inset-[27%] rounded-full border border-white/[0.16]" />
 
-      <picture className="relative z-10 block w-[68%]">
-        <source media="(max-width: 1023px)" srcSet="/logo-mark-sm.webp" type="image/webp" />
-        <source srcSet="/logo-mark-lg.webp" type="image/webp" />
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src="/logo-mark-lg.png" alt="" width={491} height={360} fetchPriority="high" className="h-auto w-full" />
-      </picture>
+      <div className="relative z-10 flex items-center justify-center">
+        <ObsidraLogo size="lg" interactive={false} tilt live pulseKey={pulseKey} />
+      </div>
+
+      {azimuth !== null && (
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute -bottom-5 font-mono text-[9px] tabular-nums uppercase tracking-[0.2em] text-cyan-300/80"
+        >
+          AZ {String(azimuth).padStart(3, "0")}° · LOCK
+        </span>
+      )}
     </div>
   );
 }
@@ -111,11 +154,9 @@ function MobileBrandHeader() {
   return (
     <header className="flex items-center justify-between gap-4 border-b px-5 py-4 sm:px-8 lg:hidden">
       <div className="flex min-w-0 items-center gap-3">
-        <picture className="block shrink-0">
-          <source srcSet="/logo-mark-sm.webp" type="image/webp" />
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/logo-mark-sm.png" alt="" width={98} height={72} fetchPriority="high" className="h-7 w-auto" />
-        </picture>
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-[linear-gradient(145deg,#1b1826,#08080b)] p-1 ring-1 ring-white/10">
+          <ObsidraLogo size={28} interactive />
+        </span>
         <div className="min-w-0">
           <p className="text-[15px] font-semibold leading-none tracking-[-0.02em] text-foreground">Obsidra</p>
           <p className="mt-1 hidden truncate font-mono text-[9px] uppercase leading-none tracking-[0.18em] text-muted-foreground min-[360px]:block">

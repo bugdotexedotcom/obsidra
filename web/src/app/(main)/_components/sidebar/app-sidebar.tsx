@@ -4,6 +4,7 @@ import Link from "next/link";
 
 import { useShallow } from "zustand/react/shallow";
 
+import { ObsidraLogo } from "@/components/fx/obsidra-logo";
 import {
   Sidebar,
   SidebarContent,
@@ -41,17 +42,8 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
           <SidebarMenuItem>
             <SidebarMenuButton asChild size="lg" className="h-auto py-1.5 hover:bg-transparent">
               <Link prefetch={false} href="/function/tasks" className="group/brand">
-                <span className="relative flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-[linear-gradient(145deg,#1b1826,#08080b)] p-1.5 ring-1 ring-white/10">
-                  <picture>
-                    <source srcSet="/logo-mark-sm.webp" type="image/webp" />
-                    <img
-                      src="/logo-mark-sm.png"
-                      alt=""
-                      width={49}
-                      height={36}
-                      className="h-8 w-auto object-contain drop-shadow-[0_4px_12px_rgba(168,85,247,0.35)] transition-transform duration-300 group-hover/brand:scale-105"
-                    />
-                  </picture>
+                <span className="relative flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-[linear-gradient(145deg,#1b1826,#08080b)] p-1 ring-1 ring-white/10 transition-[box-shadow,border-color] duration-200 group-hover/brand:ring-[var(--signal-line)]">
+                  <ObsidraLogo size={29} interactive={false} />
                 </span>
                 <span className="grid min-w-0 flex-1 text-left leading-none group-data-[collapsible=icon]:hidden">
                   <span className="plasma-text truncate text-[16px] font-semibold tracking-[-0.02em]">

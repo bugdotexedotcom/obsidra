@@ -56,7 +56,12 @@ export function StatCard({
         <span className="font-mono text-[9px] uppercase leading-tight tracking-[0.13em] text-muted-foreground">
           {label}
         </span>
-        <span className={cn("flex size-7 shrink-0 items-center justify-center rounded-lg", toneIcon[tone])}>
+        <span
+          className={cn(
+            "flex size-7 shrink-0 items-center justify-center rounded-lg transition-transform duration-200 ease-out group-hover:scale-105",
+            toneIcon[tone],
+          )}
+        >
           <Icon className="size-3.5" />
         </span>
       </div>

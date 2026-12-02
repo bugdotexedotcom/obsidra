@@ -6,7 +6,6 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 
 import {
-  ActivityIcon,
   ArchiveIcon,
   ArrowLeftIcon,
   BrainIcon,
@@ -16,10 +15,10 @@ import {
   ClockIcon,
   PauseIcon,
   PlayIcon,
-  TargetIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { GoalRingGlyph, WorkerWaveGlyph } from "@/components/fx/animated-icons";
 import { StatusBadge } from "@/components/status-badge";
 import { TaskLLMProfileChain } from "@/components/task-llm-profile-chain";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -569,7 +568,7 @@ function TaskDetailInner() {
                   className="pointer-events-none absolute inset-y-0 left-0 bg-emerald-500/15 transition-all duration-500"
                   style={{ width: `${goalsPct}%` }}
                 />
-                <TargetIcon className="relative size-3 text-emerald-500" />
+                <GoalRingGlyph met={goalsMet} total={goalsTotal} className="relative text-emerald-500" />
                 <span className="relative tabular-nums">
                   Goals {goalsMet}/{goalsTotal}
                 </span>
@@ -583,11 +582,7 @@ function TaskDetailInner() {
               className="inline-flex items-center gap-1.5 rounded-md border bg-card px-2 py-0.5 text-[11px] font-medium transition-colors hover:border-primary/40 hover:bg-accent/50"
               title="Active workers executing intents — click for Sessions"
             >
-              {inFlight > 0 ? (
-                <span className="size-1.5 rounded-full bg-blue-500" />
-              ) : (
-                <ActivityIcon className="size-3 text-muted-foreground" />
-              )}
+              <WorkerWaveGlyph active={inFlight > 0} />
               <span className="tabular-nums">
                 {inFlight} {inFlight === 1 ? "worker" : "workers"}
               </span>

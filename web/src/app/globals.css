@@ -773,7 +773,11 @@ html[data-motion="paused"] .title-word,
 html[data-motion="paused"] .type-caret,
 html[data-motion="paused"] .live-dot::after,
 html[data-motion="paused"] .header-beam::after,
-html[data-motion="paused"] .hero-shear::after {
+html[data-motion="paused"] .hero-shear::after,
+html[data-motion="paused"] .obsidra-orbit,
+html[data-motion="paused"] .obsidra-blade-glint,
+html[data-motion="paused"] .obsidra-radar-sweep,
+html[data-motion="paused"] .obsidra-sonar-ring {
   animation-play-state: paused !important;
 }
 
@@ -1014,6 +1018,291 @@ html[data-motion="paused"] .hero-shear::after {
   }
 }
 
+/* ---- Interactive Obsidra brand emblem & animated icon telemetry ---- */
+
+@keyframes obsidra-orbit {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes obsidra-orbit-rev {
+  from {
+    transform: rotate(360deg);
+  }
+  to {
+    transform: rotate(0deg);
+  }
+}
+
+@keyframes obsidra-blade-glint {
+  0% {
+    stroke-dashoffset: 160;
+    opacity: 0;
+  }
+  20% {
+    opacity: 0.95;
+  }
+  75% {
+    opacity: 0.8;
+  }
+  100% {
+    stroke-dashoffset: -160;
+    opacity: 0;
+  }
+}
+
+@keyframes obsidra-sonar {
+  0% {
+    transform: scale(0.45);
+    opacity: 0.85;
+  }
+  100% {
+    transform: scale(1.42);
+    opacity: 0;
+  }
+}
+
+@keyframes obsidra-glint-twinkle {
+  0%,
+  100% {
+    transform: scale(0.75) rotate(0deg);
+    opacity: 0.65;
+  }
+  50% {
+    transform: scale(1.22) rotate(18deg);
+    opacity: 1;
+  }
+}
+
+@keyframes obsidra-wave-trace {
+  0% {
+    stroke-dashoffset: 36;
+  }
+  100% {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes obsidra-visor-glide {
+  0%,
+  100% {
+    transform: translateX(-2.5px);
+  }
+  50% {
+    transform: translateX(2.5px);
+  }
+}
+
+@keyframes obsidra-radio-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.obsidra-orbit {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: obsidra-orbit 7.5s linear infinite;
+}
+
+.obsidra-orbit-fast {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: obsidra-orbit 1.45s linear infinite;
+}
+
+.obsidra-orbit-rev {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: obsidra-orbit-rev 11s linear infinite;
+}
+
+.obsidra-radar-sweep {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: obsidra-orbit 4.8s linear infinite;
+}
+
+.obsidra-sonar-ring {
+  transform-origin: center;
+  animation: obsidra-sonar 0.9s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+/* Brand mark interactive shear on hover (split obsidian ring parts along the diagonal cut) */
+.obsidra-mark-upper,
+.obsidra-mark-lower,
+.obsidra-mark-blade,
+.obsidra-mark-glint {
+  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.group\/brand:hover .obsidra-mark-upper,
+.obsidra-logo-interactive:hover .obsidra-mark-upper {
+  transform: translate(-1.1px, -1.1px);
+}
+
+.group\/brand:hover .obsidra-mark-lower,
+.obsidra-logo-interactive:hover .obsidra-mark-lower {
+  transform: translate(1.1px, 1.1px);
+}
+
+.group\/brand:hover .obsidra-mark-blade,
+.obsidra-logo-interactive:hover .obsidra-mark-blade {
+  transform: scale(1.035);
+}
+
+.group\/brand:hover .obsidra-mark-glint,
+.obsidra-logo-interactive:hover .obsidra-mark-glint {
+  animation: obsidra-glint-twinkle 0.65s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.obsidra-blade-sheen {
+  stroke-dasharray: 42 160;
+  stroke-dashoffset: 160;
+  opacity: 0;
+}
+
+.group\/brand:hover .obsidra-blade-sheen,
+.obsidra-logo-interactive:hover .obsidra-blade-sheen,
+.obsidra-blade-sheen-pulse {
+  animation: obsidra-blade-glint 0.82s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+/* Interactive animated nav / domain icons: motion triggers on hover or active,
+   never as mindless wallpaper. */
+.oi-svg {
+  overflow: visible;
+}
+
+.oi-part {
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 200ms ease,
+    stroke 200ms ease;
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.group\/nav-item:hover .oi-reticle,
+[data-active="true"] .oi-reticle,
+.group:hover .oi-reticle {
+  transform: rotate(45deg) scale(0.92);
+}
+
+.group\/nav-item:hover .oi-reticle-core,
+[data-active="true"] .oi-reticle-core,
+.group:hover .oi-reticle-core {
+  transform: scale(1.3);
+}
+
+.group\/nav-item:hover .oi-radar-needle,
+.group:hover .oi-radar-needle {
+  transform: rotate(75deg);
+}
+
+.group\/nav-item:hover .oi-wave,
+.group:hover .oi-wave {
+  stroke-dasharray: 36;
+  animation: obsidra-wave-trace 0.62s cubic-bezier(0.22, 1, 0.36, 1) 1;
+}
+
+.group\/nav-item:hover .oi-cell-pop,
+[data-active="true"] .oi-cell-pop,
+.group:hover .oi-cell-pop {
+  transform: translate(0.6px, -0.6px) scale(1.08);
+}
+
+.group\/nav-item:hover .oi-crack-left,
+.group:hover .oi-crack-left {
+  transform: translate(-0.7px, -0.4px);
+}
+
+.group\/nav-item:hover .oi-crack-right,
+.group:hover .oi-crack-right {
+  transform: translate(0.7px, 0.4px);
+}
+
+.group\/nav-item:hover .oi-visor,
+.group:hover .oi-visor {
+  animation: obsidra-visor-glide 0.85s ease-in-out 1;
+}
+
+.group\/nav-item:hover .oi-radio-1,
+.group:hover .oi-radio-1 {
+  animation: obsidra-radio-pulse 0.55s ease-out 0ms 1;
+}
+
+.group\/nav-item:hover .oi-radio-2,
+.group:hover .oi-radio-2 {
+  animation: obsidra-radio-pulse 0.55s ease-out 130ms 1;
+}
+
+.group\/nav-item:hover .oi-cursor,
+.group:hover .oi-cursor {
+  animation: caret-blink 0.65s steps(1) 2;
+}
+
+.group\/nav-item:hover .oi-spin-tick,
+.group:hover .oi-spin-tick {
+  transform: rotate(90deg);
+}
+
+.group\/nav-item:hover .oi-spin-half,
+.group:hover .oi-spin-half {
+  transform: rotate(180deg);
+}
+
+.group\/nav-item:hover .oi-lift,
+.group:hover .oi-lift {
+  transform: translateY(-1.2px);
+}
+
+.group\/nav-item:hover .oi-tilt,
+.group:hover .oi-tilt {
+  transform: rotate(-14deg);
+}
+
+.group\/nav-item:hover .oi-slider-a,
+.group:hover .oi-slider-a {
+  transform: translateX(3px);
+}
+
+.group\/nav-item:hover .oi-slider-b,
+.group:hover .oi-slider-b {
+  transform: translateX(-3px);
+}
+
+.group\/nav-item:hover .oi-plug-a,
+.group:hover .oi-plug-a {
+  transform: translate(0.8px, -0.8px);
+}
+
+.group\/nav-item:hover .oi-plug-b,
+.group:hover .oi-plug-b {
+  transform: translate(-0.8px, 0.8px);
+}
+
+.group\/nav-item:hover .oi-flame,
+.group:hover .oi-flame {
+  transform: translateY(-0.9px) scale(1.07);
+}
+
+.group\/nav-item:hover .oi-node-pulse,
+[data-active="true"] .oi-node-pulse,
+.group:hover .oi-node-pulse {
+  transform: scale(1.22);
+}
+
 html {
   overscroll-behavior: none;
 }
@@ -1107,7 +1396,13 @@ html {
   .hero-scan,
   .live-eq span,
   .type-caret,
-  .header-beam::after {
+  .header-beam::after,
+  .obsidra-orbit,
+  .obsidra-orbit-fast,
+  .obsidra-orbit-rev,
+  .obsidra-radar-sweep,
+  .obsidra-sonar-ring,
+  .obsidra-blade-sheen {
     animation: none;
   }
 

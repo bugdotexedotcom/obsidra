@@ -7,6 +7,7 @@ import { usePathname } from "next/navigation";
 
 import { ChevronRight } from "lucide-react";
 
+import { NavAnimatedIcon } from "@/components/fx/animated-icons";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
@@ -287,8 +288,6 @@ interface NavItemRowProps {
 }
 
 function NavItemRow({ item, isActive, pendingApprovals, programAlerts }: NavItemRowProps) {
-  const Icon = item.icon;
-
   return (
     <SidebarMenuItem>
       <SidebarMenuButton
@@ -296,7 +295,7 @@ function NavItemRow({ item, isActive, pendingApprovals, programAlerts }: NavItem
         tooltip={item.title}
         isActive={isActive}
         aria-disabled={item.disabled}
-        className="max-md:h-11"
+        className="group/nav-item max-md:h-11"
       >
         <Link
           prefetch={false}
@@ -305,7 +304,7 @@ function NavItemRow({ item, isActive, pendingApprovals, programAlerts }: NavItem
           rel={item.newTab ? "noreferrer" : undefined}
           aria-current={isActive ? "page" : undefined}
         >
-          {Icon && <Icon />}
+          <NavAnimatedIcon id={item.id} active={isActive} fallback={item.icon} />
           <span>{item.title}</span>
         </Link>
       </SidebarMenuButton>
@@ -328,7 +327,6 @@ interface NavRailGroupProps {
 
 /** Icon rail: one icon per group, its pages open as a labelled dropdown. */
 function NavRailGroup({ group, activeItemId, pendingApprovals, programAlerts }: NavRailGroupProps) {
-  const Icon = group.icon;
   const isActive = group.items.some((item) => item.id === activeItemId);
   const approvalsWaiting = group.items.some((item) => item.id === APPROVALS_ITEM_ID) ? pendingApprovals : 0;
   const alertsWaiting = group.items.some((item) => item.id === PROGRAMS_ITEM_ID) ? programAlerts : 0;
@@ -337,8 +335,8 @@ function NavRailGroup({ group, activeItemId, pendingApprovals, programAlerts }: 
     <SidebarMenuItem>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <SidebarMenuButton tooltip={group.label} isActive={isActive} className="relative mx-auto">
-            <Icon />
+          <SidebarMenuButton tooltip={group.label} isActive={isActive} className="group/nav-item relative mx-auto">
+            <NavAnimatedIcon id={group.id} active={isActive} fallback={group.icon} />
             <span>{group.label}</span>
             {approvalsWaiting > 0 && (
               <span
@@ -380,9 +378,14 @@ function NavRailGroup({ group, activeItemId, pendingApprovals, programAlerts }: 
                     target={item.newTab ? "_blank" : undefined}
                     rel={item.newTab ? "noreferrer" : undefined}
                     aria-current={isCurrent ? "page" : undefined}
-                    className={cn("flex items-center gap-2", isCurrent && "font-medium")}
+                    className={cn("group/nav-item flex items-center gap-2", isCurrent && "font-medium")}
                   >
-                    {ItemIcon && <ItemIcon className={cn("size-4 shrink-0", isCurrent && "text-signal")} />}
+                    <NavAnimatedIcon
+                      id={item.id}
+                      active={isCurrent}
+                      fallback={ItemIcon}
+                      className={cn("size-4 shrink-0", isCurrent && "text-signal")}
+                    />
                     <span className="truncate">{item.title}</span>
                     {waiting > 0 && (
                       <span className="ml-auto font-mono text-[10px] tabular-nums text-amber-500">

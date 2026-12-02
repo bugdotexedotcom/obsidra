@@ -1,3 +1,5 @@
+"use client";
+
 import * as React from "react";
 
 import { cn } from "@/lib/utils";
@@ -13,6 +15,10 @@ interface SparklineProps {
   label?: string;
   /** Draw the area under the line. */
   area?: boolean;
+  /** Enable interactive pointer scrubbing with crosshair & bucket readout. */
+  interactive?: boolean;
+  /** Format hovered bucket label (index 0..values.length-1). */
+  formatBucket?: (index: number, value: number, total: number) => string;
 }
 
 function buildPath(values: number[], width: number, height: number, pad: number) {
@@ -46,42 +52,100 @@ export function Sparkline({
   className,
   label,
   area = true,
+  interactive = true,
+  formatBucket,
 }: SparklineProps) {
   const id = React.useId().replace(/[:]/g, "");
   const data = values.length > 0 ? values : [0];
   const pad = 4;
-  const { line } = buildPath(data, width, height, pad);
+  const { line, points } = React.useMemo(() => buildPath(data, width, height, pad), [data, width, height]);
   const areaPath = `${line} L ${width - pad} ${height - pad} L ${pad} ${height - pad} Z`;
 
+  const [hoverIdx, setHoverIdx] = React.useState<number | null>(null);
+
+  const handlePointerMove = React.useCallback(
+    (e: React.PointerEvent<SVGSVGElement>) => {
+      if (!interactive || points.length === 0) return;
+      const rect = e.currentTarget.getBoundingClientRect();
+      if (rect.width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+      const idx = Math.round(ratio * (points.length - 1));
+      setHoverIdx(idx);
+    },
+    [interactive, points.length],
+  );
+
+  const activePoint = hoverIdx !== null && hoverIdx < points.length ? points[hoverIdx] : null;
+  const activeVal = hoverIdx !== null && hoverIdx < data.length ? data[hoverIdx] : null;
+
+  const hoverLabel =
+    hoverIdx !== null && activeVal !== null
+      ? formatBucket
+        ? formatBucket(hoverIdx, activeVal, data.length)
+        : `-${(data.length - 1 - hoverIdx) * 2}m · ${activeVal}`
+      : null;
+
   return (
-    <svg
-      viewBox={`0 0 ${width} ${height}`}
-      width="100%"
-      height={height}
-      preserveAspectRatio="none"
-      className={cn("overflow-visible", className)}
-      role={label ? "img" : undefined}
-      aria-label={label}
-      aria-hidden={label ? undefined : true}
-    >
-      <defs>
-        <linearGradient id={`spark-${id}`} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={color} stopOpacity="0.28" />
-          <stop offset="100%" stopColor={color} stopOpacity="0" />
-        </linearGradient>
-      </defs>
-      {area && <path d={areaPath} fill={`url(#spark-${id})`} />}
-      <path
-        d={line}
-        fill="none"
-        stroke={color}
-        strokeWidth="1.5"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-        pathLength={1}
-        className="spark-draw"
-        vectorEffect="non-scaling-stroke"
-      />
-    </svg>
+    <div className={cn("relative w-full", className)}>
+      {hoverLabel && activePoint && (
+        <div
+          className="pointer-events-none absolute -top-6 z-10 -translate-x-1/2 whitespace-nowrap rounded border border-border bg-popover/95 px-1.5 py-0.5 font-mono text-[9px] tabular-nums text-popover-foreground shadow-sm"
+          style={{ left: `${Math.max(14, Math.min(86, (activePoint[0] / width) * 100))}%` }}
+        >
+          {hoverLabel}
+        </div>
+      )}
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        width="100%"
+        height={height}
+        preserveAspectRatio="none"
+        className={cn("overflow-visible", interactive && "cursor-crosshair")}
+        role={label ? "img" : undefined}
+        aria-label={label}
+        aria-hidden={label ? undefined : true}
+        onPointerMove={interactive ? handlePointerMove : undefined}
+        onPointerLeave={interactive ? () => setHoverIdx(null) : undefined}
+      >
+        <defs>
+          <linearGradient id={`spark-${id}`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor={color} stopOpacity="0.3" />
+            <stop offset="100%" stopColor={color} stopOpacity="0" />
+          </linearGradient>
+          <linearGradient id={`spark-stroke-${id}`} x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stopColor={color} />
+            <stop offset="65%" stopColor="var(--signal-2)" />
+            <stop offset="100%" stopColor="var(--ion)" />
+          </linearGradient>
+        </defs>
+        {area && <path d={areaPath} fill={`url(#spark-${id})`} />}
+        <path
+          d={line}
+          fill="none"
+          stroke={`url(#spark-stroke-${id})`}
+          strokeWidth="1.65"
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          pathLength={1}
+          className="spark-draw"
+        />
+        {activePoint && (
+          <g>
+            <line
+              x1={activePoint[0]}
+              y1={pad}
+              x2={activePoint[0]}
+              y2={height - pad}
+              stroke="var(--ion)"
+              strokeOpacity="0.45"
+              strokeWidth="1"
+              strokeDasharray="2 2"
+            />
+            <circle cx={activePoint[0]} cy={activePoint[1]} r="5" fill="var(--ion)" fillOpacity="0.22" />
+            <circle cx={activePoint[0]} cy={activePoint[1]} r="2.4" fill="var(--ion)" stroke="var(--card)" strokeWidth="1" />
+          </g>
+        )}
+      </svg>
+    </div>
   );
 }
