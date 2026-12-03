@@ -1707,15 +1707,53 @@ export const api = {
       }),
     input: (body: {
       serial: string;
-      action: "tap" | "swipe" | "text" | "key";
+      action:
+        | "tap"
+        | "longpress"
+        | "swipe"
+        | "scroll"
+        | "text"
+        | "key"
+        | "notifications"
+        | "collapse_notifications"
+        | "rotate";
       x?: number;
       y?: number;
       x2?: number;
       y2?: number;
+      delta_x?: number;
+      delta_y?: number;
       duration_ms?: number;
       text?: string;
       keycode?: string;
     }) => post<{ ok: boolean }>("/mobile/device/input", body),
+    apps: (serial: string) =>
+      get<{ ok: boolean; serial: string; packages: string[] }>(`/mobile/device/apps?serial=${encodeURIComponent(serial)}`),
+    appAction: (serial: string, pkg: string, action: "launch" | "stop" | "clear" | "uninstall") =>
+      post<{ ok: boolean }>("/mobile/device/app-action", { serial, package: pkg, action }),
+    installApk: async (serial: string, file: File) => {
+      const fd = new FormData();
+      fd.append("serial", serial);
+      fd.append("file", file);
+      const token = getToken();
+      const resp = await fetch("/api/mobile/device/install-apk", {
+        method: "POST",
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        body: fd,
+      });
+      if (!resp.ok) {
+        let msg = `Install failed (${resp.status})`;
+        try {
+          const j = (await resp.json()) as { error?: string };
+          if (j.error) msg = j.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      return (await resp.json()) as { ok: boolean; filename: string; bytes: number };
+    },
     saveEvidence: (serial: string, taskId: string, label?: string) =>
       post<{ ok: boolean; path: string; bytes: number; width: number; height: number }>("/mobile/device/save-evidence", {
         serial,
@@ -1724,7 +1762,7 @@ export const api = {
       }),
     streamUrl: (serial: string) => sseUrl(`/api/mobile/device/stream?serial=${encodeURIComponent(serial)}`),
     h264StreamUrl: (serial: string) => sseUrl(`/api/mobile/device/h264?serial=${encodeURIComponent(serial)}`),
-    screenshotUrl: (serial: string) =>
-      sseUrl(`/api/mobile/device/screenshot?serial=${encodeURIComponent(serial)}&format=png&t=${Date.now()}`),
+    screenshotUrl: (serial: string, fmt: "jpeg" | "png" = "jpeg") =>
+      sseUrl(`/api/mobile/device/screenshot?serial=${encodeURIComponent(serial)}&format=${fmt}&t=${Date.now()}`),
   },
 };

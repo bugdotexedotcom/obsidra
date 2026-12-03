@@ -174,6 +174,9 @@ func (s *Server) mobileCloudDisconnect(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil {
 		body = map[string]any{}
 	}
+	if ser, _ := body["serial"].(string); strings.TrimSpace(ser) != "" {
+		globalMobileInputPipes.closeSerial(strings.TrimSpace(ser))
+	}
 	code, out, err := s.forwardDeviceAgentJSON(r.Context(), http.MethodPost, "/cloud/disconnect", body, 30*time.Second)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())

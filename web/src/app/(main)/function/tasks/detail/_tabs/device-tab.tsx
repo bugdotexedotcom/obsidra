@@ -4,29 +4,32 @@ import * as React from "react";
 
 import {
   ActivityIcon,
-  ArrowDownIcon,
   ArrowLeftIcon,
-  ArrowUpIcon,
+  BellIcon,
   CameraIcon,
-  ChevronRightIcon,
   CircleIcon,
   CopyIcon,
-  CornerDownLeftIcon,
-  DeleteIcon,
   EyeIcon,
   HandIcon,
+  PackageIcon,
   PanelRightCloseIcon,
   PanelRightOpenIcon,
   PauseIcon,
   PlayIcon,
   PlugIcon,
+  PowerIcon,
   PowerOffIcon,
   RefreshCwIcon,
-  SendIcon,
+  RotateCwIcon,
   ShieldCheckIcon,
   ShieldOffIcon,
   SmartphoneIcon,
   SquareIcon,
+  Trash2Icon,
+  UploadIcon,
+  Volume1Icon,
+  Volume2Icon,
+  XCircleIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -49,7 +52,6 @@ interface CloudDeviceEntry {
   connected?: boolean;
   tunnel_alive?: boolean;
   leased_by?: string;
-  auto_refresh_ready?: boolean;
   meta?: {
     manufacturer?: string;
     model?: string;
@@ -72,6 +74,7 @@ interface TapMark {
   id: number;
   pctX: number;
   pctY: number;
+  longPress?: boolean;
 }
 
 interface DragVector {
@@ -82,6 +85,7 @@ interface DragVector {
 }
 
 type StreamEngine = "h264" | "mjpeg";
+type SidePanelTab = "traffic" | "apps" | "specs";
 
 function statusTone(code: number): string {
   if (code >= 500) return "text-rose-400 border-rose-500/30 bg-rose-500/10";
@@ -97,124 +101,273 @@ function shortTime(ts: string): string {
   return ts.slice(0, 8);
 }
 
-function extractCodecFromAnnexBSPS(payload: Uint8Array): string {
-  // Find 00 00 00 01 67 (SPS) and format avc1.PPCCLL
-  for (let i = 0; i + 7 < payload.length; i++) {
-    if (
-      payload[i] === 0 &&
-      payload[i + 1] === 0 &&
-      payload[i + 2] === 0 &&
-      payload[i + 3] === 1 &&
-      (payload[i + 4] & 0x1f) === 7
-    ) {
-      const p = payload[i + 5].toString(16).padStart(2, "0");
-      const c = payload[i + 6].toString(16).padStart(2, "0");
-      const l = payload[i + 7].toString(16).padStart(2, "0");
-      return `avc1.${p}${c}${l}`;
+function authHeaders(): Record<string, string> | undefined {
+  if (typeof window === "undefined") return undefined;
+  const tok = localStorage.getItem("obsidra_token");
+  return tok ? { Authorization: `Bearer ${tok}` } : undefined;
+}
+
+/** Split an Annex-B byte buffer into raw NAL unit payloads (without 00 00 00 01 start codes). */
+function splitAnnexBNALs(buf: Uint8Array): Uint8Array[] {
+  const starts: Array<{ start: number; len: number }> = [];
+  for (let i = 0; i + 2 < buf.length; i++) {
+    if (buf[i] === 0 && buf[i + 1] === 0) {
+      if (buf[i + 2] === 1) {
+        starts.push({ start: i, len: 3 });
+        i += 2;
+      } else if (i + 3 < buf.length && buf[i + 2] === 0 && buf[i + 3] === 1) {
+        starts.push({ start: i, len: 4 });
+        i += 3;
+      }
     }
   }
-  return "avc1.42c01f";
+  const nals: Uint8Array[] = [];
+  for (let idx = 0; idx < starts.length; idx++) {
+    const dataStart = starts[idx].start + starts[idx].len;
+    const dataEnd = idx + 1 < starts.length ? starts[idx + 1].start : buf.length;
+    if (dataEnd > dataStart) {
+      nals.push(buf.slice(dataStart, dataEnd));
+    }
+  }
+  return nals;
+}
+
+/** Build an ISO/IEC 14496-15 AVCDecoderConfigurationRecord (avcC) from raw SPS + PPS NALs. */
+function buildAVCCDescription(sps: Uint8Array, pps: Uint8Array): { codec: string; description: Uint8Array } {
+  const profile = sps.length > 1 ? sps[1] : 0x42;
+  const compat = sps.length > 2 ? sps[2] : 0xc0;
+  const level = sps.length > 3 ? sps[3] : 0x1f;
+  const codec = `avc1.${profile.toString(16).padStart(2, "0")}${compat.toString(16).padStart(2, "0")}${level.toString(16).padStart(2, "0")}`;
+
+  const desc = new Uint8Array(11 + sps.length + pps.length);
+  let o = 0;
+  desc[o++] = 1; // configurationVersion
+  desc[o++] = profile;
+  desc[o++] = compat;
+  desc[o++] = level;
+  desc[o++] = 0xff; // 4-byte NALU length prefix (lengthSizeMinusOne = 3)
+  desc[o++] = 0xe1; // 1 SPS
+  desc[o++] = (sps.length >> 8) & 0xff;
+  desc[o++] = sps.length & 0xff;
+  desc.set(sps, o);
+  o += sps.length;
+  desc[o++] = 1; // 1 PPS
+  desc[o++] = (pps.length >> 8) & 0xff;
+  desc[o++] = pps.length & 0xff;
+  desc.set(pps, o);
+  return { codec, description: desc };
+}
+
+/** Convert Annex-B frame NALs into 4-byte big-endian length-prefixed AVCC sample bytes. */
+function annexBToAVCCSample(buf: Uint8Array): Uint8Array {
+  const nals = splitAnnexBNALs(buf).filter((n) => {
+    const t = n[0] & 0x1f;
+    return t !== 7 && t !== 8; // SPS/PPS live in avcC description
+  });
+  let total = 0;
+  for (const n of nals) total += 4 + n.length;
+  const out = new Uint8Array(total);
+  let o = 0;
+  for (const n of nals) {
+    out[o++] = (n.length >>> 24) & 0xff;
+    out[o++] = (n.length >>> 16) & 0xff;
+    out[o++] = (n.length >>> 8) & 0xff;
+    out[o++] = n.length & 0xff;
+    out.set(n, o);
+    o += n.length;
+  }
+  return out;
+}
+
+/** Find a byte sub-sequence inside a Uint8Array. */
+function indexOfBytes(haystack: Uint8Array, needle: Uint8Array, from = 0): number {
+  outer: for (let i = from; i <= haystack.length - needle.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return i;
+  }
+  return -1;
 }
 
 /**
- * Hardware-accelerated WebCodecs H.264 renderer reading our 5-byte length-framed
- * Annex-B stream (/api/mobile/device/h264). Automatically calls onFallback() if
- * WebCodecs is unavailable or no keyframe arrives within 5 seconds.
+ * Unified <canvas> live renderer:
+ *  1. Immediately paints a single JPEG snapshot (<500ms) so the viewport is never blank.
+ *  2. In H.264 mode: uses standard ISO-BMFF avcC description + VideoDecoder.isConfigSupported()
+ *     (compatible with macOS Firefox VideoToolbox, Chrome, Edge, Safari) for smooth 25-30 fps video.
+ *  3. In MJPEG mode (or automatic fallback): streams JPEG frames over authenticated fetch() +
+ *     createImageBitmap() directly onto <canvas> — zero broken Firefox <img alt> states.
  */
-function H264ScreenCanvas({
+function LiveDeviceCanvas({
   serial,
+  engine,
   active,
   streamNonce,
-  className,
-  onFallback,
+  onFallbackToMjpeg,
   onFps,
   onDimensions,
+  onFatalError,
 }: {
   serial: string;
+  engine: StreamEngine;
   active: boolean;
   streamNonce: number;
-  className: string;
-  onFallback: (reason: string) => void;
+  onFallbackToMjpeg: (reason: string) => void;
   onFps: (fps: number) => void;
   onDimensions: (w: number, h: number) => void;
+  onFatalError: (reason: string) => void;
 }) {
   const canvasRef = React.useRef<HTMLCanvasElement | null>(null);
-  const onFallbackRef = React.useRef(onFallback);
-  const onFpsRef = React.useRef(onFps);
-  const onDimsRef = React.useRef(onDimensions);
-  onFallbackRef.current = onFallback;
-  onFpsRef.current = onFps;
-  onDimsRef.current = onDimensions;
+  const cbRef = React.useRef({ onFallbackToMjpeg, onFps, onDimensions, onFatalError });
+  cbRef.current = { onFallbackToMjpeg, onFps, onDimensions, onFatalError };
 
   React.useEffect(() => {
     if (!active || !serial) {
-      onFpsRef.current(0);
+      cbRef.current.onFps(0);
       return;
     }
-    if (typeof window === "undefined" || typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") {
-      onFallbackRef.current("WebCodecs unavailable in this browser");
-      return;
-    }
-
     let cancelled = false;
     const ac = new AbortController();
-    let decoder: VideoDecoder | null = null;
-    let configured = false;
-    let gotFirstFrame = false;
     let frameTimes: number[] = [];
 
     const fpsTimer = window.setInterval(() => {
       const cutoff = performance.now() - 1000;
       frameTimes = frameTimes.filter((t) => t >= cutoff);
-      onFpsRef.current(frameTimes.length);
+      cbRef.current.onFps(frameTimes.length);
     }, 500);
 
-    const startupTimeout = window.setTimeout(() => {
-      if (!gotFirstFrame && !cancelled) {
-        ac.abort();
-        onFallbackRef.current("H.264 stream timed out; switched to MJPEG");
-      }
-    }, 5500);
-
-    function drawFrame(frame: VideoFrame) {
+    function paintBitmap(bmp: ImageBitmap | VideoFrame) {
       try {
         const canvas = canvasRef.current;
         if (!canvas || cancelled) return;
-        const fw = frame.displayWidth || frame.codedWidth;
-        const fh = frame.displayHeight || frame.codedHeight;
-        if (fw > 0 && fh > 0 && (canvas.width !== fw || canvas.height !== fh)) {
-          canvas.width = fw;
-          canvas.height = fh;
-          onDimsRef.current(fw, fh);
+        const w = "displayWidth" in bmp ? bmp.displayWidth || bmp.codedWidth : bmp.width;
+        const h = "displayHeight" in bmp ? bmp.displayHeight || bmp.codedHeight : bmp.height;
+        if (w > 0 && h > 0 && (canvas.width !== w || canvas.height !== h)) {
+          canvas.width = w;
+          canvas.height = h;
+          cbRef.current.onDimensions(w, h);
         }
         const ctx = canvas.getContext("2d");
         if (ctx) {
-          ctx.drawImage(frame, 0, 0, canvas.width, canvas.height);
+          ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
         }
-        gotFirstFrame = true;
         frameTimes.push(performance.now());
       } finally {
-        frame.close();
+        bmp.close();
       }
     }
 
-    async function run() {
+    // Step 1: paint an instant JPEG poster frame so the user sees the screen right away.
+    async function paintInitialFrame() {
+      try {
+        const resp = await fetch(api.mobile.screenshotUrl(serial, "jpeg"), {
+          signal: ac.signal,
+          credentials: "include",
+          headers: authHeaders(),
+        });
+        if (!resp.ok || cancelled) return;
+        const blob = await resp.blob();
+        if (cancelled || blob.size < 100) return;
+        const bmp = await createImageBitmap(blob);
+        paintBitmap(bmp);
+      } catch {
+        // Non-fatal: the main stream will paint shortly.
+      }
+    }
+
+    async function runMjpeg() {
+      try {
+        const resp = await fetch(api.mobile.streamUrl(serial), {
+          signal: ac.signal,
+          credentials: "include",
+          headers: authHeaders(),
+        });
+        if (!resp.ok || !resp.body) {
+          throw new Error(`HTTP ${resp.status}`);
+        }
+        const reader = resp.body.getReader();
+        const soi = new Uint8Array([0xff, 0xd8, 0xff]);
+        const eoi = new Uint8Array([0xff, 0xd9]);
+        let buf = new Uint8Array(0);
+        let decoding = false;
+
+        while (!cancelled) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value || value.length === 0) continue;
+
+          const merged = new Uint8Array(buf.length + value.length);
+          merged.set(buf, 0);
+          merged.set(value, buf.length);
+          buf = merged;
+
+          // Extract complete JPEG frames (FF D8 FF ... FF D9)
+          while (true) {
+            const start = indexOfBytes(buf, soi, 0);
+            if (start < 0) {
+              if (buf.length > 4) buf = buf.slice(buf.length - 4);
+              break;
+            }
+            const end = indexOfBytes(buf, eoi, start + 3);
+            if (end < 0) {
+              if (start > 0) buf = buf.slice(start);
+              break;
+            }
+            const jpegBytes = buf.slice(start, end + 2);
+            buf = buf.slice(end + 2);
+            if (!decoding && jpegBytes.length > 200) {
+              decoding = true;
+              createImageBitmap(new Blob([jpegBytes], { type: "image/jpeg" }))
+                .then((bmp) => paintBitmap(bmp))
+                .catch(() => {})
+                .finally(() => {
+                  decoding = false;
+                });
+            }
+          }
+        }
+      } catch (err) {
+        if (!cancelled && !(err instanceof DOMException && err.name === "AbortError")) {
+          cbRef.current.onFatalError(err instanceof Error ? err.message : "MJPEG stream dropped");
+        }
+      }
+    }
+
+    async function runH264() {
+      if (typeof window === "undefined" || typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") {
+        cbRef.current.onFallbackToMjpeg("WebCodecs unavailable; using Canvas MJPEG");
+        return;
+      }
+
+      let decoder: VideoDecoder | null = null;
+      let configuredMode: "avcc" | "annexb" | null = null;
+      let gotFirstFrame = false;
+
+      const startupGuard = window.setTimeout(() => {
+        if (!gotFirstFrame && !cancelled) {
+          ac.abort();
+          cbRef.current.onFallbackToMjpeg("H.264 startup timeout; using Canvas MJPEG");
+        }
+      }, 6000);
+
       try {
         decoder = new VideoDecoder({
-          output: drawFrame,
+          output: (frame) => {
+            gotFirstFrame = true;
+            paintBitmap(frame);
+          },
           error: (err) => {
             if (!cancelled) {
               ac.abort();
-              onFallbackRef.current(`VideoDecoder error (${err?.message || "decode"}); switched to MJPEG`);
+              cbRef.current.onFallbackToMjpeg(`H.264 decode fallback (${err?.message || "codec"}); using Canvas MJPEG`);
             }
           },
         });
 
-        const storedTok = typeof window !== "undefined" ? localStorage.getItem("obsidra_token") : null;
         const resp = await fetch(api.mobile.h264StreamUrl(serial), {
           signal: ac.signal,
           credentials: "include",
-          headers: storedTok ? { Authorization: `Bearer ${storedTok}` } : undefined,
+          headers: authHeaders(),
         });
         if (!resp.ok || !resp.body) {
           throw new Error(`HTTP ${resp.status}`);
@@ -228,18 +381,16 @@ function H264ScreenCanvas({
           if (done) break;
           if (!value || value.length === 0) continue;
 
-          // Append incoming chunk
           const merged = new Uint8Array(buf.length + value.length);
           merged.set(buf, 0);
           merged.set(value, buf.length);
           buf = merged;
 
-          // Parse 5-byte framed Access Units: [flags:1][len:4 BE][payload:len]
           while (buf.length >= 5) {
             const flags = buf[0];
             const len = ((buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4]) >>> 0;
             if (len === 0 || len > 8 * 1024 * 1024) {
-              throw new Error("corrupt H.264 frame length");
+              throw new Error("invalid H.264 frame size");
             }
             if (buf.length < 5 + len) break;
 
@@ -249,62 +400,93 @@ function H264ScreenCanvas({
             const isConfig = (flags & 0x02) !== 0;
             const isKey = (flags & 0x01) !== 0;
 
-            if ((isConfig || isKey) && !configured && decoder && decoder.state !== "closed") {
-              const codec = extractCodecFromAnnexBSPS(payload);
-              // WebCodecs defaults to MP4 'avc' length-prefixed format unless avc.format='annexb' is set!
-              const cfg = {
-                codec,
-                optimizeForLatency: true,
-                avc: { format: "annexb" },
-              } as VideoDecoderConfig & { avc?: { format: "annexb" | "avc" } };
-              decoder.configure(cfg);
-              configured = true;
+            if ((isConfig || isKey) && !configuredMode && decoder && decoder.state !== "closed") {
+              const nals = splitAnnexBNALs(payload);
+              const sps = nals.find((n) => (n[0] & 0x1f) === 7);
+              const pps = nals.find((n) => (n[0] & 0x1f) === 8);
+              if (sps && pps) {
+                const { codec, description } = buildAVCCDescription(sps, pps);
+                // 1) Try standard ISO-BMFF AVCC (supported by macOS Firefox VideoToolbox, Chrome, Safari)
+                const avccCfg: VideoDecoderConfig = {
+                  codec,
+                  description,
+                  optimizeForLatency: true,
+                };
+                const supAvcc = await VideoDecoder.isConfigSupported(avccCfg).catch(() => ({ supported: false }));
+                if (supAvcc.supported && !cancelled && (decoder.state as string) !== "closed") {
+                  decoder.configure(avccCfg);
+                  configuredMode = "avcc";
+                } else {
+                  // 2) Try Annex-B format
+                  const annexCfg = {
+                    codec,
+                    optimizeForLatency: true,
+                    avc: { format: "annexb" },
+                  } as VideoDecoderConfig & { avc?: { format: "annexb" | "avc" } };
+                  const supAnnex = await VideoDecoder.isConfigSupported(annexCfg).catch(() => ({ supported: false }));
+                  if (supAnnex.supported && !cancelled && (decoder.state as string) !== "closed") {
+                    decoder.configure(annexCfg);
+                    configuredMode = "annexb";
+                  } else {
+                    ac.abort();
+                    cbRef.current.onFallbackToMjpeg(`Browser lacks WebCodecs ${codec}; using Canvas MJPEG`);
+                    return;
+                  }
+                }
+              }
               if (isConfig) continue;
             }
-            if (isConfig) continue;
-            if (!configured || !decoder || decoder.state !== "configured") continue;
-            if (!gotFirstFrame && !isKey) continue;
 
-            // Keep decode queue shallow to stay real-time
-            if (!isKey && decoder.decodeQueueSize > 6) continue;
+            if (isConfig || !configuredMode || !decoder || decoder.state !== "configured") continue;
+            if (!gotFirstFrame && !isKey) continue;
+            if (!isKey && decoder.decodeQueueSize > 5) continue;
+
+            const sampleData = configuredMode === "avcc" ? annexBToAVCCSample(payload) : payload;
+            if (sampleData.length === 0) continue;
 
             tsUs += 33333;
             decoder.decode(
               new EncodedVideoChunk({
                 type: isKey ? "key" : "delta",
                 timestamp: tsUs,
-                data: payload,
+                data: sampleData,
               }),
             );
           }
         }
       } catch (err) {
         if (!cancelled && !(err instanceof DOMException && err.name === "AbortError")) {
-          const detail = err instanceof Error ? err.message : String(err);
-          onFallbackRef.current(`H.264 interrupted (${detail}); switched to MJPEG`);
+          const msg = err instanceof Error ? err.message : String(err);
+          cbRef.current.onFallbackToMjpeg(`H.264 stream fallback (${msg}); using Canvas MJPEG`);
+        }
+      } finally {
+        window.clearTimeout(startupGuard);
+        if (decoder && decoder.state !== "closed") {
+          try {
+            decoder.close();
+          } catch {
+            // ignore close race
+          }
         }
       }
     }
 
-    void run();
+    void paintInitialFrame();
+    if (engine === "h264") {
+      void runH264();
+    } else {
+      void runMjpeg();
+    }
 
     return () => {
       cancelled = true;
-      window.clearTimeout(startupTimeout);
       window.clearInterval(fpsTimer);
       ac.abort();
-      if (decoder && decoder.state !== "closed") {
-        try {
-          decoder.close();
-        } catch {
-          // ignore close race
-        }
-      }
-      onFpsRef.current(0);
+      cbRef.current.onFps(0);
     };
-  }, [serial, active, streamNonce]);
+  }, [serial, engine, active, streamNonce]);
 
-  return <canvas ref={canvasRef} className={className} />;
+  return <canvas ref={canvasRef} className="block h-full w-full object-contain" />;
 }
 
 export function DeviceTab({
@@ -332,28 +514,27 @@ export function DeviceTab({
   const [takeControl, setTakeControl] = React.useState(false);
   const [pausedByTakeControl, setPausedByTakeControl] = React.useState(false);
 
-  // Stream controls: H.264 WebCodecs primary (up to 30 fps) with automatic MJPEG fallback
   const [streamEngine, setStreamEngine] = React.useState<StreamEngine>("h264");
   const [streamActive, setStreamActive] = React.useState(true);
   const [streamNonce, setStreamNonce] = React.useState(0);
-  const [streamError, setStreamError] = React.useState(false);
+  const [streamErrorMsg, setStreamErrorMsg] = React.useState("");
   const [measuredFps, setMeasuredFps] = React.useState(0);
   const [streamDims, setStreamDims] = React.useState<{ w: number; h: number }>({ w: 9, h: 19 });
 
-  // Hideable Traffic Proxy panel (persisted per browser)
-  const [showTraffic, setShowTraffic] = React.useState<boolean>(() => {
+  // Hideable right-side workbench drawer (Traffic Proxy | Apps & APK | Specs)
+  const [showSidePanel, setShowSidePanel] = React.useState<boolean>(() => {
     if (typeof window === "undefined") return true;
-    const saved = window.localStorage.getItem("obsidra_device_show_traffic");
+    const saved = window.localStorage.getItem("obsidra_device_show_panel");
     return saved === null ? true : saved === "1";
   });
+  const [sideTab, setSideTab] = React.useState<SidePanelTab>("traffic");
 
-  const [textInput, setTextInput] = React.useState("");
   const [tapMarks, setTapMarks] = React.useState<TapMark[]>([]);
   const [dragVector, setDragVector] = React.useState<DragVector | null>(null);
   const [hoverCoord, setHoverCoord] = React.useState<{ x: number; y: number } | null>(null);
   const [actions, setActions] = React.useState<ActionEntry[]>([]);
 
-  // Live traffic proxy drawer state
+  // Live Traffic Proxy state
   const [exchanges, setExchanges] = React.useState<TrafficExchange[]>([]);
   const [trafficHost, setTrafficHost] = React.useState("");
   const [trafficQuery, setTrafficQuery] = React.useState("");
@@ -362,7 +543,21 @@ export function DeviceTab({
   const [exchangeDetail, setExchangeDetail] = React.useState<TrafficDetail | null>(null);
   const [loadingDetail, setLoadingDetail] = React.useState(false);
 
+  // Installed Apps & APK Drag-and-Drop state
+  const [installedApps, setInstalledApps] = React.useState<string[]>([]);
+  const [appFilter, setAppFilter] = React.useState("");
+  const [loadingApps, setLoadingApps] = React.useState(false);
+  const [apkDragging, setApkDragging] = React.useState(false);
+  const apkInputRef = React.useRef<HTMLInputElement | null>(null);
+
   const stageRef = React.useRef<HTMLDivElement | null>(null);
+  const wheelAccumRef = React.useRef<{ dx: number; dy: number; x: number; y: number; timer: number | null }>({
+    dx: 0,
+    dy: 0,
+    x: 540,
+    y: 960,
+    timer: null,
+  });
   const pointerStartRef = React.useRef<{
     x: number;
     y: number;
@@ -375,15 +570,15 @@ export function DeviceTab({
 
   React.useEffect(() => {
     try {
-      window.localStorage.setItem("obsidra_device_show_traffic", showTraffic ? "1" : "0");
+      window.localStorage.setItem("obsidra_device_show_panel", showSidePanel ? "1" : "0");
     } catch {
-      // ignore storage errors
+      // ignore
     }
-  }, [showTraffic]);
+  }, [showSidePanel]);
 
   const pushAction = React.useCallback((actor: "operator" | "system", text: string) => {
     const ts = new Date().toTimeString().slice(0, 8);
-    setActions((prev) => [{ id: `${Date.now()}-${Math.random()}`, ts, actor, text }, ...prev].slice(0, 30));
+    setActions((prev) => [{ id: `${Date.now()}-${Math.random()}`, ts, actor, text }, ...prev].slice(0, 35));
   }, []);
 
   const loadFleet = React.useCallback(
@@ -436,7 +631,7 @@ export function DeviceTab({
     if (busyAction === "connect" && !resolvedSerial) return;
     setActiveSerial((prev) => {
       if (prev === resolvedSerial) return prev;
-      setStreamError(false);
+      setStreamErrorMsg("");
       return resolvedSerial;
     });
   }, [resolvedSerial, busyAction]);
@@ -458,7 +653,7 @@ export function DeviceTab({
       });
       setStreamDims({ w, h });
     } catch {
-      // Keep last known dimensions on transient poll error.
+      // keep last known geometry
     }
   }, []);
 
@@ -472,23 +667,44 @@ export function DeviceTab({
     return () => window.clearInterval(id);
   }, [activeSerial, refreshDeviceInfo]);
 
-  // Poll live proxy traffic ONLY when the Traffic Proxy drawer is visible (zero wasted calls when hidden).
   const loadTraffic = React.useCallback(async () => {
     try {
       const res = await api.traffic(1, 30, trafficHost.trim(), "", trafficQuery.trim());
       setExchanges(res.exchanges ?? []);
     } catch {
-      // Ignore transient poll errors.
+      // ignore transient poll errors
     }
   }, [trafficHost, trafficQuery]);
 
   React.useEffect(() => {
-    if (!showTraffic) return;
+    if (!showSidePanel || sideTab !== "traffic") return;
     void loadTraffic();
     if (!trafficLive) return;
     const id = window.setInterval(() => void loadTraffic(), 2500);
     return () => window.clearInterval(id);
-  }, [showTraffic, loadTraffic, trafficLive]);
+  }, [showSidePanel, sideTab, loadTraffic, trafficLive]);
+
+  const loadApps = React.useCallback(async () => {
+    if (!activeSerial) {
+      setInstalledApps([]);
+      return;
+    }
+    setLoadingApps(true);
+    try {
+      const res = await api.mobile.apps(activeSerial);
+      setInstalledApps(res.packages ?? []);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Failed listing apps");
+    } finally {
+      setLoadingApps(false);
+    }
+  }, [activeSerial]);
+
+  React.useEffect(() => {
+    if (showSidePanel && sideTab === "apps" && activeSerial) {
+      void loadApps();
+    }
+  }, [showSidePanel, sideTab, activeSerial, loadApps]);
 
   React.useEffect(() => {
     if (!selectedExchangeId) {
@@ -513,7 +729,7 @@ export function DeviceTab({
     };
   }, [selectedExchangeId]);
 
-  // Global keyboard shortcut: press "t" outside inputs to toggle Traffic Proxy drawer.
+  // Shortcut: press "t" outside inputs/focused-phone to hide/show the Traffic/Apps side drawer.
   React.useEffect(() => {
     function onKey(e: KeyboardEvent) {
       if (e.metaKey || e.ctrlKey || e.altKey) return;
@@ -521,14 +737,71 @@ export function DeviceTab({
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       if (document.activeElement === stageRef.current && takeControl) return;
       if (e.key === "t" || e.key === "T") {
-        setShowTraffic((v) => !v);
+        setShowSidePanel((v) => !v);
       }
     }
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [takeControl]);
 
-  // ---- Control Bar Actions ----
+  // Attach native non-passive wheel listener on the phone viewport so trackpad/mouse-wheel scrolls the Android screen smoothly!
+  React.useEffect(() => {
+    const el = stageRef.current;
+    if (!el || !activeSerial) return;
+
+    function onWheel(e: WheelEvent) {
+      if (!takeControl) return;
+      e.preventDefault();
+      const rect = el!.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const devW = deviceInfo?.width || 1080;
+      const devH = deviceInfo?.height || 1920;
+      const ax = Math.round(Math.max(0.15, Math.min(0.85, (e.clientX - rect.left) / rect.width)) * devW);
+      const ay = Math.round(Math.max(0.2, Math.min(0.8, (e.clientY - rect.top) / rect.height)) * devH);
+
+      const acc = wheelAccumRef.current;
+      acc.x = ax;
+      acc.y = ay;
+      acc.dx += e.deltaX * 2.2;
+      acc.dy += e.deltaY * 2.6;
+
+      if (acc.timer === null) {
+        acc.timer = window.setTimeout(() => {
+          const dx = Math.round(acc.dx);
+          const dy = Math.round(acc.dy);
+          const x = acc.x;
+          const y = acc.y;
+          acc.dx = 0;
+          acc.dy = 0;
+          acc.timer = null;
+          if (Math.abs(dx) < 15 && Math.abs(dy) < 15) return;
+          void api.mobile
+            .input({
+              serial: activeSerial,
+              action: "scroll",
+              x,
+              y,
+              delta_x: Math.max(-900, Math.min(900, dx)),
+              delta_y: Math.max(-1100, Math.min(1100, dy)),
+              duration_ms: 170,
+            })
+            .then(() => pushAction("operator", `scroll (${dy > 0 ? "down" : "up"} ${Math.abs(dy)}px)`))
+            .catch(() => {});
+        }, 140);
+      }
+    }
+
+    el.addEventListener("wheel", onWheel, { passive: false });
+    return () => {
+      el.removeEventListener("wheel", onWheel);
+      if (wheelAccumRef.current.timer !== null) {
+        window.clearTimeout(wheelAccumRef.current.timer);
+        wheelAccumRef.current.timer = null;
+      }
+    };
+  }, [activeSerial, takeControl, deviceInfo, pushAction]);
+
+  // ---- Actions ----
   async function handleConnect() {
     setBusyAction("connect");
     try {
@@ -542,7 +815,7 @@ export function DeviceTab({
       setActiveSerial(res.serial);
       setStreamEngine("h264");
       setStreamActive(true);
-      setStreamError(false);
+      setStreamErrorMsg("");
       setStreamNonce((n) => n + 1);
       pushAction("system", `Connected ${res.device_id || res.serial} (${res.device_proxy || "proxy off"})`);
       toast.success(`Connected ${res.device_id || res.serial}`);
@@ -577,7 +850,7 @@ export function DeviceTab({
     setBusyAction("sync");
     try {
       const res = await api.mobile.syncFleet();
-      pushAction("system", `Synced ${res.synced_count} cloud phones`);
+      pushAction("system", `Synced ${res.synced_count} cloud devices`);
       toast.success(`Synced ${res.synced_count} cloud devices`);
       await loadFleet(true);
     } catch (e) {
@@ -606,15 +879,14 @@ export function DeviceTab({
   async function handleToggleControl() {
     if (!takeControl) {
       setTakeControl(true);
-      pushAction("operator", "Control armed");
+      pushAction("operator", "Control armed (scroll, drag, long-press, keyboard, Cmd+V active)");
       stageRef.current?.focus();
       if (taskStatus === "running") {
         try {
-          // keep_mobile_leases: true pauses the AI agent WITHOUT disconnecting the live cloud phone!
           await api.controlTask(taskId, "pause", { keep_mobile_leases: true });
           setPausedByTakeControl(true);
           onTaskControlChanged?.();
-          toast.info("Control armed — agent paused while keeping cloud device connected");
+          toast.info("Control armed — agent paused while keeping cloud device live");
         } catch {
           toast.info("Control armed");
         }
@@ -649,7 +921,42 @@ export function DeviceTab({
     }
   }
 
-  // ---- Interactive Coordinate & Gesture Handling ----
+  async function handleApkUpload(file: File) {
+    if (!activeSerial) {
+      toast.error("Connect a device first");
+      return;
+    }
+    setBusyAction("install-apk");
+    pushAction("operator", `Installing ${file.name}…`);
+    try {
+      const res = await api.mobile.installApk(activeSerial, file);
+      pushAction("system", `Installed ${res.filename} (${Math.round(res.bytes / 1024 / 1024)} MB)`);
+      toast.success(`Installed ${res.filename}`);
+      if (sideTab === "apps") void loadApps();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "APK install failed");
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  async function handleAppAction(pkg: string, action: "launch" | "stop" | "clear" | "uninstall") {
+    if (!activeSerial) return;
+    setBusyAction(`app:${pkg}`);
+    try {
+      await api.mobile.appAction(activeSerial, pkg, action);
+      pushAction("operator", `${action} ${pkg}`);
+      toast.success(`${action}: ${pkg}`);
+      if (action === "uninstall") void loadApps();
+      window.setTimeout(() => void refreshDeviceInfo(activeSerial), 1200);
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : `Failed to ${action} ${pkg}`);
+    } finally {
+      setBusyAction("");
+    }
+  }
+
+  // ---- Interactive Coordinate, Long-Press, Swipe, Keyboard & Clipboard Paste ----
   function mapClientToDevice(clientX: number, clientY: number) {
     const el = stageRef.current;
     if (!el) return null;
@@ -667,18 +974,18 @@ export function DeviceTab({
     };
   }
 
-  function showTapMark(pctX: number, pctY: number) {
+  function showTapMark(pctX: number, pctY: number, longPress = false) {
     const id = Date.now() + Math.random();
-    setTapMarks((prev) => [...prev, { id, pctX, pctY }]);
+    setTapMarks((prev) => [...prev, { id, pctX, pctY, longPress }]);
     window.setTimeout(() => {
       setTapMarks((prev) => prev.filter((m) => m.id !== id));
-    }, 450);
+    }, 480);
   }
 
   function handlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
     if (!activeSerial) return;
     if (!takeControl) {
-      toast.info("Click 'Take Control' to tap or swipe");
+      toast.info("Click 'Take Control' to interact with the device");
       return;
     }
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -711,14 +1018,26 @@ export function DeviceTab({
     if (!end) return;
 
     const dist = Math.hypot(e.clientX - start.clientX, e.clientY - start.clientY);
-    showTapMark(end.pctX, end.pctY);
+    const heldMs = Date.now() - start.at;
 
     try {
-      if (dist < 12) {
+      if (dist < 12 && heldMs >= 480) {
+        showTapMark(end.pctX, end.pctY, true);
+        await api.mobile.input({
+          serial: activeSerial,
+          action: "longpress",
+          x: end.x,
+          y: end.y,
+          duration_ms: Math.min(2000, heldMs),
+        });
+        pushAction("operator", `long-press (${end.x}, ${end.y})`);
+      } else if (dist < 12) {
+        showTapMark(end.pctX, end.pctY, false);
         await api.mobile.input({ serial: activeSerial, action: "tap", x: end.x, y: end.y });
         pushAction("operator", `tap (${end.x}, ${end.y})`);
       } else {
-        const dur = Math.max(150, Math.min(1100, Date.now() - start.at));
+        showTapMark(end.pctX, end.pctY, false);
+        const dur = Math.max(120, Math.min(1000, heldMs));
         await api.mobile.input({
           serial: activeSerial,
           action: "swipe",
@@ -730,7 +1049,7 @@ export function DeviceTab({
         });
         pushAction("operator", `swipe (${start.x},${start.y}) -> (${end.x},${end.y})`);
       }
-      if (showTraffic) window.setTimeout(() => void loadTraffic(), 650);
+      if (showSidePanel && sideTab === "traffic") window.setTimeout(() => void loadTraffic(), 650);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Input failed");
     }
@@ -738,76 +1057,63 @@ export function DeviceTab({
 
   async function handleStageKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
     if (!activeSerial || !takeControl) return;
+    // Allow Cmd+V / Ctrl+V to trigger onPaste cleanly
+    if ((e.metaKey || e.ctrlKey) && (e.key === "v" || e.key === "V")) return;
     if (e.metaKey || e.ctrlKey || e.altKey) return;
+
     if (e.key === "Enter") {
       e.preventDefault();
-      await sendKey("enter", "ENTER");
+      await sendControlAction("key", "ENTER", "enter");
     } else if (e.key === "Backspace") {
       e.preventDefault();
-      await sendKey("del", "DEL");
+      await sendControlAction("key", "DEL", "del");
     } else if (e.key === "Escape") {
       e.preventDefault();
-      await sendKey("back", "BACK");
+      await sendControlAction("key", "BACK", "back");
     } else if (e.key === "Tab") {
       e.preventDefault();
-      await sendKey("tab", "TAB");
+      await sendControlAction("key", "TAB", "tab");
     } else if (e.key.length === 1 && e.key.charCodeAt(0) >= 32 && e.key.charCodeAt(0) <= 126) {
       e.preventDefault();
       try {
         await api.mobile.input({ serial: activeSerial, action: "text", text: e.key });
       } catch {
-        // ignore dropped single keystroke
+        // ignore single-key drop
       }
     }
   }
 
-  async function sendKey(keycode: string, label: string) {
-    if (!activeSerial) return;
-    if (!takeControl) {
-      toast.info("Click 'Take Control' first");
-      return;
-    }
-    try {
-      await api.mobile.input({ serial: activeSerial, action: "key", keycode });
-      pushAction("operator", `key ${label}`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Key failed");
-    }
-  }
-
-  async function sendQuickSwipe(dir: "up" | "down") {
-    if (!activeSerial) return;
-    if (!takeControl) {
-      toast.info("Click 'Take Control' first");
-      return;
-    }
-    const w = deviceInfo?.width || 1080;
-    const h = deviceInfo?.height || 1920;
-    const x = Math.round(w * 0.5);
-    const y1 = Math.round(h * (dir === "up" ? 0.72 : 0.28));
-    const y2 = Math.round(h * (dir === "up" ? 0.28 : 0.72));
-    try {
-      await api.mobile.input({ serial: activeSerial, action: "swipe", x, y: y1, x2: x, y2, duration_ms: 280 });
-      pushAction("operator", `scroll ${dir}`);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Swipe failed");
-    }
-  }
-
-  async function sendText(e: React.FormEvent) {
+  async function handleStagePaste(e: React.ClipboardEvent<HTMLDivElement>) {
+    if (!activeSerial || !takeControl) return;
+    const raw = e.clipboardData?.getData("text/plain")?.trim();
+    if (!raw) return;
     e.preventDefault();
-    const txt = textInput.trim();
-    if (!txt || !activeSerial) return;
+    try {
+      await api.mobile.input({ serial: activeSerial, action: "text", text: raw.slice(0, 512) });
+      pushAction("operator", `pasted ${Math.min(raw.length, 512)} chars`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Paste failed");
+    }
+  }
+
+  async function sendControlAction(
+    action: "key" | "notifications" | "rotate",
+    label: string,
+    keycode?: string,
+  ) {
+    if (!activeSerial) return;
     if (!takeControl) {
       toast.info("Click 'Take Control' first");
       return;
     }
     try {
-      await api.mobile.input({ serial: activeSerial, action: "text", text: txt });
-      pushAction("operator", `sent ${txt.length} chars`);
-      setTextInput("");
+      await api.mobile.input({ serial: activeSerial, action, keycode });
+      pushAction("operator", label);
+      if (action === "rotate") {
+        window.setTimeout(() => void refreshDeviceInfo(activeSerial), 700);
+      }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Text send failed");
+      toast.error(err instanceof Error ? err.message : `${label} failed`);
     }
   }
 
@@ -819,6 +1125,10 @@ export function DeviceTab({
     [pushAction],
   );
 
+  const handleFatalStreamError = React.useCallback((reason: string) => {
+    setStreamErrorMsg(reason);
+  }, []);
+
   const sortedDevices = React.useMemo(() => {
     return [...devices].sort((a, b) => {
       const sa = a.leased_by === taskId ? 0 : a.connected ? 1 : 2;
@@ -828,18 +1138,24 @@ export function DeviceTab({
     });
   }, [devices, taskId]);
 
+  const filteredApps = React.useMemo(() => {
+    const q = appFilter.trim().toLowerCase();
+    if (!q) return installedApps;
+    return installedApps.filter((p) => p.toLowerCase().includes(q));
+  }, [installedApps, appFilter]);
+
   const aspectW = deviceInfo?.width || streamDims.w || 9;
   const aspectH = deviceInfo?.height || streamDims.h || 19;
 
   return (
     <div className="flex flex-col gap-3">
-      {/* Slim Workspace Header Bar — one clean surface, zero visual noise */}
+      {/* Slim Workspace Header Bar */}
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
         <div className="flex min-w-0 flex-wrap items-center gap-2">
           <SmartphoneIcon className="size-4 shrink-0 text-muted-foreground" />
           <select
             aria-label="Select cloud device"
-            className="h-8 max-w-[340px] rounded-md border border-input bg-background px-2.5 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
+            className="h-8 max-w-[330px] rounded-md border border-input bg-background px-2.5 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring"
             value={selectedId}
             onChange={(e) => setSelectedId(e.target.value)}
             disabled={loadingFleet}
@@ -872,7 +1188,6 @@ export function DeviceTab({
               ))}
           </select>
 
-          {/* Real state indicator: solid dot, no decorative glow or pulse */}
           <span
             className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] ${
               activeSerial
@@ -935,17 +1250,6 @@ export function DeviceTab({
               <Button
                 size="sm"
                 variant="outline"
-                className="h-8 gap-1.5"
-                onClick={handleSaveEvidence}
-                disabled={busyAction !== ""}
-                title="Save full-resolution PNG to this task's Files tab"
-              >
-                {busyAction === "evidence" ? <Spinner className="size-3.5" /> : <CameraIcon className="size-3.5" />}
-                Save PNG
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
                 className="h-8 gap-1.5 text-rose-400 hover:text-rose-300"
                 onClick={handleRelease}
                 disabled={busyAction !== ""}
@@ -962,45 +1266,33 @@ export function DeviceTab({
             className="h-8 gap-1 px-2 text-xs"
             onClick={handleSyncFleet}
             disabled={busyAction !== ""}
-            title="Sync cloud fleet"
           >
             <RefreshCwIcon className={`size-3.5 ${busyAction === "sync" ? "animate-spin" : ""}`} />
             Sync ({devices.length})
           </Button>
 
-          {/* Hideable Traffic Proxy drawer toggle (shortcut: T) */}
           <Button
             size="sm"
-            variant={showTraffic ? "secondary" : "outline"}
+            variant={showSidePanel ? "secondary" : "outline"}
             className="h-8 gap-1.5 px-2.5 text-xs"
-            aria-expanded={showTraffic}
-            onClick={() => setShowTraffic((v) => !v)}
-            title="Show or hide live recording proxy traffic (shortcut: T)"
+            aria-expanded={showSidePanel}
+            onClick={() => setShowSidePanel((v) => !v)}
+            title="Show or hide Traffic Proxy & Apps panel (shortcut: T)"
           >
-            {showTraffic ? <PanelRightCloseIcon className="size-3.5" /> : <PanelRightOpenIcon className="size-3.5" />}
-            Traffic Proxy
-            {showTraffic && exchanges.length > 0 && (
-              <span className="ml-0.5 rounded bg-background/70 px-1 font-mono text-[10px] text-muted-foreground">
-                {exchanges.length}
-              </span>
-            )}
+            {showSidePanel ? <PanelRightCloseIcon className="size-3.5" /> : <PanelRightOpenIcon className="size-3.5" />}
+            {showSidePanel ? "Hide Panel" : "Traffic & Apps"}
           </Button>
         </div>
       </div>
 
-      {/* Main Stage: dynamically expands when Traffic Proxy is hidden */}
-      <div
-        className={`grid grid-cols-1 gap-4 transition-all duration-200 ${
-          showTraffic ? "lg:grid-cols-12" : "mx-auto w-full max-w-5xl lg:grid-cols-12"
-        }`}
-      >
-        {/* Left: Phone Stage */}
+      {/* Main Stage: Centered Focus Phone when Panel Hidden, 2-Pane Co-Pilot when Panel Open */}
+      <div className={`grid grid-cols-1 gap-4 ${showSidePanel ? "lg:grid-cols-12" : "mx-auto w-full max-w-2xl"}`}>
+        {/* Interactive Phone Stage + Vertical Hardware Control Rail */}
         <div
           className={`flex flex-col rounded-lg border bg-card ${
             takeControl && activeSerial ? "border-amber-500/50" : "border-border"
-          } ${showTraffic ? "lg:col-span-5 xl:col-span-4" : "lg:col-span-6"}`}
+          } ${showSidePanel ? "lg:col-span-5 xl:col-span-5" : ""}`}
         >
-          {/* Phone Stage Header */}
           <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2">
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-xs font-medium">
@@ -1014,15 +1306,16 @@ export function DeviceTab({
                     {streamEngine === "h264"
                       ? measuredFps > 0
                         ? `H.264 · ${measuredFps} fps`
-                        : "H.264 · ready"
-                      : "MJPEG"}
+                        : "H.264"
+                      : measuredFps > 0
+                        ? `Canvas · ${measuredFps} fps`
+                        : "Canvas"}
                   </span>
                 )}
               </div>
               {takeControl && activeSerial && (
                 <p className="mt-0.5 font-mono text-[10px] text-amber-400">
-                  Control armed — click to tap, drag to swipe, type directly
-                  {pausedByTakeControl ? " (agent paused)" : ""}
+                  Scroll wheel · drag · long-press · type or Cmd+V directly on screen
                 </p>
               )}
             </div>
@@ -1035,12 +1328,11 @@ export function DeviceTab({
                   className="h-7 px-2 font-mono text-[10px]"
                   onClick={() => {
                     setStreamEngine((m) => (m === "h264" ? "mjpeg" : "h264"));
-                    setStreamError(false);
+                    setStreamErrorMsg("");
                     setStreamNonce((n) => n + 1);
                   }}
-                  title="Switch stream transport between smooth H.264 WebCodecs and MJPEG"
                 >
-                  {streamEngine === "h264" ? "MJPEG" : "H.264"}
+                  {streamEngine === "h264" ? "Canvas" : "H.264"}
                 </Button>
                 <Button
                   size="sm"
@@ -1048,7 +1340,7 @@ export function DeviceTab({
                   className="h-7 px-1.5"
                   onClick={() => {
                     setStreamActive((v) => !v);
-                    setStreamError(false);
+                    setStreamErrorMsg("");
                     setStreamNonce((n) => n + 1);
                   }}
                   title={streamActive ? "Pause stream (0 B/s)" : "Resume stream"}
@@ -1059,17 +1351,18 @@ export function DeviceTab({
             )}
           </div>
 
-          {/* Phone Chassis & Viewport (reserved intrinsic aspect ratio -> zero CLS) */}
-          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-4">
+          {/* Phone Chassis + Side Hardware Rail (Corellium / scrcpy ergonomics) */}
+          <div className="flex flex-1 items-center justify-center gap-3 p-4">
             <div
               className={`relative w-full overflow-hidden rounded-[26px] border-[3px] bg-zinc-950 p-1.5 ${
                 takeControl && activeSerial ? "border-amber-500/60" : "border-zinc-800"
-              } ${showTraffic ? "max-w-[330px]" : "max-w-[380px]"}`}
+              } ${showSidePanel ? "max-w-[330px]" : "max-w-[380px]"}`}
             >
               <div
                 ref={stageRef}
                 tabIndex={activeSerial ? 0 : -1}
                 onKeyDown={handleStageKeyDown}
+                onPaste={handleStagePaste}
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
@@ -1082,29 +1375,17 @@ export function DeviceTab({
                   takeControl && activeSerial ? "cursor-crosshair" : "cursor-default"
                 }`}
               >
-                {activeSerial && streamActive && !streamError ? (
-                  streamEngine === "h264" ? (
-                    <H264ScreenCanvas
-                      serial={activeSerial}
-                      active={streamActive}
-                      streamNonce={streamNonce}
-                      className="block h-full w-full object-contain"
-                      onFallback={handleH264Fallback}
-                      onFps={setMeasuredFps}
-                      onDimensions={(w, h) => setStreamDims({ w, h })}
-                    />
-                  ) : (
-                    // eslint-disable-next-line @next/next/no-img-element
-                    <img
-                      key={`${activeSerial}-${streamNonce}`}
-                      src={api.mobile.streamUrl(activeSerial)}
-                      alt="Live Android device screen"
-                      draggable={false}
-                      fetchPriority="high"
-                      onError={() => setStreamError(true)}
-                      className="block h-full w-full object-contain"
-                    />
-                  )
+                {activeSerial && streamActive && !streamErrorMsg ? (
+                  <LiveDeviceCanvas
+                    serial={activeSerial}
+                    engine={streamEngine}
+                    active={streamActive}
+                    streamNonce={streamNonce}
+                    onFallbackToMjpeg={handleH264Fallback}
+                    onFps={setMeasuredFps}
+                    onDimensions={(w, h) => setStreamDims({ w, h })}
+                    onFatalError={handleFatalStreamError}
+                  />
                 ) : (
                   <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center text-muted-foreground">
                     <SmartphoneIcon className="size-8 opacity-40" />
@@ -1116,14 +1397,14 @@ export function DeviceTab({
                           Connect Pad
                         </Button>
                       </>
-                    ) : streamError ? (
+                    ) : streamErrorMsg ? (
                       <>
-                        <p className="text-xs text-amber-400">Stream connection dropped.</p>
+                        <p className="text-xs text-amber-400">{streamErrorMsg}</p>
                         <Button
                           size="sm"
                           variant="outline"
                           onClick={() => {
-                            setStreamError(false);
+                            setStreamErrorMsg("");
                             setStreamNonce((n) => n + 1);
                           }}
                         >
@@ -1136,7 +1417,6 @@ export function DeviceTab({
                   </div>
                 )}
 
-                {/* Live swipe vector preview while dragging */}
                 {dragVector && (
                   <svg
                     viewBox="0 0 100 100"
@@ -1157,138 +1437,180 @@ export function DeviceTab({
                   </svg>
                 )}
 
-                {/* One-shot tap confirmation ring (no infinite loop) */}
                 {tapMarks.map((m) => (
                   <span
                     key={m.id}
                     style={{ left: `${m.pctX}%`, top: `${m.pctY}%` }}
-                    className="pointer-events-none absolute -ml-3 -mt-3 size-6 rounded-full border-2 border-amber-400 bg-amber-400/20 transition-opacity duration-300"
+                    className={`pointer-events-none absolute rounded-full border-2 border-amber-400 bg-amber-400/20 ${
+                      m.longPress ? "-ml-4 -mt-4 size-8" : "-ml-3 -mt-3 size-6"
+                    }`}
                   />
                 ))}
               </div>
             </div>
 
-            {/* Hardware nav bar + text input directly beneath the phone */}
+            {/* Compact Hardware & OS Side Rail */}
             {activeSerial && (
-              <div className={`flex w-full flex-col gap-2 ${showTraffic ? "max-w-[330px]" : "max-w-[380px]"}`}>
-                <div className="grid grid-cols-7 gap-1">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 px-1"
-                    onClick={() => void sendKey("back", "BACK")}
-                    title="Back (Esc)"
-                  >
-                    <ArrowLeftIcon className="size-3.5" />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 px-1"
-                    onClick={() => void sendKey("home", "HOME")}
-                    title="Home"
-                  >
-                    <CircleIcon className="size-3.5" />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 px-1"
-                    onClick={() => void sendKey("recents", "RECENTS")}
-                    title="Recents"
-                  >
-                    <SquareIcon className="size-3.5" />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 px-1"
-                    onClick={() => void sendQuickSwipe("up")}
-                    title="Scroll down (swipe up)"
-                  >
-                    <ArrowUpIcon className="size-3.5" />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 px-1"
-                    onClick={() => void sendQuickSwipe("down")}
-                    title="Scroll up (swipe down)"
-                  >
-                    <ArrowDownIcon className="size-3.5" />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 px-1"
-                    onClick={() => void sendKey("del", "DEL")}
-                    title="Backspace"
-                  >
-                    <DeleteIcon className="size-3.5" />
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8 px-1"
-                    onClick={() => void sendKey("enter", "ENTER")}
-                    title="Enter"
-                  >
-                    <CornerDownLeftIcon className="size-3.5" />
-                  </Button>
-                </div>
-
-                <form onSubmit={sendText} className="flex gap-1.5">
-                  <Input
-                    value={textInput}
-                    onChange={(e) => setTextInput(e.target.value)}
-                    placeholder={takeControl ? "Paste OTP, passcode, or URL..." : "Arm Take Control to type"}
-                    disabled={!takeControl}
-                    className="h-8 font-mono text-xs"
-                  />
-                  <Button type="submit" size="sm" className="h-8 px-2.5" disabled={!takeControl || !textInput.trim()}>
-                    <SendIcon className="size-3.5" />
-                  </Button>
-                </form>
-
-                {/* Honest telemetry footer */}
-                <div className="flex items-center justify-between gap-2 font-mono text-[10px] text-muted-foreground">
-                  <span className="truncate" title={deviceInfo?.foreground || ""}>
-                    {deviceInfo?.foreground || "Idle"}
-                  </span>
-                  <span className="shrink-0">
-                    {hoverCoord
-                      ? `(${hoverCoord.x}, ${hoverCoord.y})`
-                      : deviceInfo?.width
-                        ? `${deviceInfo.width}×${deviceInfo.height}`
-                        : ""}
-                  </span>
-                </div>
+              <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-background/60 p-1.5">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="size-8 p-0"
+                  onClick={() => void sendControlAction("key", "BACK", "back")}
+                  title="Back (Esc)"
+                >
+                  <ArrowLeftIcon className="size-4" />
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="size-8 p-0"
+                  onClick={() => void sendControlAction("key", "HOME", "home")}
+                  title="Home"
+                >
+                  <CircleIcon className="size-4" />
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="size-8 p-0"
+                  onClick={() => void sendControlAction("key", "RECENTS", "recents")}
+                  title="App Switcher"
+                >
+                  <SquareIcon className="size-4" />
+                </Button>
+                <div className="my-0.5 h-px bg-border" />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="size-8 p-0"
+                  onClick={() => void sendControlAction("notifications", "Notifications")}
+                  title="Pull down notification shade"
+                >
+                  <BellIcon className="size-4" />
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="size-8 p-0"
+                  onClick={() => void sendControlAction("rotate", "Rotate")}
+                  title="Toggle Portrait / Landscape rotation"
+                >
+                  <RotateCwIcon className="size-4" />
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="size-8 p-0"
+                  onClick={() => void sendControlAction("key", "VOL+", "volup")}
+                  title="Volume Up"
+                >
+                  <Volume2Icon className="size-4" />
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="size-8 p-0"
+                  onClick={() => void sendControlAction("key", "VOL-", "voldown")}
+                  title="Volume Down"
+                >
+                  <Volume1Icon className="size-4" />
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="size-8 p-0"
+                  onClick={() => void sendControlAction("key", "WAKE", "wake")}
+                  title="Wake screen"
+                >
+                  <PowerIcon className="size-4" />
+                </Button>
+                <div className="my-0.5 h-px bg-border" />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="size-8 p-0"
+                  onClick={handleSaveEvidence}
+                  disabled={busyAction !== ""}
+                  title="Save full-resolution PNG screenshot to Task Files"
+                >
+                  {busyAction === "evidence" ? <Spinner className="size-3.5" /> : <CameraIcon className="size-4" />}
+                </Button>
               </div>
             )}
           </div>
+
+          {/* Honest bottom status strip */}
+          {activeSerial && (
+            <div className="flex items-center justify-between gap-2 border-t border-border px-3 py-1.5 font-mono text-[10px] text-muted-foreground">
+              <span className="truncate" title={deviceInfo?.foreground || ""}>
+                {deviceInfo?.foreground || "Ready"}
+              </span>
+              <span className="shrink-0">
+                {hoverCoord
+                  ? `(${hoverCoord.x}, ${hoverCoord.y})`
+                  : deviceInfo?.width
+                    ? `${deviceInfo.width}×${deviceInfo.height}`
+                    : ""}
+              </span>
+            </div>
+          )}
         </div>
 
-        {/* Right: Either Hideable Live Traffic Proxy Drawer OR Clean Device Inspector Rail when Traffic is hidden */}
-        {showTraffic ? (
-          <div className="flex flex-col gap-3 lg:col-span-7 xl:col-span-8">
-            <div className="flex flex-1 flex-col rounded-lg border border-border bg-card">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
-                <div className="flex items-center gap-2 text-xs font-medium">
+        {/* Hideable Right Side Workbench: Traffic Proxy (:8788) | Apps & APK | Specs & Log */}
+        {showSidePanel && (
+          <div className="flex flex-col rounded-lg border border-border bg-card lg:col-span-7 xl:col-span-7">
+            {/* Compact Side Drawer Tabs */}
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
+              <div className="flex items-center gap-1">
+                <Button
+                  size="sm"
+                  variant={sideTab === "traffic" ? "secondary" : "ghost"}
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  onClick={() => setSideTab("traffic")}
+                >
                   <ActivityIcon className="size-3.5 text-emerald-400" />
-                  <span>Recording Proxy (:8788)</span>
-                </div>
+                  Traffic Proxy
+                  {exchanges.length > 0 && (
+                    <span className="font-mono text-[10px] text-muted-foreground">{exchanges.length}</span>
+                  )}
+                </Button>
+                <Button
+                  size="sm"
+                  variant={sideTab === "apps" ? "secondary" : "ghost"}
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  onClick={() => setSideTab("apps")}
+                >
+                  <PackageIcon className="size-3.5" />
+                  Apps &amp; APK
+                </Button>
+                <Button
+                  size="sm"
+                  variant={sideTab === "specs" ? "secondary" : "ghost"}
+                  className="h-7 gap-1.5 px-2.5 text-xs"
+                  onClick={() => setSideTab("specs")}
+                >
+                  Specs &amp; Log
+                </Button>
+              </div>
+              <span className="font-mono text-[10px] text-muted-foreground">Press T to hide</span>
+            </div>
+
+            {/* Tab 1: Live Traffic Proxy (:8788) */}
+            {sideTab === "traffic" && (
+              <div className="flex flex-1 flex-col gap-3 p-3">
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Input
                     value={trafficHost}
                     onChange={(e) => setTrafficHost(e.target.value)}
                     placeholder="Filter host..."
-                    className="h-7 w-40 font-mono text-xs"
+                    className="h-7 w-44 font-mono text-xs"
                   />
                   <Input
                     value={trafficQuery}
                     onChange={(e) => setTrafficQuery(e.target.value)}
-                    placeholder="Filter path or RPC..."
-                    className="h-7 w-36 font-mono text-xs"
+                    placeholder="Filter path / RPC..."
+                    className="h-7 flex-1 min-w-[140px] font-mono text-xs"
                   />
                   <Button
                     size="sm"
@@ -1302,13 +1624,11 @@ export function DeviceTab({
                     <RefreshCwIcon className="size-3.5" />
                   </Button>
                 </div>
-              </div>
 
-              <div className="flex flex-1 flex-col gap-3 p-3">
-                <div className="max-h-[380px] overflow-auto rounded-md border border-border">
+                <div className="max-h-[420px] flex-1 overflow-auto rounded-md border border-border">
                   {exchanges.length === 0 ? (
                     <div className="py-12 text-center font-mono text-xs text-muted-foreground">
-                      No proxy traffic matches this filter yet. Enable Proxy and interact with the app.
+                      No recorded exchanges match this filter. Enable Proxy and interact with the target app.
                     </div>
                   ) : (
                     <table className="w-full text-left font-mono text-xs">
@@ -1337,7 +1657,7 @@ export function DeviceTab({
                               <td className="whitespace-nowrap px-2 py-1.5 font-semibold text-foreground">
                                 {ex.method}
                               </td>
-                              <td className="max-w-[380px] truncate px-2 py-1.5 text-muted-foreground" title={ex.url}>
+                              <td className="max-w-[360px] truncate px-2 py-1.5 text-muted-foreground" title={ex.url}>
                                 {ex.url}
                               </td>
                               <td className="whitespace-nowrap px-2.5 py-1.5 text-right">
@@ -1361,7 +1681,7 @@ export function DeviceTab({
                   <div className="grid grid-cols-1 gap-2 rounded-md border border-border bg-muted/20 p-2.5 xl:grid-cols-2">
                     {loadingDetail ? (
                       <div className="col-span-2 flex items-center gap-2 py-4 font-mono text-xs text-muted-foreground">
-                        <Spinner className="size-3.5" /> Loading raw HTTP exchange…
+                        <Spinner className="size-3.5" /> Loading exchange…
                       </div>
                     ) : exchangeDetail ? (
                       <>
@@ -1374,12 +1694,14 @@ export function DeviceTab({
                               size="sm"
                               variant="ghost"
                               className="h-6 px-1.5 text-[10px]"
-                              onClick={() => void copyText(exchangeDetail.req).then((ok) => ok && toast.success("Request copied"))}
+                              onClick={() =>
+                                void copyText(exchangeDetail.req).then((ok) => ok && toast.success("Request copied"))
+                              }
                             >
                               <CopyIcon className="mr-1 size-3" /> Copy
                             </Button>
                           </div>
-                          <pre className="max-h-56 overflow-auto rounded border border-border/60 bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
+                          <pre className="max-h-52 overflow-auto rounded border border-border/60 bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
                             {exchangeDetail.req}
                           </pre>
                         </div>
@@ -1392,12 +1714,14 @@ export function DeviceTab({
                               size="sm"
                               variant="ghost"
                               className="h-6 px-1.5 text-[10px]"
-                              onClick={() => void copyText(exchangeDetail.resp).then((ok) => ok && toast.success("Response copied"))}
+                              onClick={() =>
+                                void copyText(exchangeDetail.resp).then((ok) => ok && toast.success("Response copied"))
+                              }
                             >
                               <CopyIcon className="mr-1 size-3" /> Copy
                             </Button>
                           </div>
-                          <pre className="max-h-56 overflow-auto rounded border border-border/60 bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
+                          <pre className="max-h-52 overflow-auto rounded border border-border/60 bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
                             {exchangeDetail.resp}
                           </pre>
                         </div>
@@ -1410,109 +1734,208 @@ export function DeviceTab({
                   </div>
                 )}
               </div>
-            </div>
+            )}
 
-            {/* Compact Action Log */}
-            <div className="rounded-lg border border-border bg-card px-3 py-2.5">
-              <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-muted-foreground">
-                <span>Action Log</span>
-                <span className="font-mono text-[10px]">Press T to hide Traffic Proxy</span>
-              </div>
-              {actions.length === 0 ? (
-                <p className="font-mono text-xs text-muted-foreground">
-                  No device actions recorded yet in this view.
-                </p>
-              ) : (
-                <div className="max-h-28 space-y-1 overflow-auto font-mono text-xs">
-                  {actions.map((a) => (
-                    <div key={a.id} className="flex items-center gap-2 text-muted-foreground">
-                      <span className="text-[10px] opacity-70">{a.ts}</span>
-                      <span className="rounded border border-border bg-muted/50 px-1.5 py-0.5 text-[10px] text-foreground">
-                        {a.actor}
-                      </span>
-                      <span className="truncate text-foreground">{a.text}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        ) : (
-          /* Focus Mode Rail (when Traffic Proxy is hidden): Device Telemetry + Fleet Quick-Switch + Action Log */
-          <div className="flex flex-col gap-3 lg:col-span-6">
-            <div className="rounded-lg border border-border bg-card p-3">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="text-xs font-medium">Selected Device Specs</span>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-7 gap-1 px-2 text-xs"
-                  onClick={() => setShowTraffic(true)}
+            {/* Tab 2: Installed Apps Launcher + Drag-and-Drop APK Installer */}
+            {sideTab === "apps" && (
+              <div className="flex flex-1 flex-col gap-3 p-3">
+                <div
+                  onDragOver={(e) => {
+                    e.preventDefault();
+                    setApkDragging(true);
+                  }}
+                  onDragLeave={() => setApkDragging(false)}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    setApkDragging(false);
+                    const file = e.dataTransfer.files?.[0];
+                    if (file) void handleApkUpload(file);
+                  }}
+                  className={`flex items-center justify-between gap-3 rounded-md border border-dashed px-3 py-2.5 transition-colors ${
+                    apkDragging ? "border-emerald-400 bg-emerald-500/10" : "border-border bg-muted/20"
+                  }`}
                 >
-                  Open Traffic Proxy <ChevronRightIcon className="size-3.5" />
-                </Button>
-              </div>
-              {selectedCloud ? (
-                <dl className="grid grid-cols-2 gap-x-4 gap-y-2 font-mono text-xs">
-                  <div>
-                    <dt className="text-[10px] text-muted-foreground">Pad ID</dt>
-                    <dd className="truncate text-foreground">{selectedCloud.id}</dd>
+                  <div className="min-w-0 text-xs">
+                    <div className="font-medium text-foreground">Install APK / XAPK</div>
+                    <p className="text-[11px] text-muted-foreground">
+                      Drop an .apk, .xapk, or .apks file here to push and install onto the connected pad.
+                    </p>
                   </div>
-                  <div>
-                    <dt className="text-[10px] text-muted-foreground">Android / ABI</dt>
-                    <dd className="text-foreground">
-                      Android {selectedCloud.android_version || "?"} · {selectedCloud.meta?.abi || "arm64-v8a"}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[10px] text-muted-foreground">Region / IP</dt>
-                    <dd className="truncate text-foreground">
-                      {selectedCloud.region || selectedCloud.country_code || "Cloud"}
-                      {selectedCloud.meta?.public_ip ? ` · ${selectedCloud.meta.public_ip}` : ""}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[10px] text-muted-foreground">Virtual SIM</dt>
-                    <dd className="text-foreground">{selectedCloud.meta?.phone_number || "Connect to read"}</dd>
-                  </div>
-                  <div>
-                    <dt className="text-[10px] text-muted-foreground">Lease Owner</dt>
-                    <dd className="text-foreground">
-                      {selectedCloud.leased_by ? `Task #${selectedCloud.leased_by}` : "Available"}
-                    </dd>
-                  </div>
-                  <div>
-                    <dt className="text-[10px] text-muted-foreground">Stream Mode</dt>
-                    <dd className="text-foreground">
-                      {activeSerial ? (streamEngine === "h264" ? "H.264 WebCodecs" : "MJPEG") : "Idle (0 B/s)"}
-                    </dd>
-                  </div>
-                </dl>
-              ) : (
-                <p className="font-mono text-xs text-muted-foreground">Select a cloud device above to view specs.</p>
-              )}
-            </div>
-
-            <div className="flex-1 rounded-lg border border-border bg-card p-3">
-              <div className="mb-2 text-xs font-medium">Action Log</div>
-              {actions.length === 0 ? (
-                <p className="font-mono text-xs text-muted-foreground">
-                  Arm Take Control to click, swipe, or type directly onto the phone.
-                </p>
-              ) : (
-                <div className="max-h-72 space-y-1.5 overflow-auto font-mono text-xs">
-                  {actions.map((a) => (
-                    <div key={a.id} className="flex items-center gap-2">
-                      <span className="text-[10px] text-muted-foreground">{a.ts}</span>
-                      <span className="rounded border border-border bg-muted/50 px-1.5 py-0.5 text-[10px]">
-                        {a.actor}
-                      </span>
-                      <span className="truncate text-foreground">{a.text}</span>
-                    </div>
-                  ))}
+                  <input
+                    ref={apkInputRef}
+                    type="file"
+                    accept=".apk,.xapk,.apks"
+                    className="hidden"
+                    onChange={(e) => {
+                      const f = e.target.files?.[0];
+                      if (f) void handleApkUpload(f);
+                      e.target.value = "";
+                    }}
+                  />
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-8 shrink-0 gap-1.5"
+                    disabled={!activeSerial || busyAction !== ""}
+                    onClick={() => apkInputRef.current?.click()}
+                  >
+                    {busyAction === "install-apk" ? <Spinner className="size-3.5" /> : <UploadIcon className="size-3.5" />}
+                    Upload APK
+                  </Button>
                 </div>
-              )}
-            </div>
+
+                <div className="flex items-center gap-1.5">
+                  <Input
+                    value={appFilter}
+                    onChange={(e) => setAppFilter(e.target.value)}
+                    placeholder="Filter installed packages..."
+                    className="h-7 flex-1 font-mono text-xs"
+                  />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 px-2"
+                    disabled={!activeSerial || loadingApps}
+                    onClick={() => void loadApps()}
+                  >
+                    <RefreshCwIcon className={`size-3.5 ${loadingApps ? "animate-spin" : ""}`} />
+                  </Button>
+                </div>
+
+                <div className="max-h-[400px] flex-1 overflow-auto rounded-md border border-border">
+                  {!activeSerial ? (
+                    <div className="py-10 text-center font-mono text-xs text-muted-foreground">
+                      Connect a device to inspect and launch installed apps.
+                    </div>
+                  ) : loadingApps ? (
+                    <div className="flex items-center justify-center gap-2 py-10 font-mono text-xs text-muted-foreground">
+                      <Spinner className="size-3.5" /> Listing packages…
+                    </div>
+                  ) : filteredApps.length === 0 ? (
+                    <div className="py-10 text-center font-mono text-xs text-muted-foreground">
+                      No matching third-party packages installed.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-border/60">
+                      {filteredApps.map((pkg) => (
+                        <div key={pkg} className="flex items-center justify-between gap-2 px-3 py-2">
+                          <span className="truncate font-mono text-xs text-foreground" title={pkg}>
+                            {pkg}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-1">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              className="h-6 px-2 text-[11px]"
+                              disabled={busyAction !== ""}
+                              onClick={() => void handleAppAction(pkg, "launch")}
+                            >
+                              Launch
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 px-1.5 text-[11px]"
+                              disabled={busyAction !== ""}
+                              onClick={() => void handleAppAction(pkg, "stop")}
+                              title="Force stop"
+                            >
+                              <XCircleIcon className="size-3.5" />
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 px-1.5 text-[11px]"
+                              disabled={busyAction !== ""}
+                              onClick={() => void handleAppAction(pkg, "clear")}
+                              title="Clear app data"
+                            >
+                              Clear
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              className="h-6 px-1.5 text-rose-400 hover:text-rose-300"
+                              disabled={busyAction !== ""}
+                              onClick={() => void handleAppAction(pkg, "uninstall")}
+                              title="Uninstall"
+                            >
+                              <Trash2Icon className="size-3.5" />
+                            </Button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Tab 3: Device Specs & Operator Action Log */}
+            {sideTab === "specs" && (
+              <div className="flex flex-1 flex-col gap-3 p-3">
+                {selectedCloud ? (
+                  <dl className="grid grid-cols-2 gap-x-4 gap-y-2.5 rounded-md border border-border bg-muted/20 p-3 font-mono text-xs">
+                    <div>
+                      <dt className="text-[10px] text-muted-foreground">Pad ID</dt>
+                      <dd className="truncate text-foreground">{selectedCloud.id}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] text-muted-foreground">Android / ABI</dt>
+                      <dd className="text-foreground">
+                        Android {selectedCloud.android_version || "?"} · {selectedCloud.meta?.abi || "arm64-v8a"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] text-muted-foreground">Region / Public IP</dt>
+                      <dd className="truncate text-foreground">
+                        {selectedCloud.region || selectedCloud.country_code || "Cloud"}
+                        {selectedCloud.meta?.public_ip ? ` · ${selectedCloud.meta.public_ip}` : ""}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] text-muted-foreground">Virtual SIM</dt>
+                      <dd className="text-foreground">{selectedCloud.meta?.phone_number || "Connect to read"}</dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] text-muted-foreground">Lease Owner</dt>
+                      <dd className="text-foreground">
+                        {selectedCloud.leased_by ? `Task #${selectedCloud.leased_by}` : "Available"}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt className="text-[10px] text-muted-foreground">Stream Engine</dt>
+                      <dd className="text-foreground">
+                        {activeSerial ? (streamEngine === "h264" ? "H.264 AVCC WebCodecs" : "Canvas MJPEG") : "Idle (0 B/s)"}
+                      </dd>
+                    </div>
+                  </dl>
+                ) : (
+                  <p className="font-mono text-xs text-muted-foreground">No cloud device selected.</p>
+                )}
+
+                <div className="flex-1 rounded-md border border-border bg-background/40 p-3">
+                  <div className="mb-2 text-xs font-medium text-muted-foreground">Action Log</div>
+                  {actions.length === 0 ? (
+                    <p className="font-mono text-xs text-muted-foreground">
+                      Arm Take Control to scroll, tap, long-press, drag, type, or Cmd+V directly on the phone.
+                    </p>
+                  ) : (
+                    <div className="max-h-72 space-y-1.5 overflow-auto font-mono text-xs">
+                      {actions.map((a) => (
+                        <div key={a.id} className="flex items-center gap-2">
+                          <span className="text-[10px] text-muted-foreground">{a.ts}</span>
+                          <span className="rounded border border-border bg-muted/50 px-1.5 py-0.5 text-[10px]">
+                            {a.actor}
+                          </span>
+                          <span className="truncate text-foreground">{a.text}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         )}
       </div>

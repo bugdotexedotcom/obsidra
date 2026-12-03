@@ -372,6 +372,7 @@ func (s *Server) registerMobileStreamRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/mobile/device/proxy", s.mobileDeviceProxy)
 	mux.HandleFunc("POST /api/mobile/device/save-evidence", s.mobileDeviceSaveEvidence)
 	mux.HandleFunc("POST /api/mobile/cloud/ensure", s.mobileCloudEnsure)
+	s.registerMobileControlRoutes(mux)
 }
 
 func (s *Server) mobileCloudEnsure(w http.ResponseWriter, r *http.Request) {
@@ -511,11 +512,13 @@ func (s *Server) mobileDeviceStream(w http.ResponseWriter, r *http.Request) {
 
 type mobileInputRequest struct {
 	Serial     string `json:"serial"`
-	Action     string `json:"action"` // tap | swipe | text | key
+	Action     string `json:"action"` // tap | longpress | swipe | scroll | text | key | notifications | collapse_notifications | rotate
 	X          int    `json:"x"`
 	Y          int    `json:"y"`
 	X2         int    `json:"x2"`
 	Y2         int    `json:"y2"`
+	DeltaX     int    `json:"delta_x"`
+	DeltaY     int    `json:"delta_y"`
 	DurationMs int    `json:"duration_ms"`
 	Text       string `json:"text"`
 	Keycode    string `json:"keycode"`
@@ -595,7 +598,7 @@ func (s *Server) mobileDeviceInput(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	args, err := buildMobileInputArgs(serial, req)
+	shellLine, err := buildMobileInputShellLine(req)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -605,9 +608,9 @@ func (s *Server) mobileDeviceInput(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "adb binary not found")
 		return
 	}
-	out, err := runADBQuick(r.Context(), adbBin, 10*time.Second, args...)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, "input failed: "+out)
+	// Dispatch over a persistent per-serial `adb shell` stdin pipe (~2x faster than spawning adb per event).
+	if err := globalMobileInputPipes.get(serial).execLine(adbBin, shellLine); err != nil {
+		writeErr(w, http.StatusBadGateway, "input failed: "+err.Error())
 		return
 	}
 	globalMobileStreams.notifyInput(serial)
