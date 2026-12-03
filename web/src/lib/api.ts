@@ -1720,6 +1720,7 @@ export const api = {
         label,
       }),
     streamUrl: (serial: string) => sseUrl(`/api/mobile/device/stream?serial=${encodeURIComponent(serial)}`),
+    h264StreamUrl: (serial: string) => sseUrl(`/api/mobile/device/h264?serial=${encodeURIComponent(serial)}`),
     screenshotUrl: (serial: string) =>
       sseUrl(`/api/mobile/device/screenshot?serial=${encodeURIComponent(serial)}&format=png&t=${Date.now()}`),
   },

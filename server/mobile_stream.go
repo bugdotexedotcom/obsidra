@@ -366,6 +366,7 @@ func parseWMSize(raw string) (int, int) {
 func (s *Server) registerMobileStreamRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/mobile/device/info", s.mobileDeviceInfo)
 	mux.HandleFunc("GET /api/mobile/device/stream", s.mobileDeviceStream)
+	mux.HandleFunc("GET /api/mobile/device/h264", s.mobileDeviceH264Stream)
 	mux.HandleFunc("GET /api/mobile/device/screenshot", s.mobileDeviceScreenshot)
 	mux.HandleFunc("POST /api/mobile/device/input", s.mobileDeviceInput)
 	mux.HandleFunc("POST /api/mobile/device/proxy", s.mobileDeviceProxy)
@@ -436,6 +437,7 @@ func (s *Server) mobileDeviceInfo(w http.ResponseWriter, r *http.Request) {
 		"http_proxy":         proxyVal,
 		"foreground":         fg,
 		"active_stream_subs": globalMobileStreams.activeCount(),
+		"active_h264_subs":   globalMobileH264.activeCount(),
 	})
 }
 
