@@ -878,7 +878,11 @@ func (s *Server) seedJSTools() {
 		if err := s.m.PG().SeedTool(tool.Name(), tool.Description(), schema, agents); err != nil {
 			continue
 		}
-		_, _ = s.m.PG().Exec(`UPDATE tools SET deferred=true WHERE key=$1 AND system=true`, tool.Name())
+		// Keep js_inventory, js_read, and js_search immediately visible (deferred=false)
+		// so workers actually use them instead of writing manual python3 Bash greps over
+		// minified JS. Keep js_pipeline, js_deep_analyze, js_depconf_check deferred.
+		deferred := tool.Name() != jsInventoryToolName && tool.Name() != jsReadToolName && tool.Name() != jsSearchToolName
+		_, _ = s.m.PG().Exec(`UPDATE tools SET deferred=$2 WHERE key=$1 AND system=true`, tool.Name(), deferred)
 	}
 	const flag = "js_pipeline_worker_binding_v1"
 	if v, _, _ := s.m.PG().GetSetting(flag); v != "true" {

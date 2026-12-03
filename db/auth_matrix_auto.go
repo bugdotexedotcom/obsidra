@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"log"
 	"strings"
 )
 
@@ -57,8 +58,10 @@ func (d *DB) RecordTrafficAuthArtifact(
 		if roleLabel == "" {
 			roleLabel = "member"
 		}
+		isGenericLabel := false
 		if principalLabel == "" {
 			principalLabel = "principal_" + authFP
+			isGenericLabel = true
 		}
 		rank := 10
 		switch strings.ToLower(roleLabel) {
@@ -69,26 +72,48 @@ func (d *DB) RecordTrafficAuthArtifact(
 		case "handset", "service":
 			rank = 40
 		}
-		metaBytes, _ := json.Marshal(map[string]string{
-			"auth_scheme": authScheme,
-			"fingerprint": authFP,
-			"host":        host,
-		})
-		var pid int64
-		var isNew bool
-		qerr := d.QueryRowContext(ctx, `
+		// Prevent session/CSRF cookie rotation from minting 200+ duplicate generic
+		// principal rows on one task: once 8 unnamed fingerprints exist for a role,
+		// reuse the most recent active generic principal instead of exploding the table.
+		if isGenericLabel {
+			var existingID int64
+			var genericCount int
+			_ = d.QueryRowContext(ctx, `
+SELECT COUNT(*), COALESCE(MAX(id), 0)
+FROM test_principals
+WHERE task_id = $1 AND role_label = $2 AND tenant_label LIKE 'principal_%' AND session_status = 'active'`,
+				taskID, utf8Clean(roleLabel)).Scan(&genericCount, &existingID)
+			if genericCount >= 8 && existingID > 0 {
+				var exactID int64
+				if d.QueryRowContext(ctx, `SELECT id FROM test_principals WHERE task_id=$1 AND vault_account_id=$2 LIMIT 1`, taskID, authFP).Scan(&exactID) == nil && exactID > 0 {
+					principalID = &exactID
+				} else {
+					principalID = &existingID
+				}
+			}
+		}
+		if principalID == nil {
+			metaBytes, _ := json.Marshal(map[string]string{
+				"auth_scheme": authScheme,
+				"fingerprint": authFP,
+				"host":        host,
+			})
+			var pid int64
+			var isNew bool
+			qerr := d.QueryRowContext(ctx, `
 INSERT INTO test_principals (task_id, vault_account_id, role_label, tenant_label, privilege_rank, auth_headers, session_status, last_verified_at)
 VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'active', now())
 ON CONFLICT (task_id, tenant_label, role_label, vault_account_id)
 DO UPDATE SET last_verified_at = now(), session_status = 'active'
 RETURNING id, (xmax = 0)`,
-			taskID, authFP, utf8Clean(roleLabel), utf8Clean(principalLabel), rank, string(metaBytes)).Scan(&pid, &isNew)
-		if qerr != nil {
-			return 0, 0, 0, qerr
-		}
-		principalID = &pid
-		if isNew {
-			principalsAdded++
+				taskID, authFP, utf8Clean(roleLabel), utf8Clean(principalLabel), rank, string(metaBytes)).Scan(&pid, &isNew)
+			if qerr != nil {
+				return 0, 0, 0, qerr
+			}
+			principalID = &pid
+			if isNew {
+				principalsAdded++
+			}
 		}
 	}
 
@@ -199,18 +224,18 @@ ORDER BY r.id DESC LIMIT 20`, taskID, stripHostPort(host))
 				}
 				res, ierr := d.ExecContext(ctx, `
 INSERT INTO auth_matrix_cells (task_id, route_id, object_id, actor_principal_id, relation, verdict)
-SELECT $1, $2, $3, $4, $5, 'untested'
+SELECT $1::bigint, $2::bigint, $3::bigint, $4::bigint, $5::text, 'untested'
 WHERE NOT EXISTS (
   SELECT 1 FROM auth_matrix_cells
-  WHERE task_id=$1 AND route_id=$2
-    AND COALESCE(object_id, 0) = COALESCE($3, 0)
-    AND COALESCE(actor_principal_id, 0) = COALESCE($4, 0)
-    AND relation=$5
+  WHERE task_id=$1::bigint AND route_id=$2::bigint
+    AND COALESCE(object_id, 0::bigint) = COALESCE($3::bigint, 0::bigint)
+    AND COALESCE(actor_principal_id, 0::bigint) = COALESCE($4::bigint, 0::bigint)
+    AND relation=$5::text
 )`, taskID, cell.RouteID, cell.ObjectID, cell.ActorPrincipalID, cell.Relation)
-				if ierr == nil {
-					if n, _ := res.RowsAffected(); n > 0 {
-						planned++
-					}
+				if ierr != nil {
+					log.Printf("[auth-matrix] insert cell task=%d route=%d relation=%s failed: %v", taskID, cell.RouteID, cell.Relation, ierr)
+				} else if n, _ := res.RowsAffected(); n > 0 {
+					planned++
 				}
 			}
 		}

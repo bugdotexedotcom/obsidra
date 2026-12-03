@@ -158,10 +158,13 @@ func upsertCandidateAcrossTasksWithCanonical(
 	return anyOK
 }
 
-// trafficDiscoveryScopes returns the authorized scope rows of non-terminal tasks.
+// trafficDiscoveryScopes returns the authorized scope rows of active (non-terminal,
+// non-paused) tasks so background discovery and deep JS RE never burn LLM calls on paused tasks.
 func (s *Server) trafficDiscoveryScopes(ctx context.Context) map[int64][]db.TaskScope {
 	rows, err := s.m.pg.QueryContext(ctx, `SELECT id FROM tasks
-WHERE deleted_at IS NULL AND COALESCE(status,'created') NOT IN ('done','failed','timeout','cancelled')`)
+WHERE deleted_at IS NULL
+  AND COALESCE(paused, false) = false
+  AND COALESCE(status,'created') NOT IN ('done','failed','timeout','cancelled')`)
 	if err != nil {
 		log.Printf("[discovery] task list: %v", err)
 		return nil

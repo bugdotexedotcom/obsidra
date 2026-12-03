@@ -1,9 +1,17 @@
 package agent
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
 	"strings"
+	"time"
 
 	"obsidra-sdk/harness"
+	"obsidra/db"
+	"obsidra/jsanalysis"
 )
 
 // Wrap-up (settlement) prompt: when an agent is terminated because it [ran out of
@@ -126,7 +134,7 @@ var taskTimeoutWrapupDefaults = map[string]string{
 	"planner": plannerTaskTimeoutDefault,
 }
 
-const workerTaskTimeoutDefault = "**The whole task has reached its timeout limit and is about to end** (this is not your run's budget, it is the entire exploration reaching its deadline). This is the last chance: (1) persist [everything] you have identified but have not written back - new assets with insert_assets, exploration conclusions/facts with record_fact, confirmed vulnerabilities with report_finding; (2) do not start any new command/probe; (3) **lastly, in a single plain-text sentence**, summarize your key conclusions on this intent."
+const workerTaskTimeoutDefault = "**The whole task has reached its timeout limit and is about to end** (this is not your run's budget, it is the entire exploration reaching its deadline). This is the last chance: (1) if your last Bash command was interrupted while writing output files (`.tmp`, `.out`, `.json`), inspect those newest files in your working directory with `Read` first so no just-captured flag or finding is stranded on disk; (2) persist [everything] you have identified but have not written back - new assets with insert_assets, exploration conclusions/facts with record_fact, confirmed vulnerabilities with report_finding; (3) do not start any new command/probe; (4) **lastly, in a single plain-text sentence**, summarize your key conclusions on this intent."
 
 const plannerTaskTimeoutDefault = "**The whole task has reached its timeout limit and is about to end** (not this round - the entire task is terminating). Based on the current [full] set of facts and findings, make the final goal judgment: for goals already proven by evidence, call prove_goal to mark them met (do not miss any). **Do not generate any new intents** (an intent dispatched now will not be executed). Finish the judgment and wrap up; no summary text needed."
 
@@ -185,4 +193,108 @@ func wrapupSettlementForTask(agentKey string, disabledTools []string, clamped bo
 		}
 	}
 	return st
+}
+
+var strandedArtifactSignalRe = regexp.MustCompile(`(?i)\b(?:BBCTF|FLAG|CTF)\{[A-Za-z0-9_\-]{6,128}\}|"notice"\s*:\s*"[^"]{8,}"|"flag"\s*:\s*"[^"]{6,}"`)
+
+// StrandedArtifact captures a high-signal output file left behind in an intent's
+// working directory right before a deadline or step-budget interrupt.
+type StrandedArtifact struct {
+	File    string
+	ModTime time.Time
+	Matches []string
+	Snippet string
+}
+
+// ScanStrandedRunDirArtifacts inspects regular files modified within maxAge inside
+// runDir (ignoring .tool-spill and cmd-output) for high-signal unpersisted markers
+// such as captured flags or notice payloads written seconds before timeout.
+func ScanStrandedRunDirArtifacts(runDir string, maxAge time.Duration) []StrandedArtifact {
+	if strings.TrimSpace(runDir) == "" {
+		return nil
+	}
+	if maxAge <= 0 {
+		maxAge = 3 * time.Minute
+	}
+	entries, err := os.ReadDir(runDir)
+	if err != nil {
+		return nil
+	}
+	cutoff := time.Now().Add(-maxAge)
+	var out []StrandedArtifact
+	for _, ent := range entries {
+		if ent.IsDir() || strings.HasPrefix(ent.Name(), ".") {
+			continue
+		}
+		info, ierr := ent.Info()
+		if ierr != nil || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > 256<<10 {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			continue
+		}
+		raw, rerr := os.ReadFile(filepath.Join(runDir, ent.Name()))
+		if rerr != nil || len(raw) == 0 {
+			continue
+		}
+		text := string(raw)
+		found := strandedArtifactSignalRe.FindAllString(text, 6)
+		if len(found) == 0 {
+			continue
+		}
+		// Deduplicate matched signals.
+		seen := map[string]bool{}
+		var uniq []string
+		for _, m := range found {
+			if !seen[m] {
+				seen[m] = true
+				uniq = append(uniq, m)
+			}
+		}
+		snip := strings.TrimSpace(text)
+		if len(snip) > 360 {
+			snip = snip[:360] + "..."
+		}
+		snip, _ = jsanalysis.RedactText(snip)
+		out = append(out, StrandedArtifact{
+			File:    ent.Name(),
+			ModTime: info.ModTime(),
+			Matches: uniq,
+			Snippet: snip,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ModTime.After(out[j].ModTime) })
+	if len(out) > 6 {
+		out = out[:6]
+	}
+	return out
+}
+
+// harvestStrandedRunDirArtifacts records a deduplicated hint node for any
+// high-signal output files written right before a deadline/budget interrupt so
+// discoveries like Tarnbuckle Flag #4 are never lost on disk.
+func harvestStrandedRunDirArtifacts(ts *db.ExplorationStore, intentID int64, runDir string) int {
+	if ts == nil || runDir == "" {
+		return 0
+	}
+	arts := ScanStrandedRunDirArtifacts(runDir, 3*time.Minute)
+	if len(arts) == 0 {
+		return 0
+	}
+	var parts []string
+	for _, a := range arts {
+		parts = append(parts, fmt.Sprintf("%s (%s): %s", a.File, strings.Join(a.Matches, ", "), a.Snippet))
+	}
+	text := fmt.Sprintf("Auto-recovered high-signal artifact(s) left in intent %d working dir (%s) at budget/deadline wrap-up: %s",
+		intentID, runDir, strings.Join(parts, " | "))
+	if len(text) > 1500 {
+		text = text[:1500] + "..."
+	}
+	_, _ = ts.AddNode(db.KindHint, map[string]any{
+		"text":            text,
+		"dedup_key":       fmt.Sprintf("stranded_artifact|i%d", intentID),
+		"source_intent":   intentID,
+		"recovered_files": len(arts),
+	}, 0, "active", "system", nil)
+	return len(arts)
 }

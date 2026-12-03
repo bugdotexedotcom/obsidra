@@ -19,7 +19,8 @@ const (
 	jsDeepREMaxFilesPerTask  = 12
 	jsDeepREMaxSlicesPerFile = 3
 	jsDeepREMaxSliceBytes    = 14000
-	jsDeepRECallTimeout      = 50 * time.Second
+	jsDeepRECallTimeout      = 90 * time.Second
+	jsDeepREMaxTokens        = 4096
 )
 
 // JSDeepREDossier is the structured reverse-engineering output persisted under
@@ -219,7 +220,7 @@ func (s *Server) deepAnalyzeJSFile(ctx context.Context, taskID, expID int64, fil
 		msg, _, _, callErr := prov.Complete(callCtx, llm.CompletionRequest{
 			System:    []string{jsDeepRESystemPrompt},
 			Messages:  []llm.Message{llm.UserText(userPrompt)},
-			MaxTokens: 2000,
+			MaxTokens: jsDeepREMaxTokens,
 		})
 		cancel()
 		if callErr != nil {
@@ -244,6 +245,19 @@ func (s *Server) deepAnalyzeJSFile(ctx context.Context, taskID, expID int64, fil
 		merged.TestHypotheses = append(merged.TestHypotheses, parsed.TestHypotheses...)
 	}
 	if merged.SlicesAnalyzed == 0 {
+		// Record failure marker so the 2-minute background discovery loop backs off
+		// instead of retrying the same failing/unparseable file indefinitely.
+		if recordID > 0 {
+			failBlob, _ := json.Marshal(map[string]any{
+				"failed_at": time.Now().UTC().Format(time.RFC3339),
+				"reason":    "all slices failed or returned incomplete JSON",
+			})
+			_, _ = s.m.PG().ExecContext(ctx, `
+UPDATE js_analysis_records
+SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{deep_re_failed}', $1::jsonb, true),
+    updated_at = NOW()
+WHERE id = $2`, string(failBlob), recordID)
+		}
 		return nil, fmt.Errorf("deep JS reverse engineering did not produce a valid dossier")
 	}
 	merged.Summary = strings.Join(summaries, " ")
@@ -357,6 +371,7 @@ JOIN js_analysis_records r ON r.file_id = f.id
 WHERE f.task_id = $1
   AND r.status IN ('analyzed', 'degraded')
   AND NOT (COALESCE(r.metadata, '{}'::jsonb) ? 'deep_re')
+  AND NOT (COALESCE(r.metadata, '{}'::jsonb) ? 'deep_re_failed')
   AND COALESCE(r.metadata->'classification'->>'kind', 'first_party') IN ('first_party', 'inline_state', 'sourcemap')
   AND f.bytes >= 80
 ORDER BY

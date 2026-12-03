@@ -630,7 +630,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
 		// full output preserved on disk. Truncation limit uses the SDK default (30000 characters).
 		ToolOutputDir: cmdOutDir(runDir),
-		Compaction:    compactionConfig(w.compactionWindow()), // long tool-heavy runs stay within the window
+		Compaction:    compactionConfig(workerCompactionWindow(w.compactionWindow())), // cap worker context growth (~64K default) to cut steps×context re-reads
 		Todos:         actool.NewTodoStore(),                  // session-level scratch todos (TodoWrite), for planning only, dropped on exit
 		NonStreaming:  w.nonStreaming(),                       // when this profile picks non-streaming, go through Provider.Complete
 		MaxTokens:     w.maxTokens(),                          // 0 = send no limit, the server default decides
@@ -698,5 +698,28 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// still settles (no external hard-timeout backstop needed). ctx itself carries only
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
 	_, reason, err := captureRunSession(ctx, s, input, emitWrap)
+	if reason == harness.ReasonTimeout || reason == harness.ReasonMaxTurns {
+		harvestStrandedRunDirArtifacts(ts, intent.ID, runDir)
+	}
 	return reason, tsx.Writes(), err
+}
+
+// workerCompactionWindow applies a tighter soft-compaction ceiling for worker runs
+// (default 64K tokens, override via OBSIDRA_WORKER_COMPACT_TOKENS; <=0 keeps profile
+// window). Measured across live hunts, workers previously snowballed to 105K–307K
+// input tokens per turn before compacting.
+func workerCompactionWindow(profileWindow int) int {
+	capTokens := 64000
+	if raw := strings.TrimSpace(os.Getenv("OBSIDRA_WORKER_COMPACT_TOKENS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			capTokens = n
+		}
+	}
+	if capTokens <= 0 {
+		return profileWindow
+	}
+	if profileWindow <= 0 || profileWindow > capTokens {
+		return capTokens
+	}
+	return profileWindow
 }

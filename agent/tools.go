@@ -1959,7 +1959,7 @@ func (t *ToolSet) goalMet() actool.CoreTool {
 
 func (t *ToolSet) addFinding() actool.CoreTool {
 	return writeTool("report_finding", "Record a confirmed vulnerability, using evidence to supply verifiable evidence such as command output and logs. In task context pass the current intent_id. The returned finding_id is the standalone finding record ID and finding_node_id is the exploration node ID (the first line keeps that node number).", obj(map[string]any{
-		"vulnclass": str("vulnerability class"), "name": str("short finding TITLE: vulnerability class + affected endpoint/parameter, at most 96 characters. Put impact, escalation, PoC and evidence in summary/impact/evidence - a longer name is shortened by the recorder"), "severity": str("critical|high|medium|low"), "summary": str("finding summary"),
+		"vulnclass": str("vulnerability class"), "vuln_class": str("alias for vulnclass"), "name": str("short finding TITLE: vulnerability class + affected endpoint/parameter, at most 96 characters. Put impact, escalation, PoC and evidence in summary/impact/evidence - a longer name is shortened by the recorder"), "severity": str("critical|high|medium|low"), "summary": str("finding summary"),
 		"intent_id": idp("intent id of the current task"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "affected asset ids"},
 		"evidence":         str("evidence/PoC text"),
 		"description":      str("Root cause in deliverable prose: what the feature does and why the flaw exists. No tool names, no narration of how you found it"),
@@ -1968,18 +1968,31 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"evidence_hint_id": idp("Optional: the ID of the hint node in this task that corresponds to this vulnerability; its structured traffic_refs are carried automatically. Cannot reference an inherited hint or another vulnerability's hint"),
 		"traffic_refs": map[string]any{"type": "array", "description": "Optional; for HTTP/HTTPS vulnerabilities, first search and verify one by one that the request/response really supports the conclusion, then fill in the real IDs in reproduction order. For non-HTTP vulnerabilities such as TCP, or when nothing was captured or no exact record is found, omit it or pass [] - reporting is not blocked; you may explain why in evidence and supply other verifiable evidence. Do not guess IDs, do not infer a link from host name/timestamp, and do not re-probe merely to fill in traffic. Roles: baseline normal control / proof vulnerability demonstration / verification supplementary verification / supporting auxiliary evidence.",
 			"items": obj(map[string]any{"traffic_id": str("real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the vulnerability conclusion")}, "traffic_id")},
-	}, "vulnclass", "severity", "summary", "description", "impact", "remediation"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	}, "severity", "summary", "description", "impact", "remediation"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
-			VulnClass, Name, Severity, Summary, Evidence string
-			Description, Impact, Remediation             string
-			IntentID                                     json.RawMessage   `json:"intent_id"`
-			AssetIDs                                     []json.RawMessage `json:"asset_ids"`
-			TrafficRefs                                  []db.TrafficRef   `json:"traffic_refs"`
-			EvidenceHintID                               json.RawMessage   `json:"evidence_hint_id"`
-			ForceNew                                     bool              `json:"force_new"`
+			VulnClass      string            `json:"vulnclass"`
+			VulnClassAlias string            `json:"vuln_class"`
+			Name           string            `json:"name"`
+			Severity       string            `json:"severity"`
+			Summary        string            `json:"summary"`
+			Evidence       string            `json:"evidence"`
+			Description    string            `json:"description"`
+			Impact         string            `json:"impact"`
+			Remediation    string            `json:"remediation"`
+			IntentID       json.RawMessage   `json:"intent_id"`
+			AssetIDs       []json.RawMessage `json:"asset_ids"`
+			TrafficRefs    []db.TrafficRef   `json:"traffic_refs"`
+			EvidenceHintID json.RawMessage   `json:"evidence_hint_id"`
+			ForceNew       bool              `json:"force_new"`
 		}
 		if err := json.Unmarshal(in, &a); err != nil {
 			return actool.Errorf(err.Error()), nil
+		}
+		if strings.TrimSpace(a.VulnClass) == "" && strings.TrimSpace(a.VulnClassAlias) != "" {
+			a.VulnClass = strings.TrimSpace(a.VulnClassAlias)
+		}
+		if strings.TrimSpace(a.VulnClass) == "" {
+			return actool.Errorf("missing required property \"vulnclass\" (or \"vuln_class\")"), nil
 		}
 		if t.ts == nil {
 			return actool.Errorf("report_finding needs task context; in a platform conversation, hand the vulnerability off to the matching task through add_task_hint, carrying the existing traffic_refs in the hint, and let the task Agent register it. An already registered vulnerability can be bound later with bind_finding_traffic."), nil

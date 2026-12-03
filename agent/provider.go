@@ -441,6 +441,11 @@ func requestBodySnapshot(req *http.Request) string {
 
 func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// Bound upstream hangs: OpenRouter/proxy stalls previously hung open for up to 3.2 hours
+	// when ResponseHeaderTimeout was 0 (infinite). 180s allows slow reasoning prefill while
+	// ensuring wedged TCP/TLS connections fail fast and trigger retry/failover.
+	transport.TLSHandshakeTimeout = 20 * time.Second
+	transport.ResponseHeaderTimeout = 180 * time.Second
 	proxy = strings.TrimSpace(proxy)
 	if proxy == "" {
 		transport.Proxy = nil // empty = direct connection, without falling back to the HTTP_PROXY/HTTPS_PROXY environment variables
