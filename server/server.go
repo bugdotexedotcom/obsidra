@@ -297,6 +297,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 			}
 			return a.TaskTimeoutWrapupMaxTurns, true
 		}
+		wireAssembledVision(s.analyzeImageForAgent)                  // wire analyze_image for custom/mobile conversation agents too
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, m.TaskProxy) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		s.seedDefaultSkillVisibility()                               // one-time: every library skill becomes invocable by a hunting agent
 		s.seedMobileSkillVisibility()                                // mobile/Android skill shipped after the library seed

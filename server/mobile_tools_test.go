@@ -78,3 +78,20 @@ func TestCancelTaskChatCancelsTaskTriggeredMobileConversations(t *testing.T) {
 		t.Fatalf("expected unrelated task 99 conversation to stay alive")
 	}
 }
+
+func TestAssembledVisionWiresAnalyzeImageIntoDomainToolSet(t *testing.T) {
+	prev := assembledVisionAnalyzer
+	t.Cleanup(func() { assembledVisionAnalyzer = prev })
+	called := false
+	wireAssembledVision(func(_ context.Context, path, q string) (string, error) {
+		called = true
+		return "ok:" + path, nil
+	})
+	if assembledVisionAnalyzer == nil {
+		t.Fatal("expected assembledVisionAnalyzer to be wired")
+	}
+	got, err := assembledVisionAnalyzer(context.Background(), "screen.png", "what is on screen")
+	if err != nil || !called || got != "ok:screen.png" {
+		t.Fatalf("unexpected vision wiring result: called=%v got=%q err=%v", called, got, err)
+	}
+}

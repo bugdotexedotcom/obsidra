@@ -16,6 +16,15 @@ import (
 	"obsidra/traffic"
 )
 
+// assembledVisionAnalyzer is installed by Server startup so task-bound and
+// conversation-bound ToolSets (notably mobile_pentest) can invoke analyze_image
+// using the configured vision_profile_id instead of failing with nil analyzer.
+var assembledVisionAnalyzer func(ctx context.Context, imagePath, question string) (string, error)
+
+func wireAssembledVision(fn func(ctx context.Context, imagePath, question string) (string, error)) {
+	assembledVisionAnalyzer = fn
+}
+
 // wireAgentAugment connects the PG agent_visibility table into the agent runtime:
 // an agent's visible skills are loaded from the filesystem and packed into one
 // Skill meta-tool; its visible stdio MCP servers are spawned and expanded to
@@ -319,6 +328,9 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 						taskTS := agent.NewToolSet(pg.Exploration(runInfo.ExplorationID), agentKey)
 						taskTS.SetTaskID(runInfo.TaskID)
 						taskTS.SetOwnerNode(runInfo.IntentID)
+						if assembledVisionAnalyzer != nil {
+							taskTS.SetVisionAnalyzer(assembledVisionAnalyzer)
+						}
 						if as := pg.Assets(); as != nil {
 							taskTS.SetAssetStore(as, as.Companies())
 							taskTS.SetCoverageEnabled(as.CoverageEnabled(runInfo.TaskID))
@@ -404,6 +416,9 @@ func buildDomainReg(as *db.AssetStore) map[string]actool.CoreTool {
 	}
 	serverTS := agent.NewToolSet(nil, "")
 	serverTS.SetAssetStore(as, as.Companies())
+	if assembledVisionAnalyzer != nil {
+		serverTS.SetVisionAnalyzer(assembledVisionAnalyzer)
+	}
 	reg := make(map[string]actool.CoreTool)
 	for _, t := range serverTS.AllDomainTools() {
 		if serverTS.RequiresExploration(t.Name()) {

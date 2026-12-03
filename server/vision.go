@@ -231,6 +231,37 @@ func (s *Server) analyzeImage(ctx context.Context, runDir, imagePath, question s
 	return result.Text, nil
 }
 
+// analyzeImageForAgent is the vision closure wired into domain ToolSets built by
+// assembly.go (including custom agents like mobile_pentest running in platform
+// conversations). It resolves the caller's confined root from SessionID (conversation
+// session working dir) or TaskID/IntentID (worker run dir), plus the task evidence
+// and mobile artifact directories.
+func (s *Server) analyzeImageForAgent(ctx context.Context, imagePath, question string) (string, error) {
+	if s == nil || s.m == nil {
+		return "", errors.New("vision: server storage is unavailable")
+	}
+	info := agent.RunInfoFrom(ctx)
+	var runDir string
+	var extraRoots []string
+	if sid := strings.TrimSpace(info.SessionID); sid != "" {
+		runDir = filepath.Join(s.m.dir, "sessions", sid)
+	}
+	if info.TaskID > 0 {
+		taskRunDir := agent.EnsureRunDir(s.m.dir, info.TaskID, info.IntentID)
+		if runDir == "" {
+			runDir = taskRunDir
+		} else {
+			extraRoots = append(extraRoots, taskRunDir)
+		}
+		extraRoots = append(extraRoots, filepath.Join(s.m.dir, "data", "protected", "tasks", strconv.FormatInt(info.TaskID, 10)))
+	}
+	if runDir == "" {
+		return "", errors.New("vision: analyze_image needs an active session or task run")
+	}
+	extraRoots = append(extraRoots, filepath.Join(s.m.dir, "mobile"))
+	return s.analyzeImage(ctx, runDir, imagePath, question, extraRoots...)
+}
+
 // readVisionImage reads one image confined to the task run directory or one of the
 // extra roots the caller passes (currently the task's protected evidence tree, where
 // browser_session screenshots land). os.Root is used per root because it confines
