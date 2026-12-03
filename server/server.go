@@ -3212,15 +3212,28 @@ func (s *Server) tokenStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	sessions, err := t.Store.TokenStatsBySession()
+	// Session and whole-task token totals come from the per-call llm_usage ledger,
+	// NOT from the activity graph: activity keeps one usage object per run (its last
+	// turn) on kind='result', which undercounts output by ~4x, while kind='usage' rows
+	// carry cumulative session usage (which overcounts by ~11x). llm_usage is written
+	// per HTTP call from provider-reported usage, so its sums match the same ledger the
+	// cost figure already comes from.
+	sessions, err := s.m.PG().SessionTokenUsageFromLedger(t.ID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	total, err := t.Store.TokenTotal() // whole-task total (all agents)
+	total, err := s.m.PG().TokenUsageFromLedger(t.ID)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
+	}
+	if total.InputTokens == 0 && total.OutputTokens == 0 {
+		// Pre-ledger history (or a task with no metered calls yet): fall back to the
+		// activity aggregate so older tasks keep showing what they have.
+		if fallback, ferr := t.Store.TokenTotal(); ferr == nil {
+			total = fallback
+		}
 	}
 	// Spend belongs beside the token total: the sessions panel shows "Task totals"
 	// and had tokens only.

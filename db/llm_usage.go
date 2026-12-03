@@ -16,14 +16,19 @@ type LLMUsage struct {
 	TaskID        string `json:"task_id"`        // task registry id (matches llm_records.task_id)
 	ExplorationID int64  `json:"exploration_id"` // exploration id parsed from the session (0 = unknown/non-task)
 	Worker        string `json:"worker"`         // agent lane: worker / planner / mainagent / goals
-	Model         string `json:"model"`
-	ProfileName   string `json:"profile_name"`
-	LatencyMs     int    `json:"latency_ms"`
-	InputTokens   int    `json:"input_tokens"`
-	OutputTokens  int    `json:"output_tokens"`
-	CacheRead     int    `json:"cache_read"`
-	CacheWrite    int    `json:"cache_write"`
-	Status        string `json:"status"` // ok | error
+	// SessionID is the transcript session that issued the call ("exp12-worker-i99",
+	// "exp12-planner", ...). It is the only way to attribute spend to ONE intent
+	// session: the activity ledger aggregates per run (and only its last turn), so
+	// per-session token totals must come from this per-call ledger.
+	SessionID    string `json:"session_id,omitempty"`
+	Model        string `json:"model"`
+	ProfileName  string `json:"profile_name"`
+	LatencyMs    int    `json:"latency_ms"`
+	InputTokens  int    `json:"input_tokens"`
+	OutputTokens int    `json:"output_tokens"`
+	CacheRead    int    `json:"cache_read"`
+	CacheWrite   int    `json:"cache_write"`
+	Status       string `json:"status"` // ok | error
 	// ActualModel is the model that served the call when the provider reports one; routers
 	// and aliases resolve to something other than the requested name.
 	ActualModel string `json:"actual_model,omitempty"`
@@ -51,11 +56,14 @@ CREATE TABLE IF NOT EXISTS llm_usage (
     output_tokens  INTEGER NOT NULL DEFAULT 0,
     cache_read     INTEGER NOT NULL DEFAULT 0,
     cache_write    INTEGER NOT NULL DEFAULT 0,
-    status         TEXT
+    status         TEXT,
+    session_id     TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_session ON llm_usage(task_id, session_id);
+ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS session_id    TEXT;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS actual_model  TEXT;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS generation_id TEXT;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS cost_usd      NUMERIC(18,8);
@@ -86,9 +94,9 @@ func (d *DB) InsertLLMUsage(u *LLMUsage) error {
 		expID = u.ExplorationID
 	}
 	_, err := d.Exec(`
-INSERT INTO llm_usage(task_id, exploration_id, worker, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, actual_model, generation_id, cost_usd, cost_source)
-VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),$6,$7,$8,$9,$10,$11,NULLIF($12,''),NULLIF($13,''),$14,NULLIF($15,''))`,
-		u.TaskID, expID, u.Worker, u.Model, u.ProfileName,
+INSERT INTO llm_usage(task_id, exploration_id, worker, session_id, model, profile_name, latency_ms, input_tokens, output_tokens, cache_read, cache_write, status, actual_model, generation_id, cost_usd, cost_source)
+VALUES (NULLIF($1,''),$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7,$8,$9,$10,$11,$12,NULLIF($13,''),NULLIF($14,''),$15,NULLIF($16,''))`,
+		u.TaskID, expID, u.Worker, u.SessionID, u.Model, u.ProfileName,
 		u.LatencyMs, u.InputTokens, u.OutputTokens, u.CacheRead, u.CacheWrite, u.Status,
 		u.ActualModel, u.GenerationID, u.CostUSD, u.CostSource)
 	return err
