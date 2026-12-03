@@ -62,8 +62,8 @@ CREATE TABLE IF NOT EXISTS llm_usage (
 CREATE INDEX IF NOT EXISTS idx_llm_usage_task  ON llm_usage(task_id);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
 CREATE INDEX IF NOT EXISTS idx_llm_usage_exp   ON llm_usage(exploration_id);
-CREATE INDEX IF NOT EXISTS idx_llm_usage_session ON llm_usage(task_id, session_id);
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS session_id    TEXT;
+CREATE INDEX IF NOT EXISTS idx_llm_usage_session ON llm_usage(task_id, session_id);
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS actual_model  TEXT;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS generation_id TEXT;
 ALTER TABLE llm_usage ADD COLUMN IF NOT EXISTS cost_usd      NUMERIC(18,8);
