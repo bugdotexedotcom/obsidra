@@ -84,8 +84,204 @@ interface DragVector {
   y2Pct: number;
 }
 
-type StreamEngine = "h264" | "mjpeg";
+type StreamEngine = "webrtc" | "h264" | "mjpeg";
 type SidePanelTab = "traffic" | "apps" | "specs";
+
+interface WebRTCEngineHandle {
+  sendCommand: (cmd: string) => void;
+  increaseVolume: () => void;
+  decreaseVolume: () => void;
+  setPhoneRotation: (dir: 0 | 1) => void;
+  sendInputClipper: (text: string) => void;
+  setStreamConfig: (cfg: { definitionId: number; framerateId: number; bitrateId: number }) => void;
+}
+
+/**
+ * Official VSPhone WebRTC H5 SDK player (`armcloud-rtc`).
+ * Renders true 30-60 FPS hardware WebRTC <video> with native mouse-wheel scrolling
+ * (TikTok/Facebook/Chrome feeds), drag/long-press, local keyboard, and 2-way clipboard sync.
+ */
+function VSPhoneWebRTCPlayer({
+  padCode,
+  active,
+  streamNonce,
+  takeControl,
+  engineHandleRef,
+  onFallback,
+  onTelemetry,
+  onDimensions,
+  onPromptControl,
+}: {
+  padCode: string;
+  active: boolean;
+  streamNonce: number;
+  takeControl: boolean;
+  engineHandleRef: React.MutableRefObject<WebRTCEngineHandle | null>;
+  onFallback: (reason: string) => void;
+  onTelemetry: (fps: number, rttMs: number) => void;
+  onDimensions: (w: number, h: number) => void;
+  onPromptControl: () => void;
+}) {
+  const containerId = React.useMemo(
+    () => `obsidra-rtc-${padCode.replace(/[^A-Za-z0-9]/g, "")}-${streamNonce}`,
+    [padCode, streamNonce],
+  );
+  const [connecting, setConnecting] = React.useState(true);
+  const cbRef = React.useRef({ onFallback, onTelemetry, onDimensions });
+  cbRef.current = { onFallback, onTelemetry, onDimensions };
+
+  React.useEffect(() => {
+    if (!active || !padCode) {
+      engineHandleRef.current = null;
+      return;
+    }
+    let cancelled = false;
+    let engine: {
+      start: () => void;
+      stop: () => Promise<unknown>;
+      sendCommand: (cmd: string) => void;
+      increaseVolume: () => void;
+      decreaseVolume: () => void;
+      setPhoneRotation: (dir: 0 | 1) => void;
+      sendInputClipper: (text: string) => void;
+      setStreamConfig: (cfg: { definitionId: number | null; framerateId: number | null; bitrateId: number | null }) => void;
+      reshapeWindow: () => void;
+    } | null = null;
+    let gotFirstFrame = false;
+
+    setConnecting(true);
+    const guard = window.setTimeout(() => {
+      if (!gotFirstFrame && !cancelled) {
+        cbRef.current.onFallback("WebRTC startup timed out; switched to Canvas stream");
+      }
+    }, 15000);
+
+    async function boot() {
+      try {
+        const [{ ArmcloudEngine, KeyboardMode }, rtc] = await Promise.all([
+          import("armcloud-rtc"),
+          api.mobile.rtcToken(padCode),
+        ]);
+        if (cancelled) return;
+        if (!rtc.ok || !rtc.token) {
+          throw new Error("Empty WebRTC STS token");
+        }
+        if (typeof ArmcloudEngine.isSupported === "function" && !ArmcloudEngine.isSupported()) {
+          throw new Error("WebRTC not supported in this browser");
+        }
+
+        const inst = new ArmcloudEngine({
+          token: rtc.token,
+          baseUrl: rtc.base_url || "https://openapi-hk.armcloud.net",
+          viewId: containerId,
+          retryCount: 2,
+          retryTime: 2000,
+          enableMicrophone: false,
+          enableCamera: false,
+          deviceInfo: {
+            padCode: rtc.pad_code || padCode,
+            userId: rtc.user_id || "obsidra-operator",
+            autoRecoveryTime: 0,
+            mediaType: 2, // video only (clean autoplay without browser audio gesture block)
+            rotateType: 0,
+            keyboard: KeyboardMode.LOCAL,
+            allowLocalIMEInCloud: true,
+            saveCloudClipboard: true,
+            disableContextMenu: true,
+            videoStream: { resolution: 18, frameRate: 4, bitrate: 5 },
+          },
+          callbacks: {
+            onInit: (res) => {
+              if (cancelled) return;
+              if (String(res?.code) === "0") {
+                inst.start();
+              } else {
+                cbRef.current.onFallback(`WebRTC init failed (${res?.msg || res?.code}); switched to Canvas`);
+              }
+            },
+            onConnectFail: (payload) => {
+              if (!cancelled) {
+                cbRef.current.onFallback(`WebRTC connect failed (${payload?.msg || payload?.code}); switched to Canvas`);
+              }
+            },
+            onRenderedFirstFrame: (ev) => {
+              if (cancelled) return;
+              gotFirstFrame = true;
+              setConnecting(false);
+              window.clearTimeout(guard);
+              if (ev?.width && ev?.height) {
+                cbRef.current.onDimensions(ev.width, ev.height);
+              }
+              window.setTimeout(() => {
+                try {
+                  inst.reshapeWindow();
+                } catch {
+                  // ignore
+                }
+              }, 120);
+            },
+            onRunInformation: (stats) => {
+              if (cancelled) return;
+              const fps = Math.round(Number(stats?.videoStats?.decoderOutputFrameRate || 0));
+              const rtt = Math.round(Number(stats?.videoStats?.rtt || 0));
+              cbRef.current.onTelemetry(fps, rtt);
+            },
+            onOutputClipper: (data) => {
+              if (data?.content && typeof navigator !== "undefined" && navigator.clipboard) {
+                void navigator.clipboard.writeText(data.content).catch(() => {});
+              }
+            },
+          },
+        });
+        engine = inst;
+        engineHandleRef.current = {
+          sendCommand: (c) => inst.sendCommand(c),
+          increaseVolume: () => inst.increaseVolume(),
+          decreaseVolume: () => inst.decreaseVolume(),
+          setPhoneRotation: (d) => inst.setPhoneRotation(d),
+          sendInputClipper: (t) => inst.sendInputClipper(t),
+          setStreamConfig: (cfg) => inst.setStreamConfig(cfg),
+        };
+      } catch (err) {
+        if (!cancelled) {
+          const msg = err instanceof Error ? err.message : String(err);
+          cbRef.current.onFallback(`WebRTC unavailable (${msg}); switched to Canvas`);
+        }
+      }
+    }
+
+    void boot();
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(guard);
+      engineHandleRef.current = null;
+      cbRef.current.onTelemetry(0, 0);
+      if (engine) {
+        void engine.stop().catch(() => {});
+      }
+    };
+  }, [padCode, active, streamNonce, containerId, engineHandleRef]);
+
+  return (
+    <div className="relative h-full w-full overflow-hidden bg-black">
+      <div id={containerId} className="h-full w-full" />
+      {connecting && (
+        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 bg-black/75 font-mono text-xs text-muted-foreground">
+          <Spinner className="size-4" />
+          <span>Connecting WebRTC (60 fps)…</span>
+        </div>
+      )}
+      {!takeControl && (
+        <div
+          onClick={onPromptControl}
+          title="Watch mode — click Take Control to scroll, tap, drag, and type directly"
+          className="absolute inset-0 z-10 cursor-default bg-transparent"
+        />
+      )}
+    </div>
+  );
+}
 
 function statusTone(code: number): string {
   if (code >= 500) return "text-rose-400 border-rose-500/30 bg-rose-500/10";
@@ -514,12 +710,15 @@ export function DeviceTab({
   const [takeControl, setTakeControl] = React.useState(false);
   const [pausedByTakeControl, setPausedByTakeControl] = React.useState(false);
 
-  const [streamEngine, setStreamEngine] = React.useState<StreamEngine>("h264");
+  const [streamEngine, setStreamEngine] = React.useState<StreamEngine>("webrtc");
   const [streamActive, setStreamActive] = React.useState(true);
   const [streamNonce, setStreamNonce] = React.useState(0);
   const [streamErrorMsg, setStreamErrorMsg] = React.useState("");
   const [measuredFps, setMeasuredFps] = React.useState(0);
+  const [measuredRtt, setMeasuredRtt] = React.useState(0);
   const [streamDims, setStreamDims] = React.useState<{ w: number; h: number }>({ w: 9, h: 19 });
+  const [rtcRotateDir, setRtcRotateDir] = React.useState<0 | 1>(0);
+  const rtcHandleRef = React.useRef<WebRTCEngineHandle | null>(null);
 
   // Hideable right-side workbench drawer (Traffic Proxy | Apps & APK | Specs)
   const [showSidePanel, setShowSidePanel] = React.useState<boolean>(() => {
@@ -744,10 +943,12 @@ export function DeviceTab({
     return () => window.removeEventListener("keydown", onKey);
   }, [takeControl]);
 
-  // Attach native non-passive wheel listener on the phone viewport so trackpad/mouse-wheel scrolls the Android screen smoothly!
+  const useWebRTC = streamEngine === "webrtc" && Boolean(selectedCloud?.id);
+
+  // Attach native non-passive wheel listener ONLY in Canvas/ADB mode (WebRTC handles native mouse-wheel scrolling itself!).
   React.useEffect(() => {
     const el = stageRef.current;
-    if (!el || !activeSerial) return;
+    if (!el || !activeSerial || useWebRTC) return;
 
     function onWheel(e: WheelEvent) {
       if (!takeControl) return;
@@ -799,7 +1000,7 @@ export function DeviceTab({
         wheelAccumRef.current.timer = null;
       }
     };
-  }, [activeSerial, takeControl, deviceInfo, pushAction]);
+  }, [activeSerial, takeControl, deviceInfo, pushAction, useWebRTC]);
 
   // ---- Actions ----
   async function handleConnect() {
@@ -813,7 +1014,7 @@ export function DeviceTab({
       });
       if (!res.ok) throw new Error(res.error || "Connect failed");
       setActiveSerial(res.serial);
-      setStreamEngine("h264");
+      setStreamEngine(selectedCloud?.id ? "webrtc" : "h264");
       setStreamActive(true);
       setStreamErrorMsg("");
       setStreamNonce((n) => n + 1);
@@ -1101,11 +1302,49 @@ export function DeviceTab({
     label: string,
     keycode?: string,
   ) {
-    if (!activeSerial) return;
+    if (!activeSerial && !rtcHandleRef.current) return;
     if (!takeControl) {
       toast.info("Click 'Take Control' first");
       return;
     }
+    // Fast native WebRTC DataChannel path (<25ms) when ArmcloudEngine is connected
+    const rtc = rtcHandleRef.current;
+    if (rtc && useWebRTC) {
+      if (action === "key") {
+        if (keycode === "back") {
+          rtc.sendCommand("back");
+          pushAction("operator", label);
+          return;
+        }
+        if (keycode === "home") {
+          rtc.sendCommand("home");
+          pushAction("operator", label);
+          return;
+        }
+        if (keycode === "recents") {
+          rtc.sendCommand("menu");
+          pushAction("operator", label);
+          return;
+        }
+        if (keycode === "volup") {
+          rtc.increaseVolume();
+          pushAction("operator", label);
+          return;
+        }
+        if (keycode === "voldown") {
+          rtc.decreaseVolume();
+          pushAction("operator", label);
+          return;
+        }
+      } else if (action === "rotate") {
+        const next: 0 | 1 = rtcRotateDir === 0 ? 1 : 0;
+        rtc.setPhoneRotation(next);
+        setRtcRotateDir(next);
+        pushAction("operator", label);
+        return;
+      }
+    }
+    if (!activeSerial) return;
     try {
       await api.mobile.input({ serial: activeSerial, action, keycode });
       pushAction("operator", label);
@@ -1124,6 +1363,11 @@ export function DeviceTab({
     },
     [pushAction],
   );
+
+  const handleWebRTCTelemetry = React.useCallback((fps: number, rtt: number) => {
+    setMeasuredFps(fps);
+    setMeasuredRtt(rtt);
+  }, []);
 
   const handleFatalStreamError = React.useCallback((reason: string) => {
     setStreamErrorMsg(reason);
@@ -1303,19 +1547,25 @@ export function DeviceTab({
                 </span>
                 {activeSerial && streamActive && (
                   <span className="rounded border border-border bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
-                    {streamEngine === "h264"
+                    {useWebRTC
                       ? measuredFps > 0
-                        ? `H.264 · ${measuredFps} fps`
-                        : "H.264"
-                      : measuredFps > 0
-                        ? `Canvas · ${measuredFps} fps`
-                        : "Canvas"}
+                        ? `WebRTC · ${measuredFps} fps${measuredRtt > 0 ? ` · ${measuredRtt}ms` : ""}`
+                        : "WebRTC"
+                      : streamEngine === "h264"
+                        ? measuredFps > 0
+                          ? `H.264 · ${measuredFps} fps`
+                          : "H.264"
+                        : measuredFps > 0
+                          ? `Canvas · ${measuredFps} fps`
+                          : "Canvas"}
                   </span>
                 )}
               </div>
               {takeControl && activeSerial && (
                 <p className="mt-0.5 font-mono text-[10px] text-amber-400">
-                  Scroll wheel · drag · long-press · type or Cmd+V directly on screen
+                  {useWebRTC
+                    ? "Native WebRTC active — scroll wheel, drag, long-press, keyboard & clipboard live"
+                    : "Scroll wheel · drag · long-press · type or Cmd+V directly on screen"}
                 </p>
               )}
             </div>
@@ -1327,12 +1577,14 @@ export function DeviceTab({
                   variant="ghost"
                   className="h-7 px-2 font-mono text-[10px]"
                   onClick={() => {
-                    setStreamEngine((m) => (m === "h264" ? "mjpeg" : "h264"));
+                    setStreamEngine((m) =>
+                      m === "webrtc" ? "mjpeg" : selectedCloud?.id ? "webrtc" : m === "h264" ? "mjpeg" : "h264",
+                    );
                     setStreamErrorMsg("");
                     setStreamNonce((n) => n + 1);
                   }}
                 >
-                  {streamEngine === "h264" ? "Canvas" : "H.264"}
+                  {useWebRTC ? "Canvas" : selectedCloud?.id ? "WebRTC" : streamEngine === "h264" ? "Canvas" : "H.264"}
                 </Button>
                 <Button
                   size="sm"
@@ -1360,32 +1612,50 @@ export function DeviceTab({
             >
               <div
                 ref={stageRef}
-                tabIndex={activeSerial ? 0 : -1}
-                onKeyDown={handleStageKeyDown}
-                onPaste={handleStagePaste}
-                onPointerDown={handlePointerDown}
-                onPointerMove={handlePointerMove}
-                onPointerUp={handlePointerUp}
-                onPointerLeave={() => {
-                  setHoverCoord(null);
-                  setDragVector(null);
-                }}
+                tabIndex={activeSerial && !useWebRTC ? 0 : -1}
+                onKeyDown={useWebRTC ? undefined : handleStageKeyDown}
+                onPaste={useWebRTC ? undefined : handleStagePaste}
+                onPointerDown={useWebRTC ? undefined : handlePointerDown}
+                onPointerMove={useWebRTC ? undefined : handlePointerMove}
+                onPointerUp={useWebRTC ? undefined : handlePointerUp}
+                onPointerLeave={
+                  useWebRTC
+                    ? undefined
+                    : () => {
+                        setHoverCoord(null);
+                        setDragVector(null);
+                      }
+                }
                 style={{ aspectRatio: `${aspectW} / ${aspectH}` }}
                 className={`relative w-full max-h-[68vh] select-none overflow-hidden rounded-[20px] bg-black outline-none ${
-                  takeControl && activeSerial ? "cursor-crosshair" : "cursor-default"
+                  takeControl && activeSerial && !useWebRTC ? "cursor-crosshair" : "cursor-default"
                 }`}
               >
                 {activeSerial && streamActive && !streamErrorMsg ? (
-                  <LiveDeviceCanvas
-                    serial={activeSerial}
-                    engine={streamEngine}
-                    active={streamActive}
-                    streamNonce={streamNonce}
-                    onFallbackToMjpeg={handleH264Fallback}
-                    onFps={setMeasuredFps}
-                    onDimensions={(w, h) => setStreamDims({ w, h })}
-                    onFatalError={handleFatalStreamError}
-                  />
+                  useWebRTC && selectedCloud?.id ? (
+                    <VSPhoneWebRTCPlayer
+                      padCode={selectedCloud.pad_code || selectedCloud.id}
+                      active={streamActive}
+                      streamNonce={streamNonce}
+                      takeControl={takeControl}
+                      engineHandleRef={rtcHandleRef}
+                      onFallback={handleH264Fallback}
+                      onTelemetry={handleWebRTCTelemetry}
+                      onDimensions={(w, h) => setStreamDims({ w, h })}
+                      onPromptControl={() => toast.info("Click 'Take Control' to scroll, tap, drag, and type directly")}
+                    />
+                  ) : (
+                    <LiveDeviceCanvas
+                      serial={activeSerial}
+                      engine={streamEngine === "h264" ? "h264" : "mjpeg"}
+                      active={streamActive}
+                      streamNonce={streamNonce}
+                      onFallbackToMjpeg={handleH264Fallback}
+                      onFps={setMeasuredFps}
+                      onDimensions={(w, h) => setStreamDims({ w, h })}
+                      onFatalError={handleFatalStreamError}
+                    />
+                  )
                 ) : (
                   <div className="flex h-full w-full flex-col items-center justify-center gap-3 p-6 text-center text-muted-foreground">
                     <SmartphoneIcon className="size-8 opacity-40" />
@@ -1906,7 +2176,13 @@ export function DeviceTab({
                     <div>
                       <dt className="text-[10px] text-muted-foreground">Stream Engine</dt>
                       <dd className="text-foreground">
-                        {activeSerial ? (streamEngine === "h264" ? "H.264 AVCC WebCodecs" : "Canvas MJPEG") : "Idle (0 B/s)"}
+                        {activeSerial
+                          ? useWebRTC
+                            ? "WebRTC (armcloud-rtc)"
+                            : streamEngine === "h264"
+                              ? "H.264 AVCC WebCodecs"
+                              : "Canvas MJPEG"
+                          : "Idle (0 B/s)"}
                       </dd>
                     </div>
                   </dl>

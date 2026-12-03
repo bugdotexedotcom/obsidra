@@ -1667,6 +1667,11 @@ export const api = {
       }>("/mobile/devices"),
     syncFleet: () =>
       post<{ ok: boolean; synced_count: number; total_cloud_devices: number }>("/mobile/cloud/vsphone/sync"),
+    rtcToken: (padCode: string) =>
+      post<{ ok: boolean; pad_code: string; token: string; user_id: string; base_url: string }>(
+        "/mobile/cloud/rtc-token",
+        { pad_code: padCode },
+      ),
     ensure: (body: {
       task_id: string;
       device_id?: string;

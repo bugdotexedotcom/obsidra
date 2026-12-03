@@ -26,6 +26,7 @@ func (s *Server) registerMobileCloudRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/list", s.mobileVSPhoneList)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/sync", s.mobileVSPhoneSync)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/refresh", s.mobileVSPhoneRefresh)
+	mux.HandleFunc("POST /api/mobile/cloud/rtc-token", s.mobileCloudRTCToken)
 	s.registerMobileStreamRoutes(mux)
 }
 
@@ -290,6 +291,25 @@ func (s *Server) mobileCloudBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	res := s.bootstrapMobileMITMAndFrida(r.Context(), strings.TrimSpace(req.Serial), abi, wantCA, wantFrida, revPort)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "serial": strings.TrimSpace(req.Serial), "bootstrap": res})
+}
+
+func (s *Server) mobileCloudRTCToken(w http.ResponseWriter, r *http.Request) {
+	var body map[string]any
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&body); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	code, out, err := s.forwardDeviceAgentJSON(r.Context(), http.MethodPost, "/cloud/rtc-token", body, 30*time.Second)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	if _, uid := s.vsphoneConfig(); uid != "" && out != nil {
+		if cur, _ := out["user_id"].(string); cur == "" || cur == "obsidra-operator" {
+			out["user_id"] = uid
+		}
+	}
+	writeJSON(w, code, out)
 }
 
 func (s *Server) mobileVSPhoneSync(w http.ResponseWriter, r *http.Request) {

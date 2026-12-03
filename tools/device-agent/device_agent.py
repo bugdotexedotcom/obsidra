@@ -695,6 +695,35 @@ class Provisioner:
         self._save_cloud_devices()
         self.log("auto-refreshed VSPhone 24h SSH+ADB credentials for %s (port=%d exp=%s)" % (pad_code, local_port, expire_at))
 
+    def get_cloud_rtc_token(self, req):
+        """Mint a short-lived single-pad WebRTC SDK token via permanent AK/SK `vs api sts-token-by-pad-code`."""
+        pad_code = (req.get("pad_code") or req.get("id") or req.get("device_id") or "").strip()
+        if not pad_code:
+            raise ValueError("pad_code is required")
+        with self.lock:
+            dev = self.cloud_devices.get(pad_code)
+            if dev and dev.get("pad_code"):
+                pad_code = dev["pad_code"]
+            user_id = (self.vsphone_account.get("user_id") or "").strip()
+        if not self.vs_cli:
+            raise RuntimeError("official vs CLI is not installed on host; cannot mint WebRTC token")
+        res = self._vs_cli_json(["api", "sts-token-by-pad-code", "--params", json.dumps({"padCode": pad_code})], timeout=25)
+        if not isinstance(res, dict) or res.get("status") != "succeeded":
+            raise RuntimeError("vs api sts-token-by-pad-code failed for %s" % pad_code)
+        data = res.get("data")
+        if isinstance(data, list) and data:
+            data = data[0]
+        token = (data.get("token") if isinstance(data, dict) else (data if isinstance(data, str) else "")) or ""
+        if not token:
+            raise RuntimeError("vs api sts-token-by-pad-code returned empty token for %s" % pad_code)
+        return {
+            "ok": True,
+            "pad_code": pad_code,
+            "token": token,
+            "user_id": user_id or "obsidra-operator",
+            "base_url": "https://openapi-hk.armcloud.net",
+        }
+
     def sync_vsphone_fleet(self, req):
         token = (req.get("token") or "").strip()
         user_id = str(req.get("user_id") or "").strip()
@@ -1708,6 +1737,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, PROVISIONER.remove_cloud_device(req))
             if self.path == "/cloud/vsphone/sync":
                 return self._send(200, PROVISIONER.sync_vsphone_fleet(req))
+            if self.path == "/cloud/rtc-token":
+                return self._send(200, PROVISIONER.get_cloud_rtc_token(req))
             if self.path == "/cloud/lease/release":
                 return self._send(200, PROVISIONER.release_leases_by_task(req))
             return self._send(404, {"ok": False, "error": "not found"})
