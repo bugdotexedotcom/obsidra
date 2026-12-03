@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -49,7 +50,7 @@ VALUES($1, 'idor', 'high', 'noise', 'worker', 'false_positive')`, task.ID); err 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != recorded {
+	if !reflect.DeepEqual(got, recorded) {
 		t.Fatalf("stored review = %+v, want %+v", got, recorded)
 	}
 	// Re-recording replaces instead of duplicating.

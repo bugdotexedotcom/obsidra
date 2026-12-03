@@ -2712,3 +2712,43 @@ CREATE INDEX IF NOT EXISTS idx_seeded_principals_task ON seeded_principals(task_
 ALTER TABLE hypotheses ADD COLUMN IF NOT EXISTS close_reason  TEXT NOT NULL DEFAULT '';
 ALTER TABLE hypotheses ADD COLUMN IF NOT EXISTS new_evidence  TEXT NOT NULL DEFAULT '';
 ALTER TABLE hypotheses ADD COLUMN IF NOT EXISTS reopen_reason TEXT NOT NULL DEFAULT '';
+
+-- =====================================================================
+-- R. Factory Telemetry, Evidence-Gated Expiring Memory & Cold Reviews (v46)
+-- =====================================================================
+ALTER TABLE task_reviews ADD COLUMN IF NOT EXISTS factory_metrics JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+-- Single-line target learnings admitted strictly with recorded traffic evidence
+-- and an explicit machine-checkable death condition so stale/contradicted memory expires.
+CREATE TABLE IF NOT EXISTS target_learnings (
+    id                     BIGSERIAL PRIMARY KEY,
+    task_id                BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    host                   TEXT NOT NULL,
+    kind                   TEXT NOT NULL CHECK (kind IN ('fact','setup_recipe','tried_dead_end','proven_primitive')),
+    line                   TEXT NOT NULL,
+    evidence_exchange_id   TEXT NOT NULL,
+    control_exchange_id    TEXT NOT NULL DEFAULT '',
+    death_condition        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status                 TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','expired')),
+    expired_reason         TEXT NOT NULL DEFAULT '',
+    expired_by_exchange_id TEXT NOT NULL DEFAULT '',
+    created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expired_at             TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_target_learnings_active ON target_learnings(task_id, host, status, id DESC);
+
+-- Independent cold-reader verdicts (cold_triager, cold_owner, clean_replay) with
+-- zero write access to the finding report body so reviewers never rewrite reports.
+CREATE TABLE IF NOT EXISTS finding_cold_reviews (
+    id           BIGSERIAL PRIMARY KEY,
+    finding_id   BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    role         TEXT NOT NULL CHECK (role IN ('cold_triager','cold_owner','clean_replay')),
+    verdict      TEXT NOT NULL,
+    confidence   TEXT NOT NULL DEFAULT 'medium',
+    duplicate_of BIGINT,
+    summary      TEXT NOT NULL DEFAULT '',
+    details      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    model        TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_cold_reviews_finding ON finding_cold_reviews(finding_id, role, id DESC);

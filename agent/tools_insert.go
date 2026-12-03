@@ -480,9 +480,10 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	if !t.coverageDisabled {
 		tools = append(tools, t.recordCoverage())
 	}
-	// OOB collaboration and cross-task memory are appended only when wired: a tool that
-	// cannot reach its service is worse than no tool.
-	return append(append(tools, t.huntMemoryTools()...), t.oobTools()...)
+	// OOB collaboration, cross-task memory, and evidence-gated expiring learnings are appended only when wired.
+	tools = append(tools, t.huntMemoryTools()...)
+	tools = append(tools, t.targetLearningTools()...)
+	return append(tools, t.oobTools()...)
 }
 
 // MainAgentTools returns the human-interface tool set.

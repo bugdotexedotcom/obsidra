@@ -25,7 +25,8 @@ import (
 // database (a new column, constraint, index or trigger, or a data backfill) and bump
 // schemaVersion. Even a new CREATE TABLE IF NOT EXISTS needs a bump: a database created
 // before it must run the script once more to get the table.
-const schemaVersion = 45 // 45: hypotheses close/reopen lifecycle columns (close_reason, new_evidence, reopen_reason)
+const schemaVersion = 46 // 46: factory_metrics on task_reviews + evidence-gated target_learnings + finding_cold_reviews
+// 45: hypotheses close/reopen lifecycle columns (close_reason, new_evidence, reopen_reason)
 // 44: capability_gates + seeded_principals (generic authz provenance)
 // 41: canonical_routes, canonical_inputs, test_principals, observed_objects, auth_matrix_cells, hypotheses
 

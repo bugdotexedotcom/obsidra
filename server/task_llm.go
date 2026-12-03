@@ -599,6 +599,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	wk.SetVisionAnalyzer(visionAnalyze)
 	wk.SetOOB(s.oobCollaborator())   // oob_create/oob_hits: prove a blind class by the target calling back
 	wk.SetHuntMemory(s.huntMemory()) // hunt_memory: what earlier tasks learned about these hosts
+	if s.m != nil && s.m.pg != nil {
+		wk.SetTargetLearningStore(s.m.pg, s.verifyTrafficExchange)
+	}
 	wk.SetFindingRecorder(s.evidenceStore())
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
 	wk.SetNonStreaming(workerRuntime.nonStreaming) // follow the streaming switch of the task's currently active profile (read every round)
@@ -629,6 +632,9 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	// resolved through the task LLM chain) generates the body in a single Complete call.
 	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
 	pl.SetHuntMemory(s.huntMemory()) // recall what earlier tasks learned before generating directions
+	if s.m != nil && s.m.pg != nil {
+		pl.SetTargetLearningStore(s.m.pg, s.verifyTrafficExchange)
+	}
 	s.wireTaskLessons(t, wk, pl)     // RSI lessons: shadow log or code-owned prompt block
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetVisionAnalyzer(visionAnalyze)

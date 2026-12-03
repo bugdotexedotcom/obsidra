@@ -46,6 +46,8 @@ type Planner struct {
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
 	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
 	huntMemory        HuntMemoryStore                        // cross-task memory; nil = hunt_memory tool not offered
+	learningStore     TargetLearningStore                    // evidence-gated expiring memory; nil = learning tools not offered
+	exchangeVerifier  ExchangeVerifier                       // verifies traffic_id exists before admitting a learning
 	oob               OOBCollaborator                        // out-of-band collaborator; nil = oob tools not offered
 	lessonsBlock      string                                 // code-owned RSI lesson block; empty = off
 
@@ -69,6 +71,12 @@ func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
 // SetHuntMemory wires cross-task memory into the planner, so directions are generated with
 // knowledge of what already worked or was exhausted on these hosts.
 func (p *Planner) SetHuntMemory(m HuntMemoryStore) { p.huntMemory = m }
+
+// SetTargetLearningStore wires evidence-gated expiring memory into the planner.
+func (p *Planner) SetTargetLearningStore(store TargetLearningStore, verify ExchangeVerifier) {
+	p.learningStore = store
+	p.exchangeVerifier = verify
+}
 
 // SetOOB wires the out-of-band collaborator. The planner can file findings too, and a blind
 // class is quarantined without a recorded callback, so it needs the same proof tools the
@@ -453,6 +461,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	p.compactor.OnPlannerRound(ctx, ts)
 	tsx := NewToolSet(ts, "planner")
 	tsx.SetHuntMemory(p.huntMemory)
+	tsx.SetTargetLearningStore(p.learningStore, p.exchangeVerifier)
 	tsx.SetOOB(p.oob)
 	tsx.SetFindingRecorder(p.findingRecorder)
 	if as != nil {
@@ -474,6 +483,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: expID})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
+	tools = WrapSinglePageOutputBudget(tools, "", DefaultSinglePageToolBytes)
 	// The key situation (recently finished intents + the prefetched full graph) now goes into [this round's user input] (see input below), leaving only the static planning body in system.
 	// Moving it out keeps system stable every round, which helps caching; the cost is that if a single round grows long the situation may get
 	// compacted away (planner rounds are usually short, so the risk is low). situational is concatenated into input below.

@@ -40,10 +40,11 @@ func (s *Server) startTrafficDiscoveryLoop(ctx context.Context) {
 			identities := s.captureCreatedIdentities(ctx, last, 1000)
 			gates, principals := s.extractCapabilityGatesAndPrincipals(ctx, last)
 			authP, obsObjs, cells := s.extractAuthMatrixArtifacts(ctx, last)
+			expiredLearnings := s.expireContradictedTargetLearnings(ctx, last)
 			jsAnalyzed, jsPromoted := s.autoAnalyzeCapturedJS(ctx, 25)
-			if identities > 0 || gates > 0 || principals > 0 || authP > 0 || obsObjs > 0 || cells > 0 {
-				log.Printf("[discovery] provenance: %d identity row(s), %d gate(s), %d seeded principal(s), %d auth principal(s), %d observed object(s), %d auth matrix cell(s)",
-					identities, gates, principals, authP, obsObjs, cells)
+			if identities > 0 || gates > 0 || principals > 0 || authP > 0 || obsObjs > 0 || cells > 0 || expiredLearnings > 0 {
+				log.Printf("[discovery] provenance: %d identity row(s), %d gate(s), %d seeded principal(s), %d auth principal(s), %d observed object(s), %d auth matrix cell(s), %d expired learning(s)",
+					identities, gates, principals, authP, obsObjs, cells, expiredLearnings)
 			}
 			if promoted > 0 || skipped > 0 || hints > 0 || jsAnalyzed > 0 || jsPromoted > 0 {
 				log.Printf("[discovery] surface: %d endpoint(s) upserted, %d outside scope, %d schema-oracle hint(s), %d JS bundle(s) auto-analyzed (%d route(s) promoted)",
@@ -496,4 +497,51 @@ func (s *Server) autoAnalyzeCapturedJS(ctx context.Context, perTaskLimit int) (a
 		promoted += p
 	}
 	return analyzed, promoted
+}
+
+// verifyTrafficExchange confirms that an exchange ID exists in the recording store
+// before code admits a target learning citing it.
+func (s *Server) verifyTrafficExchange(ctx context.Context, exchangeID string) bool {
+	if s == nil || s.m == nil || s.m.Traffic() == nil {
+		return false
+	}
+	return s.m.Traffic().HasExchange(ctx, exchangeID)
+}
+
+// expireContradictedTargetLearnings evaluates newly captured HTTP exchanges
+// against active target_learnings death conditions so contradicted facts and
+// failing setup recipes expire automatically.
+func (s *Server) expireContradictedTargetLearnings(ctx context.Context, since time.Time) int {
+	if s == nil || s.m == nil || s.m.pg == nil || s.m.Traffic() == nil {
+		return 0
+	}
+	scopes := s.trafficDiscoveryScopes(ctx)
+	if len(scopes) == 0 {
+		return 0
+	}
+	sigs, err := s.m.Traffic().RecentExchangeSignals(ctx, since, 500)
+	if err != nil || len(sigs) == 0 {
+		return 0
+	}
+	obs := make([]db.ObservedExchangeSignal, 0, len(sigs))
+	for _, sig := range sigs {
+		obs = append(obs, db.ObservedExchangeSignal{
+			ExchangeID:  sig.ExchangeID,
+			Host:        sig.Host,
+			Method:      sig.Method,
+			Path:        sig.Path,
+			StatusCode:  sig.StatusCode,
+			BodySnippet: sig.BodySnippet,
+		})
+	}
+	totalExpired := 0
+	for taskID := range scopes {
+		if ctx.Err() != nil {
+			break
+		}
+		if n, eerr := s.m.pg.ExpireTargetLearningsAgainst(ctx, taskID, obs); eerr == nil {
+			totalExpired += n
+		}
+	}
+	return totalExpired
 }

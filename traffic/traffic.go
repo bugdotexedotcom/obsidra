@@ -209,6 +209,7 @@ type Traffic struct {
 	// program policies. Keyed by lower-case domain suffix (exact or *.domain).
 	hostPolicyMu sync.RWMutex
 	hostPolicies map[string]HostTrafficPolicy
+	wafBreaker   *WAFBreaker
 }
 
 // HostTrafficPolicy holds deterministic wire-level policy rules for a target host or
@@ -247,7 +248,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{})}
+	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), wafBreaker: newWAFBreaker()}
 	t.hostRPS = envFloat("OBSIDRA_HOST_RATE_RPS", 0)
 	t.hostBurst = envFloat("OBSIDRA_HOST_RATE_BURST", 10)
 	if t.hostBurst < 1 {
@@ -833,10 +834,24 @@ func (t *Traffic) applyHostPolicyHeaders(host string, req *http.Request) {
 	}
 }
 
-// waitHost blocks until this target host has a token (no-op when pacing is disabled).
+// waitHost blocks until any adaptive WAF circuit-breaker cooldown clears AND
+// this target host has a rate-limit token.
 func (t *Traffic) waitHost(host string) {
 	if host == "" {
 		return
+	}
+	// Always honor adaptive WAF backoff even when static RPS pacing is disabled.
+	if t.wafBreaker != nil {
+		for {
+			rem := t.wafBreaker.CooldownRemaining(host)
+			if rem <= 0 {
+				break
+			}
+			if rem > 2*time.Second {
+				rem = 2 * time.Second
+			}
+			time.Sleep(rem)
+		}
 	}
 	rps := t.hostRPS
 	burst := t.hostBurst
@@ -941,9 +956,15 @@ func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
 	}
-	if f.Response.StatusCode == 403 || f.Response.StatusCode == 429 {
-		if f.Request.URL != nil {
-			s.t.penalizeHost(f.Request.URL.Hostname())
+	if f.Request.URL != nil {
+		host := f.Request.URL.Hostname()
+		if s.t.wafBreaker != nil {
+			if delay := s.t.wafBreaker.ObserveResponse(host, f.Response.StatusCode, f.Response.Header); delay > 0 {
+				log.Printf("[waf-breaker] %s HTTP %d -> adaptive cooldown %s", host, f.Response.StatusCode, delay.Round(time.Millisecond))
+			}
+		}
+		if f.Response.StatusCode == 403 || f.Response.StatusCode == 429 {
+			s.t.penalizeHost(host)
 		}
 	}
 	s.t.record(f)

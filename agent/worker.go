@@ -81,8 +81,10 @@ type Worker struct {
 	// the server so a blind class can be proven by the target calling back.
 	oob OOBCollaborator
 	// huntMemory is cross-task memory (nil = the hunt_memory tool is not offered).
-	huntMemory   HuntMemoryStore
-	lessonsBlock string // code-owned RSI lesson block; empty = off
+	huntMemory       HuntMemoryStore
+	learningStore    TargetLearningStore
+	exchangeVerifier ExchangeVerifier
+	lessonsBlock     string // code-owned RSI lesson block; empty = off
 	// injectConstraints resolves whether this task's operation constraints get
 	// injected into the worker system prompt. Read per run so the settings toggle
 	// takes effect without rebuilding the agent. nil = inject (default).
@@ -215,6 +217,12 @@ func (w *Worker) SetOOB(c OOBCollaborator) { w.oob = c }
 // SetHuntMemory wires cross-task memory so the worker can recall what earlier tasks
 // learned about the hosts it is about to touch. nil keeps the tool out of the list.
 func (w *Worker) SetHuntMemory(m HuntMemoryStore) { w.huntMemory = m }
+
+// SetTargetLearningStore wires evidence-gated expiring memory into the worker.
+func (w *Worker) SetTargetLearningStore(store TargetLearningStore, verify ExchangeVerifier) {
+	w.learningStore = store
+	w.exchangeVerifier = verify
+}
 
 // SetEgressProxies installs this task's own egress pool; empty defers to the
 // instance-wide pool.
@@ -494,6 +502,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetVisionAnalyzer(w.visionAnalyze) // analyze_image, only when a vision profile is wired
 	tsx.SetOOB(w.oob)                      // oob_create/oob_hits, only when a collaborator is wired
 	tsx.SetHuntMemory(w.huntMemory)        // hunt_memory recall, only when memory is wired
+	tsx.SetTargetLearningStore(w.learningStore, w.exchangeVerifier)
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
@@ -508,14 +517,11 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 
-	// The intent is the worker's [only duty, an invariant across the whole run] → put it into the system prompt together with the startup instruction and the
-	// raw data of the target assets the intent anchors on: system is reassembled on every run and never compacted away, so
-	// the intent is always present in a long run and a resumed run does not depend on the transcript history keeping that first message. The cost is system
-	// carrying per-intent volatile data and losing cross-intent cache reuse; that is a deliberate trade-off (losing the intent is far worse than saving tokens).
-	// Diverging from the planner's "situation block in the user turn" is intentional: the planner is the one that produces intents and has no single mandate,
-	// while the worker does. Only the [global overview] stays in the launch user message - it can degrade and tolerate staleness, so compacting it is harmless.
 	// This intent's dedicated working directory <workDir>/tasks/<taskID>/i<intentID>, created by the engine beforehand.
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	// Harness steps×context diet: enforce single-page tool outputs with byte-exact
+	// spill-to-disk pointers and collapse consecutive unchanged poll responses.
+	tools = WrapSinglePageOutputBudget(tools, filepath.Join(runDir, ".tool-spill"), DefaultSinglePageToolBytes)
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})

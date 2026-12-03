@@ -44,4 +44,21 @@ func (s *Server) taskReview(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, review)
 }
 
+// GET /api/tasks/{id}/factory-metrics — live deterministic step allocation,
+// token re-read economics (steps × context), blocked recall gaps, and top
+// context-bloat tools for any running or completed task.
+func (s *Server) taskFactoryMetrics(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, 400, "invalid task id")
+		return
+	}
+	review, err := s.m.pg.BuildTaskReview(r.Context(), id)
+	if err != nil {
+		writeErr(w, 404, err.Error())
+		return
+	}
+	writeJSON(w, 200, review)
+}
+
 var _ = db.TaskReview{}

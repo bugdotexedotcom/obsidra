@@ -82,6 +82,9 @@ type ToolSet struct {
 	oob OOBCollaborator
 	// huntMemory is cross-task memory; nil = the hunt_memory tool is not offered.
 	huntMemory HuntMemoryStore
+	// learningStore is evidence-gated expiring target memory; nil = learning tools not offered.
+	learningStore    TargetLearningStore
+	exchangeVerifier ExchangeVerifier
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
@@ -2952,7 +2955,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	if !t.coverageDisabled {
 		tools = append(tools, t.recordCoverage())
 	}
-	// Cross-task memory and out-of-band proof: what earlier tasks learned about these
-	// hosts, and the collaborator that proves a blind class the planner files itself.
-	return append(append(tools, t.huntMemoryTools()...), t.oobTools()...)
+	// Cross-task memory, evidence-gated expiring learnings, and out-of-band proof.
+	tools = append(tools, t.huntMemoryTools()...)
+	tools = append(tools, t.targetLearningTools()...)
+	return append(tools, t.oobTools()...)
 }
