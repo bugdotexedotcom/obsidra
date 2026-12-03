@@ -1,6 +1,7 @@
 package server
 
 import (
+	"archive/zip"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -8,7 +9,9 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -30,6 +33,7 @@ type mobileDeviceRequest struct {
 	APK     string `json:"apk,omitempty"`
 	Package string `json:"package,omitempty"`
 	AVD     string `json:"avd,omitempty"`
+	Proxy   string `json:"proxy,omitempty"`
 }
 
 type mobileDeviceResponse struct {
@@ -68,28 +72,77 @@ func (s *Server) ensureMobileDevice(ctx context.Context, appRef, taskID string) 
 		return nil, fmt.Errorf("no mobile target to provision")
 	}
 	var req mobileDeviceRequest
+	var localArtifact string
 	lower := strings.ToLower(ref)
 	switch {
 	case strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://"):
-		if !strings.HasSuffix(strings.TrimSuffix(lower, "/"), ".apk") {
-			return nil, fmt.Errorf("only .apk URLs can be provisioned automatically, got %q", ref)
+		cleanURL := strings.TrimSuffix(lower, "/")
+		if !strings.HasSuffix(cleanURL, ".apk") && !strings.HasSuffix(cleanURL, ".xapk") && !strings.HasSuffix(cleanURL, ".apks") {
+			return nil, fmt.Errorf("only .apk/.xapk/.apks URLs can be provisioned automatically, got %q", ref)
 		}
 		rel, err := s.downloadProvisionalAPK(ctx, ref, taskID)
 		if err != nil {
 			return nil, fmt.Errorf("downloading the APK for provisioning: %w", err)
 		}
 		req.APK = rel
-	case strings.HasSuffix(lower, ".apk"):
+		if s.m != nil && s.m.DataDir() != "" {
+			localArtifact = filepath.Join(s.m.DataDir(), filepath.FromSlash(rel))
+		}
+	case strings.HasSuffix(lower, ".apk") || strings.HasSuffix(lower, ".xapk") || strings.HasSuffix(lower, ".apks"):
 		req.APK = s.dataRelativePath(ref)
+		if filepath.IsAbs(ref) {
+			localArtifact = ref
+		} else if s.m != nil && s.m.DataDir() != "" {
+			localArtifact = filepath.Join(s.m.DataDir(), ref)
+		}
 	default:
 		req.Package = ref
 	}
+	// Wire the emulator's global HTTP proxy to Obsidra's recording proxy when capture is enabled.
+	if s.m != nil && s.m.TrafficEnabled() {
+		req.Proxy = "10.0.2.2:8788"
+	}
+
+	out, statusCode, raw, err := callDeviceAgentEnsure(ctx, base, token, req)
+	if err != nil {
+		return nil, err
+	}
+	// Portable fallback: when the host device_agent uses a different --data-root
+	// (e.g. outside macOS Desktop TCC), boot the emulator via /ensure without req.APK
+	// and install the container-local .apk/.xapk/.apks directly over ADB_SERVER_SOCKET.
+	if (statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "") &&
+		req.APK != "" && localArtifact != "" &&
+		strings.Contains(strings.ToLower(out.Error+string(raw)), "not found under data root") {
+		bootReq := req
+		bootReq.APK = ""
+		out, statusCode, raw, err = callDeviceAgentEnsure(ctx, base, token, bootReq)
+		if err != nil {
+			return nil, err
+		}
+		if statusCode == http.StatusOK && out.OK && strings.TrimSpace(out.Serial) != "" {
+			if ierr := installMobileArtifactViaADB(ctx, out.Serial, localArtifact); ierr != nil {
+				return nil, fmt.Errorf("container adb install failed on %s: %w", out.Serial, ierr)
+			}
+			return &provisionedMobileDevice{Serial: out.Serial, Package: out.Package}, nil
+		}
+	}
+	if statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "" {
+		msg := strings.TrimSpace(out.Error)
+		if msg == "" {
+			msg = strings.TrimSpace(string(raw))
+		}
+		return nil, fmt.Errorf("device agent refused provisioning (HTTP %d): %s", statusCode, msg)
+	}
+	return &provisionedMobileDevice{Serial: out.Serial, Package: out.Package}, nil
+}
+
+func callDeviceAgentEnsure(ctx context.Context, base, token string, req mobileDeviceRequest) (mobileDeviceResponse, int, []byte, error) {
 	body, _ := json.Marshal(req)
 	pctx, cancel := context.WithTimeout(ctx, mobileProvisionTimeout)
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(pctx, http.MethodPost, base+"/ensure", bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return mobileDeviceResponse{}, 0, nil, err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	if token != "" {
@@ -98,22 +151,94 @@ func (s *Server) ensureMobileDevice(ctx context.Context, appRef, taskID string) 
 	client := &http.Client{Timeout: mobileProvisionTimeout}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return nil, fmt.Errorf("host device agent unreachable at %s: %w", base, err)
+		return mobileDeviceResponse{}, 0, nil, fmt.Errorf("host device agent unreachable at %s: %w", base, err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var out mobileDeviceResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("device agent returned unreadable response (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		return mobileDeviceResponse{}, resp.StatusCode, raw, fmt.Errorf("device agent returned unreadable response (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
-	if resp.StatusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "" {
-		msg := strings.TrimSpace(out.Error)
-		if msg == "" {
-			msg = strings.TrimSpace(string(raw))
+	return out, resp.StatusCode, raw, nil
+}
+
+// installMobileArtifactViaADB installs a single .apk or split .xapk/.apks bundle
+// directly from inside the container over ADB_SERVER_SOCKET.
+func installMobileArtifactViaADB(ctx context.Context, serial, artifactPath string) error {
+	adbBin, err := exec.LookPath("adb")
+	if err != nil {
+		return fmt.Errorf("adb binary not found: %w", err)
+	}
+	low := strings.ToLower(artifactPath)
+	if strings.HasSuffix(low, ".xapk") || strings.HasSuffix(low, ".apks") {
+		tmpDir, err := os.MkdirTemp("", "obsidra-adb-splits-*")
+		if err != nil {
+			return err
 		}
-		return nil, fmt.Errorf("device agent refused provisioning (HTTP %d): %s", resp.StatusCode, msg)
+		defer os.RemoveAll(tmpDir)
+		zr, err := zip.OpenReader(artifactPath)
+		if err != nil {
+			return fmt.Errorf("open split bundle: %w", err)
+		}
+		var splits []string
+		for _, f := range zr.File {
+			if f.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(f.Name), ".apk") {
+				continue
+			}
+			base := filepath.Base(f.Name)
+			if base == "" || base == "." || base == ".." {
+				continue
+			}
+			dst := filepath.Join(tmpDir, base)
+			rc, oerr := f.Open()
+			if oerr != nil {
+				continue
+			}
+			outF, cerr := os.Create(dst)
+			if cerr != nil {
+				rc.Close()
+				continue
+			}
+			_, _ = io.Copy(outF, io.LimitReader(rc, 512<<20))
+			_ = outF.Close()
+			_ = rc.Close()
+			splits = append(splits, dst)
+		}
+		_ = zr.Close()
+		if len(splits) == 0 {
+			return fmt.Errorf("no .apk entries inside %s", artifactPath)
+		}
+		sort.Slice(splits, func(i, j int) bool {
+			bi := strings.EqualFold(filepath.Base(splits[i]), "base.apk")
+			bj := strings.EqualFold(filepath.Base(splits[j]), "base.apk")
+			if bi != bj {
+				return bi
+			}
+			return splits[i] < splits[j]
+		})
+		args := append([]string{"-s", serial, "install-multiple", "-r", "-t"}, splits...)
+		ic, cancel := context.WithTimeout(ctx, 4*time.Minute)
+		defer cancel()
+		out, ierr := exec.CommandContext(ic, adbBin, args...).CombinedOutput()
+		if ierr != nil && strings.Contains(string(out), "DEPRECATED_SDK_VERSION") {
+			args = append([]string{"-s", serial, "install-multiple", "-r", "-t", "--bypass-low-target-sdk-block"}, splits...)
+			out, ierr = exec.CommandContext(ic, adbBin, args...).CombinedOutput()
+		}
+		if ierr != nil || !strings.Contains(string(out), "Success") {
+			return fmt.Errorf("adb install-multiple failed: %s", strings.TrimSpace(string(out)))
+		}
+		return nil
 	}
-	return &provisionedMobileDevice{Serial: out.Serial, Package: out.Package}, nil
+	ic, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	defer cancel()
+	out, ierr := exec.CommandContext(ic, adbBin, "-s", serial, "install", "-r", "-t", artifactPath).CombinedOutput()
+	if ierr != nil && strings.Contains(string(out), "DEPRECATED_SDK_VERSION") {
+		out, ierr = exec.CommandContext(ic, adbBin, "-s", serial, "install", "-r", "-t", "--bypass-low-target-sdk-block", artifactPath).CombinedOutput()
+	}
+	if ierr != nil || !strings.Contains(string(out), "Success") {
+		return fmt.Errorf("adb install failed: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
 }
 
 // downloadProvisionalAPK fetches an APK URL into the shared data dir so the host-side
