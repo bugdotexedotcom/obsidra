@@ -8,6 +8,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -150,20 +151,22 @@ func AnalyzeArchive(archivePath string, opts Options) (*MobileReport, error) {
 }
 
 type scanAccumulator struct {
-	paths         map[string]bool
-	endpoints     map[string]bool
-	headers       map[string]bool
-	findings      map[string]StaticFinding
-	secrets       map[string]SecretFingerprint
-	deepLinks     map[string]DeepLink
-	permissions   map[string]bool
-	totalScanned  int64
-	jsTotalBytes  int
+	paths        map[string]bool
+	endpoints    map[string]bool
+	hosts        map[string]bool
+	headers      map[string]bool
+	findings     map[string]StaticFinding
+	secrets      map[string]SecretFingerprint
+	deepLinks    map[string]DeepLink
+	permissions  map[string]bool
+	totalScanned int64
+	jsTotalBytes int
 }
 
 func newScanAccumulator() *scanAccumulator {
 	return &scanAccumulator{
 		paths:       map[string]bool{},
+		hosts:       map[string]bool{},
 		endpoints:   map[string]bool{},
 		headers:     map[string]bool{},
 		findings:    map[string]StaticFinding{},
@@ -199,24 +202,179 @@ func (a *scanAccumulator) addDeepLink(dl DeepLink) {
 	}
 }
 
-func (a *scanAccumulator) addEndpoint(u string) {
-	u = strings.TrimRight(strings.TrimSpace(u), `"'.,;)>]}`)
-	if len(u) < 10 || len(u) > 300 || len(a.endpoints) >= maxAPIEndpoints {
-		return
-	}
-	low := strings.ToLower(u)
-	// Filter noisy XML namespace / W3C / Android schema / Play Store boilerplate URLs.
-	for _, skip := range []string{
-		"schemas.android.com", "www.w3.org", "xml.org", "apache.org/licenses",
-		"xmlns.com", "purl.org", "ns.adobe.com", "play.google.com/store",
-		"itunes.apple.com", "fonts.googleapis.com", "example.com", "example.org",
-		"localhost", "127.0.0.1", "0.0.0.0", "github.com/", "mozilla.org/",
-	} {
-		if strings.Contains(low, skip) {
-			return
+// knownTLDs gates host acceptance. The URL regex cannot tell where a hostname ends
+// and following minified script bytes begin, so a match like
+// "https://paylite-sit.firebaseio.cominationBeforeClo" must be shaved label by label
+// until the trailing label is a real TLD — otherwise the real backend host is
+// reported mangled and becomes unusable for scope declaration.
+var knownTLDs = map[string]bool{
+	"com": true, "net": true, "org": true, "io": true, "dev": true, "app": true,
+	"co": true, "ai": true, "me": true, "xyz": true, "info": true, "biz": true,
+	"edu": true, "gov": true, "mil": true, "tv": true, "cc": true, "sh": true,
+	"cloud": true, "site": true, "page": true, "tech": true, "online": true,
+	"sg": true, "mm": true, "jp": true, "uk": true, "us": true, "de": true,
+	"fr": true, "au": true, "ca": true, "in": true, "cn": true, "hk": true,
+	"kr": true, "th": true, "vn": true, "id": true, "my": true, "ph": true,
+	"nz": true, "za": true, "br": true, "mx": true, "es": true, "it": true,
+	"nl": true, "se": true, "no": true, "fi": true, "dk": true, "ch": true,
+	"at": true, "be": true, "ie": true, "pt": true, "pl": true, "cz": true,
+	"ru": true, "ua": true, "tr": true, "il": true, "ae": true, "sa": true,
+	"local": true, "test": true, "internal": true, "lan": true, "corp": true,
+	"example": true, "invalid": true,
+}
+
+// vendorDocHosts are library/framework documentation, issue trackers and CDN hosts.
+// They appear thousands of times in a React Native/Hermes bundle (developer.mozilla.org
+// alone was 451 matches on the CTF APK) and would otherwise bury the handful of real
+// backend hosts.
+var vendorDocHosts = []string{
+	"developer.mozilla.org", "mozilla.org", "mozilla.com", "w3.org", "csswg.org",
+	"fxtf.org", "json-schema.org", "github.com", "github.io", "reactnavigation.org",
+	"react.dev", "redux.js.org", "redux-toolkit.js.org", "momentjs.com", "dottoro.com",
+	"swmansion.com", "msdn.microsoft.com", "microsoft.com", "webkit.org", "google.com",
+	"drive.google.com", "docs.expo.dev", "expo.dev", "dev.to", "sitepoint.com",
+	"i18next.com", "rnfirebase.io", "npms.io", "mrousavy.com", "flagsapi.com", "notifee.app",
+	"bugzilla.mozilla.org", "bit.ly", "goo.gl", "apple.com", "phrogz.net",
+	"cssdot.ru", "css-infos.net", "youtrack.jetbrains.com", "jetbrains.com",
+	"crbug.com", "issuetracker.google.com", "fb.me", "android.com",
+	"schemas.android.com", "xml.org", "apache.org", "xmlns.com", "purl.org",
+	"ns.adobe.com", "play.google.com", "itunes.apple.com", "fonts.googleapis.com",
+	"googleapis.com", "gstatic.com", "google-analytics.com", "googletagmanager.com",
+	"firebase.google.com", "firebase.com", "localhost", "127.0.0.1", "0.0.0.0",
+	"example.com", "example.org",
+}
+
+// isVendorDocHost reports whether host belongs to framework/vendor documentation or
+// analytics boilerplate rather than the application's own backends.
+func isVendorDocHost(host string) bool {
+	h := strings.ToLower(strings.TrimPrefix(host, "www."))
+	for _, v := range vendorDocHosts {
+		if h == v || strings.HasSuffix(h, "."+v) {
+			return true
 		}
 	}
-	a.endpoints[u] = true
+	return false
+}
+
+// trimGluedURLLabels shaves trailing host labels that are not real TLDs, then
+// re-validates the remaining string. Returns "" when nothing host-like survives.
+func trimGluedURLLabels(raw string) string {
+	u := strings.TrimRight(strings.TrimSpace(raw), `"'.,;)>]}`)
+	if len(u) < 10 || len(u) > 300 {
+		return ""
+	}
+	scheme := ""
+	rest := u
+	for _, s := range []string{"https://", "http://"} {
+		if strings.HasPrefix(strings.ToLower(u), s) {
+			scheme = s
+			rest = u[len(s):]
+			break
+		}
+	}
+	if scheme == "" {
+		return ""
+	}
+	host, tail := rest, ""
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		host, tail = rest[:i], rest[i:]
+	}
+	portSuffix := ""
+	hostOnly := host
+	if i := strings.IndexByte(host, ':'); i >= 0 {
+		hostOnly = host[:i]
+		portSuffix = host[i:]
+	}
+	// Accept valid public IPv4(:port) backend URLs (e.g. http://136.228.160.228:8100/api/...),
+	// rejecting loopback, unspecified, and emulator proxy addresses (10.0.2.2).
+	if ip := net.ParseIP(hostOnly); ip != nil {
+		if ip.IsLoopback() || ip.IsUnspecified() || hostOnly == "10.0.2.2" {
+			return ""
+		}
+		return scheme + hostOnly + portSuffix + tail
+	}
+	host = hostOnly
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return ""
+	}
+	// Minified bundles glue the following script bytes onto the hostname, so the last
+	// label is frequently a real TLD carrying junk ("com" + "inationBeforeClo").
+	// Walk the labels from the right: accept the first suffix whose final label is a
+	// known TLD exactly, or begins with one (truncating the glued remainder).
+	resolved := ""
+	for n := len(labels); n >= 2; n-- {
+		last := strings.ToLower(labels[n-1])
+		if knownTLDs[last] {
+			resolved = strings.Join(labels[:n], ".")
+			break
+		}
+		best := ""
+		for tld := range knownTLDs {
+			if len(tld) >= 2 && strings.HasPrefix(last, tld) && len(tld) > len(best) {
+				best = tld
+			}
+		}
+		if best == "" || n-1 < 1 {
+			continue
+		}
+		prefix := strings.Join(labels[:n-1], ".")
+		if prefix != "" {
+			resolved = prefix + "." + best
+			break
+		}
+	}
+	if resolved == "" {
+		return ""
+	}
+	labels = strings.Split(resolved, ".")
+	for _, l := range labels {
+		if l == "" || len(l) > 63 || strings.ContainsAny(l, " \"'<>(){}|\\^`") {
+			return ""
+		}
+	}
+	return scheme + strings.Join(labels, ".") + portSuffix + tail
+}
+
+// addEndpoint records one cleaned, non-vendor endpoint and the host behind it.
+func (a *scanAccumulator) addEndpoint(u string) {
+	if len(a.endpoints) >= maxAPIEndpoints {
+		return
+	}
+	clean := trimGluedURLLabels(u)
+	if clean == "" {
+		return
+	}
+	host := endpointHost(clean)
+	if host == "" || isVendorDocHost(host) {
+		return
+	}
+	a.endpoints[clean] = true
+	if a.hosts == nil {
+		a.hosts = map[string]bool{}
+	}
+	a.hosts[host] = true
+}
+
+// endpointHost returns the lowercase host of an absolute URL.
+func endpointHost(raw string) string {
+	rest := raw
+	for _, s := range []string{"https://", "http://"} {
+		if strings.HasPrefix(strings.ToLower(raw), s) {
+			rest = raw[len(s):]
+			break
+		}
+	}
+	if i := strings.IndexAny(rest, "/?#"); i >= 0 {
+		rest = rest[:i]
+	}
+	if i := strings.IndexByte(rest, '@'); i >= 0 {
+		rest = rest[i+1:]
+	}
+	if i := strings.IndexByte(rest, ':'); i >= 0 {
+		rest = rest[:i]
+	}
+	return strings.ToLower(strings.TrimSpace(rest))
 }
 
 func (a *scanAccumulator) addHeader(h string) {
@@ -288,9 +446,18 @@ func (a *scanAccumulator) inspectZipEntry(zf *zip.File, label string, rep *Mobil
 		return
 	}
 
-	// 4. Embedded React Native / Capacitor / Cordova JS bundles -> capture for jsanalysis handoff!
+	// 4. Embedded React Native / Capacitor / Cordova JS bundles.
+	// If the bundle is compiled Hermes Bytecode (HBC), parse its string table
+	// directly instead of regexing packed binary bytes or feeding bytecode to jsanalysis.
 	if isEmbeddedHybridJS(lower, base) && len(rep.JSBundles) < maxExtractedJSFiles && a.jsTotalBytes < maxExtractedJSBytes {
-		if raw, err := readZipEntryBounded(zf, 6<<20); err == nil && len(raw) >= 64 {
+		if raw, err := readZipEntryBounded(zf, 24<<20); err == nil && len(raw) >= 64 {
+			if IsHermesBytecode(raw) {
+				if strs, ver, ok := ExtractHermesStrings(raw); ok {
+					rep.FrameworkSignals = append(rep.FrameworkSignals, fmt.Sprintf("hermes_hbc_v%d (%d strings)", ver, len(strs)))
+					scanTextForMobileSignals([]byte(strings.Join(strs, "\n")), label, a)
+					return
+				}
+			}
 			sum := sha256.Sum256(raw)
 			rep.JSBundles = append(rep.JSBundles, ExtractedJSBundle{
 				Name:   label,
@@ -356,13 +523,13 @@ func isHighSignalScanFile(lower, base string) bool {
 }
 
 var (
-	mobileURLPattern         = regexp.MustCompile(`https?://[a-zA-Z0-9._-]+\.[a-zA-Z]{2,24}(?::\d{2,5})?(?:/[A-Za-z0-9_./~:?#\[\]@!$&'*+,;=%-]{0,180})?`)
-	mobileCustomHeaderRe     = regexp.MustCompile(`\b(X-(?:Mobile-[A-Za-z-]+|App-[A-Za-z-]+|API-Key|Auth-[A-Za-z-]+|Client-[A-Za-z-]+|Device-[A-Za-z-]+|Signature|Tenant-[A-Za-z-]+)|Client_Id|Client_Secret)\b`)
-	mobileWeakCryptoRe       = regexp.MustCompile(`(?i)\b(?:AES/ECB|DES/ECB|Cipher\.getInstance\(["']AES["']\)|IvParameterSpec|AesManaged|MD5|SHA-1)\b`)
-	mobileWebViewDangerRe    = regexp.MustCompile(`\b(?:AllowUniversalAccessFromFileURLs|setAllowUniversalAccessFromFileURLs|AllowFileAccessFromFileURLs|setAllowFileAccessFromFileURLs|addJavascriptInterface|onReceivedSslError)\b`)
-	mobileTrustAllRe         = regexp.MustCompile(`\b(?:TrustAllCerts|ALLOW_ALL_HOSTNAME_VERIFIER|ServerCertificateCustomValidationCallback|checkServerTrusted)\b`)
-	mobileBiometricNoKeyRe   = regexp.MustCompile(`\bBiometricPrompt\.Authenticate\b|\bBiometricPrompt\b`)
-	mobileSecretPatterns     = []struct {
+	mobileURLPattern       = regexp.MustCompile(`https?://(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}|[a-zA-Z0-9._-]+\.[a-zA-Z]{2,24})(?::\d{2,5})?(?:/[A-Za-z0-9_./~:?#\[\]@!$&'*+,;=%-]{0,180})?`)
+	mobileCustomHeaderRe   = regexp.MustCompile(`\b(X-(?:Mobile-[A-Za-z-]+|App-[A-Za-z-]+|API-Key|Auth-[A-Za-z-]+|Client-[A-Za-z-]+|Device-[A-Za-z-]+|Signature|Tenant-[A-Za-z-]+)|Client_Id|Client_Secret)\b`)
+	mobileWeakCryptoRe     = regexp.MustCompile(`(?i)\b(?:AES/ECB|DES/ECB|Cipher\.getInstance\(["']AES["']\)|IvParameterSpec|AesManaged|MD5|SHA-1)\b`)
+	mobileWebViewDangerRe  = regexp.MustCompile(`\b(?:AllowUniversalAccessFromFileURLs|setAllowUniversalAccessFromFileURLs|AllowFileAccessFromFileURLs|setAllowFileAccessFromFileURLs|addJavascriptInterface|onReceivedSslError)\b`)
+	mobileTrustAllRe       = regexp.MustCompile(`\b(?:TrustAllCerts|ALLOW_ALL_HOSTNAME_VERIFIER|ServerCertificateCustomValidationCallback|checkServerTrusted)\b`)
+	mobileBiometricNoKeyRe = regexp.MustCompile(`\bBiometricPrompt\.Authenticate\b|\bBiometricPrompt\b`)
+	mobileSecretPatterns   = []struct {
 		kind string
 		re   *regexp.Regexp
 	}{
@@ -379,8 +546,11 @@ var (
 func scanTextForMobileSignals(raw []byte, source string, a *scanAccumulator) {
 	// Extract printable ASCII strings from binary blobs (.dex, .dll, .blob) as well as plain text.
 	text := string(raw)
-	for _, u := range mobileURLPattern.FindAllString(text, 120) {
+	for _, u := range mobileURLPattern.FindAllString(text, -1) {
 		a.addEndpoint(u)
+		if len(a.endpoints) >= maxAPIEndpoints {
+			break
+		}
 	}
 	for _, m := range mobileCustomHeaderRe.FindAllStringSubmatch(text, 30) {
 		a.addHeader(m[1])
@@ -452,10 +622,10 @@ type androidManifestXML struct {
 		Name string `xml:"name,attr"`
 	} `xml:"uses-permission"`
 	Application struct {
-		Debuggable           string `xml:"debuggable,attr"`
-		AllowBackup          string `xml:"allowBackup,attr"`
-		UsesCleartextTraffic string `xml:"usesCleartextTraffic,attr"`
-		NetworkSecurityCfg   string `xml:"networkSecurityConfig,attr"`
+		Debuggable           string                `xml:"debuggable,attr"`
+		AllowBackup          string                `xml:"allowBackup,attr"`
+		UsesCleartextTraffic string                `xml:"usesCleartextTraffic,attr"`
+		NetworkSecurityCfg   string                `xml:"networkSecurityConfig,attr"`
 		Activities           []androidComponentXML `xml:"activity"`
 		ActivityAliases      []androidComponentXML `xml:"activity-alias"`
 		Services             []androidComponentXML `xml:"service"`
@@ -722,6 +892,12 @@ func scanDecodedDirectory(dir string, rep *MobileReport, a *scanAccumulator) {
 		lower := strings.ToLower(path)
 		base := strings.ToLower(d.Name())
 		if base == "androidmanifest.xml" {
+			// mobile_pipeline already parses the decoded manifest through
+			// DecodedManifestPath; re-parsing it here duplicated every component,
+			// deep link and manifest finding.
+			if rep.PackageID != "" {
+				return nil
+			}
 			if raw, rerr := os.ReadFile(path); rerr == nil && bytes.HasPrefix(bytes.TrimSpace(raw), []byte("<")) {
 				parseAndroidManifestXML(raw, path, rep, a)
 				count++
@@ -790,22 +966,45 @@ func finalizeReport(rep *MobileReport, a *scanAccumulator) {
 		rep.Permissions = append(rep.Permissions, p)
 	}
 	sort.Strings(rep.Permissions)
+	// Exported components can be reached twice (the APK's own manifest plus the
+	// apktool-decoded copy the pipeline also passes in); one row per component.
+	seenComp := map[string]bool{}
+	dedupedComps := rep.ExportedComponents[:0]
+	for _, c := range rep.ExportedComponents {
+		key := c.Kind + "|" + c.Name
+		if seenComp[key] {
+			continue
+		}
+		seenComp[key] = true
+		dedupedComps = append(dedupedComps, c)
+	}
+	rep.ExportedComponents = dedupedComps
 	for _, dl := range a.deepLinks {
 		rep.DeepLinks = append(rep.DeepLinks, dl)
 	}
-	sort.Slice(rep.DeepLinks, func(i, j int) bool { return rep.DeepLinks[i].Scheme+rep.DeepLinks[i].Host < rep.DeepLinks[j].Scheme+rep.DeepLinks[j].Host })
+	sort.Slice(rep.DeepLinks, func(i, j int) bool {
+		return rep.DeepLinks[i].Scheme+rep.DeepLinks[i].Host < rep.DeepLinks[j].Scheme+rep.DeepLinks[j].Host
+	})
 	for _, f := range a.findings {
 		rep.Findings = append(rep.Findings, f)
 	}
-	sort.Slice(rep.Findings, func(i, j int) bool { return rep.Findings[i].Kind+rep.Findings[i].Title < rep.Findings[j].Kind+rep.Findings[j].Title })
+	sort.Slice(rep.Findings, func(i, j int) bool {
+		return rep.Findings[i].Kind+rep.Findings[i].Title < rep.Findings[j].Kind+rep.Findings[j].Title
+	})
 	for _, s := range a.secrets {
 		rep.Secrets = append(rep.Secrets, s)
 	}
-	sort.Slice(rep.Secrets, func(i, j int) bool { return rep.Secrets[i].Kind+rep.Secrets[i].Fingerprint < rep.Secrets[j].Kind+rep.Secrets[j].Fingerprint })
+	sort.Slice(rep.Secrets, func(i, j int) bool {
+		return rep.Secrets[i].Kind+rep.Secrets[i].Fingerprint < rep.Secrets[j].Kind+rep.Secrets[j].Fingerprint
+	})
 	for u := range a.endpoints {
 		rep.APIEndpoints = append(rep.APIEndpoints, u)
 	}
 	sort.Strings(rep.APIEndpoints)
+	for h := range a.hosts {
+		rep.CandidateHosts = append(rep.CandidateHosts, h)
+	}
+	sort.Strings(rep.CandidateHosts)
 	for h := range a.headers {
 		rep.CustomHeaders = append(rep.CustomHeaders, h)
 	}
@@ -819,6 +1018,7 @@ func finalizeReport(rep *MobileReport, a *scanAccumulator) {
 		"secrets":             len(rep.Secrets),
 		"api_endpoints":       len(rep.APIEndpoints),
 		"custom_headers":      len(rep.CustomHeaders),
+		"candidate_hosts":     len(rep.CandidateHosts),
 		"js_bundles":          len(rep.JSBundles),
 	}
 }

@@ -16,6 +16,7 @@ import (
 	"obsidra/agent"
 	"obsidra/db"
 	"obsidra/intercept"
+	"obsidra/runctx"
 	"obsidra/sidequestion"
 )
 
@@ -502,6 +503,33 @@ func (s *Server) runConversationSync(c *db.Conversation, msg, busyKey string) {
 	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
 }
 
+// runConversationSyncWithTask binds task context (RunInfo, runctx, intercept TaskID)
+// onto a task-triggered conversation (such as mobile_pentest) so task-scoped tools
+// (report_finding, declare_dependency_scope, js_inventory, mobile_pipeline) work
+// natively and task pause/delete cancels the conversation immediately.
+func (s *Server) runConversationSyncWithTask(c *db.Conversation, msg, busyKey string, taskID int64) {
+	ctx, cancel := s.conversationRunContext(c.ID, busyKey)
+	taskCancelKey := ""
+	if taskID > 0 {
+		var expID int64
+		if s.m != nil && s.m.pg != nil {
+			_ = s.m.pg.QueryRow(`SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID)
+		}
+		ctx = agent.WithRunInfo(ctx, agent.RunInfo{TaskID: taskID, ExplorationID: expID})
+		ctx = runctx.With(ctx, runctx.Info{TaskID: taskID})
+		taskCancelKey = fmt.Sprintf("task:%d:%s", taskID, busyKey)
+		s.chatMu.Lock()
+		s.chatCancel[taskCancelKey] = cancel
+		s.chatMu.Unlock()
+		defer func() {
+			s.chatMu.Lock()
+			delete(s.chatCancel, taskCancelKey)
+			s.chatMu.Unlock()
+		}()
+	}
+	s.runConversationTurn(ctx, cancel, c, msg, busyKey)
+}
+
 // Register cancellation before returning 202, so an immediate stop/delete cannot
 // miss a background goroutine which has not started yet.
 func (s *Server) conversationRunContext(id int64, busyKey string) (context.Context, context.CancelCauseFunc) {
@@ -836,7 +864,7 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	s.chatMu.Lock()
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
-	s.runConversationSync(c, msg, busyKey)
+	s.runConversationSyncWithTask(c, msg, busyKey, item.taskID)
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

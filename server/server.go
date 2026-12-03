@@ -1968,6 +1968,14 @@ func (s *Server) seed(t *Task, text string) {
 		log.Printf("[seed] task %s: could not parse a target host/IP from %q, not creating a site (configure the scope manually)", t.ID, text)
 		return
 	}
+	// Never seed mobile package filenames (.apk/.xapk/.apks/.ipa) or Android emulator
+	// host-proxy loopback (10.0.2.2) as web target sites.
+	lowHost := strings.ToLower(host)
+	if lowHost == "10.0.2.2" || strings.HasSuffix(lowHost, ".apk") || strings.HasSuffix(lowHost, ".xapk") ||
+		strings.HasSuffix(lowHost, ".apks") || strings.HasSuffix(lowHost, ".ipa") {
+		log.Printf("[seed] task %s: skipping non-web mobile artifact/proxy host %q as target site", t.ID, host)
+		return
+	}
 	if isProgramPlatformHost(host) {
 		log.Printf("[seed] task %s: refusing to seed program-platform host %q; waiting for the declared scope", t.ID, host)
 		return
@@ -4302,8 +4310,16 @@ func (s *Server) cancelTaskChat(taskID string, cause error) bool {
 	if cancel != nil {
 		cancel(cause)
 	}
+	canceled := cancel != nil
+	prefix := "task:" + taskID + ":"
+	for k, cfn := range s.chatCancel {
+		if strings.HasPrefix(k, prefix) && cfn != nil {
+			cfn(cause)
+			canceled = true
+		}
+	}
 	s.chatMu.Unlock()
-	return cancel != nil
+	return canceled
 }
 
 func (s *Server) finishTaskChat(taskID string, cancel context.CancelCauseFunc) {

@@ -41,7 +41,7 @@ do the static pass only.`
 // are not table rows; they arrive through the agent's MCP visibility + the skill's
 // mcps frontmatter.
 var mobilePentestTools = []string{
-	"Bash", "WebFetch", "report_finding", "add_task_hint", "obsidra_test_account",
+	"Bash", "WebFetch", "report_finding", "add_task_hint", "declare_dependency_scope", "obsidra_test_account",
 	"update_finding_report", "get_finding_traffic", "bind_finding_traffic",
 	"traffic_search", "traffic_get",
 	"list_findings", "list_assets",
@@ -236,7 +236,7 @@ func (s *Server) maybeAutoDispatchMobile(t *Task) {
 	targets := db.ParseTaskTargets(t.Description + "\n" + t.Goal)
 	scopeHint := ""
 	if len(targets) == 0 {
-		scopeHint = "Scope: no network target is declared. The mobile app/artifact is authorized; backend hosts and endpoints discovered inside it are candidates only. Do not enumerate subdomains, scan infrastructure, or send requests to those hosts until the operator declares scope."
+		scopeHint = "Scope: mobile app artifact is authorized. Run mobile_pipeline first to extract first-party backend hosts and auto-declare them as dependencies, then run the app through the recording proxy (10.0.2.2:8788) and declare any additional first-party API hosts observed in captured runtime traffic via declare_dependency_scope before testing them. Do not scan third-party vendor/analytics hosts or unrelated infrastructure."
 	} else {
 		wildcard := false
 		for _, tg := range targets {

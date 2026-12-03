@@ -58,3 +58,23 @@ func TestMobileDoctorReturnsLocalStatusWithoutCloud(t *testing.T) {
 		t.Fatalf("expected non-empty recommended_runtime: %+v", status)
 	}
 }
+
+func TestCancelTaskChatCancelsTaskTriggeredMobileConversations(t *testing.T) {
+	ctx1, cancel1 := context.WithCancelCause(context.Background())
+	ctx2, cancel2 := context.WithCancelCause(context.Background())
+	s := &Server{
+		chatCancel: map[string]context.CancelCauseFunc{
+			"task:42:conv-1151": cancel1,
+			"task:99:conv-1152": cancel2,
+		},
+	}
+	if !s.cancelTaskChat("42", context.Canceled) {
+		t.Fatalf("expected cancelTaskChat(42) to report cancellation")
+	}
+	if ctx1.Err() == nil {
+		t.Fatalf("expected task 42 triggered conversation to be canceled")
+	}
+	if ctx2.Err() != nil {
+		t.Fatalf("expected unrelated task 99 conversation to stay alive")
+	}
+}

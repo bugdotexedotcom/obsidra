@@ -107,22 +107,44 @@ func (s *Server) toolMobilePipeline() actool.CoreTool {
 				_ = s.m.pg.QueryRowContext(ctx, `SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID)
 			}
 
-			// 1. Auto-promote in-scope mobile API endpoints into canonical_routes + assets.
+			// 1. Auto-declare non-vendor backend hosts extracted from the authorized APK
+			// as dependency scope (skipping any explicitly excluded host), then promote
+			// in-scope mobile API endpoints into canonical_routes + assets.
+			declaredHosts := 0
 			promotedRoutes := 0
 			outOfScopeRoutes := 0
 			if taskID > 0 && s.m.pg != nil && s.m.Assets() != nil {
+				as := s.m.Assets()
+				for _, host := range rep.CandidateHosts {
+					host = strings.TrimSpace(strings.ToLower(host))
+					if host == "" {
+						continue
+					}
+					if allowed, aerr := as.TaskAllowsHostAuthorized(taskID, host); aerr == nil && allowed {
+						continue
+					}
+					if _, derr := as.AddTaskDependencyScope(taskID, host,
+						"backend host extracted by mobile_pipeline from "+filepath.Base(archivePath)); derr == nil {
+						declaredHosts++
+					}
+				}
+				if declaredHosts > 0 {
+					if t, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil {
+						applyTaskPolicyRuntime(s.m.pg, as, s.m.traffic, t)
+					}
+				}
 				for _, rawURL := range rep.APIEndpoints {
 					u, uerr := url.Parse(rawURL)
 					if uerr != nil || u.Hostname() == "" {
 						continue
 					}
-					allowed, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, u.Hostname())
+					allowed, aerr := as.TaskAllowsHostAuthorized(taskID, u.Hostname())
 					if aerr != nil || !allowed {
 						outOfScopeRoutes++
 						continue
 					}
 					var aidPtr *int64
-					if aid, uperr := s.m.Assets().UpsertEndpoint(pgdb.UpsertEndpointReq{
+					if aid, uperr := as.UpsertEndpoint(pgdb.UpsertEndpointReq{
 						URL: rawURL, Method: "GET", TaskID: taskID,
 					}); uperr == nil && aid > 0 {
 						id := aid
@@ -195,10 +217,11 @@ func (s *Server) toolMobilePipeline() actool.CoreTool {
 			}
 
 			return jsonResult(map[string]any{
-				"report":              rep,
-				"promoted_routes":     promotedRoutes,
-				"out_of_scope_routes": outOfScopeRoutes,
-				"js_bundles_analyzed": jsAnalyzed,
+				"report":               rep,
+				"auto_declared_hosts":  declaredHosts,
+				"promoted_routes":      promotedRoutes,
+				"out_of_scope_routes":  outOfScopeRoutes,
+				"js_bundles_analyzed":  jsAnalyzed,
 			})
 		})
 }
@@ -263,7 +286,17 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 		cancel()
 	}
 
-	// 4. Recommended local runtime selection (zero cloud cost)
+	// 4. Pre-staged frida-server cache check under data/mobile/bin
+	var fridaCached []string
+	if s != nil && s.m != nil && s.m.dir != "" {
+		if matches, gerr := filepath.Glob(filepath.Join(s.m.dir, "mobile", "bin", "frida-server*")); gerr == nil {
+			for _, m := range matches {
+				fridaCached = append(fridaCached, m)
+			}
+		}
+	}
+
+	// 5. Recommended local runtime selection (zero cloud cost)
 	recommended := "static_only"
 	switch {
 	case adbReachable && len(adbDevices) > 0:
@@ -283,7 +316,9 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 			"url":       devURL,
 			"reachable": devAgentReachable,
 		},
-		"static_tools": bins,
+		"mobile_mcp_notes":    "In legacy robot mode, click/tap tools require integer x,y coordinates from mobile_list_elements_on_screen (do not pass element ref).",
+		"frida_server_cached": fridaCached,
+		"static_tools":        bins,
 	}
 }
 
@@ -336,11 +371,11 @@ func (s *Server) seedMobileAnalysisTools() {
 		}
 		_, _ = pg.Exec(`UPDATE tools SET deferred=false WHERE key=$1 AND system=true`, tool.Name())
 	}
-	const flag = "mobile_pipeline_tools_v1"
+	const flag = "mobile_pipeline_tools_v2"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
 		return
 	}
-	bindTools := []string{mobilePipelineToolName, mobileDoctorToolName, jsInventoryToolName, jsReadToolName, jsSearchToolName}
+	bindTools := []string{mobilePipelineToolName, mobileDoctorToolName, "declare_dependency_scope", jsInventoryToolName, jsReadToolName, jsSearchToolName}
 	for _, key := range []string{"worker", mobilePentestAgentKey} {
 		if err := pg.AddAgentToToolBinding(key, bindTools); err != nil {
 			log.Printf("[mobile] binding mobile_pipeline/doctor tools to %s: %v", key, err)

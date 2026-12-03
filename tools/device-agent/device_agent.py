@@ -217,11 +217,16 @@ class Provisioner:
                 if not os.path.isfile(apk):
                     raise RuntimeError("APK/XAPK not found under data root: %s" % apk)
                 self._install_artifact(serial, apk)
+            installed = True
             if package:
                 p = self._run([self.adb, "-s", serial, "shell", "pm", "list", "packages", package], timeout=30)
                 if package not in p.stdout:
-                    raise RuntimeError("package %s is not installed on %s" % (package, serial))
-            return {"ok": True, "serial": serial, "package": package or self._foreground_package(serial)}
+                    if apk_rel:
+                        raise RuntimeError("package %s is not installed on %s after apk install" % (package, serial))
+                    # Caller asked to boot/reuse a device before installing the APK themselves;
+                    # return the ready serial with installed=False instead of failing boot.
+                    installed = False
+            return {"ok": True, "serial": serial, "package": package or self._foreground_package(serial), "installed": installed}
 
     def health(self):
         return {

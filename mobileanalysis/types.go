@@ -28,11 +28,11 @@ const (
 
 // ExportedComponent captures an Android exported Activity/Service/Receiver/Provider.
 type ExportedComponent struct {
-	Kind       string   `json:"kind"` // activity | service | receiver | provider
-	Name       string   `json:"name"`
-	Permission string   `json:"permission,omitempty"`
-	Actions    []string `json:"actions,omitempty"`
-	Schemes    []string `json:"schemes,omitempty"`
+	Kind        string   `json:"kind"` // activity | service | receiver | provider
+	Name        string   `json:"name"`
+	Permission  string   `json:"permission,omitempty"`
+	Actions     []string `json:"actions,omitempty"`
+	Schemes     []string `json:"schemes,omitempty"`
 	Authorities []string `json:"authorities,omitempty"`
 }
 
@@ -90,8 +90,12 @@ type MobileReport struct {
 	Findings           []StaticFinding     `json:"findings,omitempty"`
 	Secrets            []SecretFingerprint `json:"secrets,omitempty"`
 	APIEndpoints       []string            `json:"api_endpoints,omitempty"`
-	CustomHeaders      []string            `json:"custom_headers,omitempty"`
-	JSBundles          []ExtractedJSBundle `json:"js_bundles,omitempty"`
-	Counts             map[string]int      `json:"counts"`
-	Warnings           []string            `json:"warnings,omitempty"`
+	// CandidateHosts lists every non-vendor host the app actually talks to (Firebase
+	// RTDB instances, API gateways, telemetry sinks). These are the hosts an operator
+	// or planner must declare in scope before the app's traffic can be tested.
+	CandidateHosts []string            `json:"candidate_hosts,omitempty"`
+	CustomHeaders  []string            `json:"custom_headers,omitempty"`
+	JSBundles      []ExtractedJSBundle `json:"js_bundles,omitempty"`
+	Counts         map[string]int      `json:"counts"`
+	Warnings       []string            `json:"warnings,omitempty"`
 }
