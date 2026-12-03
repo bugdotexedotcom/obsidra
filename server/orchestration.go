@@ -97,6 +97,9 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolDismissEscalationCandidate(),
 		s.toolRequestMobilePentest(),
 		s.toolMobileEnsureDevice(),
+		s.toolMobileShutdownDevice(),
+		s.toolMobilePipeline(),
+		s.toolMobileDoctor(),
 		s.toolDeclareDependencyScope(),
 	}
 }

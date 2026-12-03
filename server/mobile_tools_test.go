@@ -1,0 +1,60 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestMobileToolsRegisteredWithValidSchemas(t *testing.T) {
+	s := &Server{}
+	for _, tool := range []struct {
+		name string
+		fn   func() interface{ Name() string; Description() string; InputSchema() map[string]any }
+	}{
+		{mobilePipelineToolName, func() interface{ Name() string; Description() string; InputSchema() map[string]any } { return s.toolMobilePipeline() }},
+		{mobileDoctorToolName, func() interface{ Name() string; Description() string; InputSchema() map[string]any } { return s.toolMobileDoctor() }},
+	} {
+		got := tool.fn()
+		if got.Name() != tool.name {
+			t.Fatalf("tool name = %q, want %q", got.Name(), tool.name)
+		}
+		if strings.TrimSpace(got.Description()) == "" {
+			t.Fatalf("tool %s has empty description", tool.name)
+		}
+		if raw, err := json.Marshal(got.InputSchema()); err != nil || len(raw) < 2 {
+			t.Fatalf("tool %s invalid schema: %v", tool.name, err)
+		}
+	}
+}
+
+func TestResolveSafeMobilePathRejectsEscape(t *testing.T) {
+	dir := t.TempDir()
+	apk := filepath.Join(dir, "sample.apk")
+	_ = os.WriteFile(apk, []byte("zip"), 0o600)
+	s := &Server{m: &Manager{dir: dir}}
+
+	if got, err := s.resolveSafeMobilePath("sample.apk"); err != nil || got != apk {
+		t.Fatalf("expected valid relative path, got %q err=%v", got, err)
+	}
+	if _, err := s.resolveSafeMobilePath("/etc/passwd"); err == nil {
+		t.Fatalf("expected traversal/escape path /etc/passwd to be rejected")
+	}
+	if _, err := s.resolveSafeMobilePath("../../etc/passwd"); err == nil {
+		t.Fatalf("expected relative traversal path to be rejected")
+	}
+}
+
+func TestMobileDoctorReturnsLocalStatusWithoutCloud(t *testing.T) {
+	s := &Server{}
+	status := s.checkMobileDoctor(context.Background())
+	if _, hasRevyl := status["revyl_cloud"]; hasRevyl {
+		t.Fatalf("cloud mobile should remain deferred out of local mobile_doctor: %+v", status)
+	}
+	if rec, _ := status["recommended_runtime"].(string); rec == "" {
+		t.Fatalf("expected non-empty recommended_runtime: %+v", status)
+	}
+}

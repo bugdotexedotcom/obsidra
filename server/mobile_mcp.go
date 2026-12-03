@@ -13,7 +13,7 @@ const mobileMCPName = "mobile"
 // mobileMCPAgents are the hunting agents that may drive a device. The planner only
 // decides directions; the triager already has the browser session tool, so the device
 // automation goes to the agents that execute intents.
-var mobileMCPAgents = []string{"worker", "auto", "pentest"}
+var mobileMCPAgents = []string{"worker", "auto", "pentest", mobilePentestAgentKey}
 
 // seedMobileMCP registers mobile-next/mobile-mcp as a stdio MCP server once and grants
 // the hunting agents visibility. Device automation is the capability the Android
@@ -94,17 +94,17 @@ func mobileMCPEnv() json.RawMessage {
 	env, _ := json.Marshal(map[string]string{
 		"MOBILEMCP_DISABLE_TELEMETRY": "1",
 		"MOBILEMCP_LEGACY_ROBOT":      "1",
+		"MOBILEMCP_ALLOW_UNSAFE_URLS": "1",
 		"ADB_SERVER_SOCKET":           "tcp:host.docker.internal:5037",
 	})
 	return env
 }
 
 // upgradeMobileMCPEnv applies mobileMCPEnv to a server row seeded by an earlier version,
-// once, preserving any extra variables the operator added. The first seed predates the
-// legacy-robot setting, so without this migration an existing database would keep a
-// server whose device actions fail.
+// once, preserving any extra variables the operator added. v2 also enables
+// MOBILEMCP_ALLOW_UNSAFE_URLS=1 so mobile_open_url can test custom deep links.
 func (s *Server) upgradeMobileMCPEnv(existing *db.MCPServer) {
-	const flag = "mcp_mobile_env_legacy_v1"
+	const flag = "mcp_mobile_env_legacy_v2"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}

@@ -296,6 +296,7 @@ func (s *Server) seedMobilePentestAgent() {
 	}
 	pg := s.m.pg
 	s.seedMobileDeviceTools()
+	s.seedMobileAnalysisTools()
 	// Reconcile an already-seeded database (prompt wording + add_task_hint binding) before
 	// the one-shot seed flag can return: the first live run proved the conversation lane
 	// cannot call report_finding, and the handoff fix must reach existing installs.
