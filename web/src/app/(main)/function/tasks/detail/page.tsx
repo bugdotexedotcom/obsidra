@@ -53,13 +53,13 @@ import type { LLMProfile, Task } from "@/lib/types";
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
+import { DeviceTab } from "./_tabs/device-tab";
 import { FilesTab } from "./_tabs/files-tab";
 import { FindingCasesSection } from "./_tabs/finding-cases";
 import { FindingsTab } from "./_tabs/findings-tab";
 import { GraphTab } from "./_tabs/graph-tab";
 import { InterceptTab } from "./_tabs/intercept-tab";
 import { OverviewTab } from "./_tabs/overview-tab";
-import { ReportTab } from "./_tabs/report-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
 
@@ -73,7 +73,7 @@ const TABS = [
   { value: "assets", label: "Assets" },
   { value: "coverage", label: "Coverage" },
   { value: "intercept", label: "Intercepts" },
-  { value: "report", label: "Report" },
+  { value: "device", label: "Device" },
   { value: "files", label: "Files" },
 ];
 
@@ -744,8 +744,8 @@ function TaskDetailInner() {
         <TabsContent value="intercept" className="mt-0">
           <InterceptTab taskId={id} />
         </TabsContent>
-        <TabsContent value="report" className="mt-0">
-          <ReportTab taskId={id} />
+        <TabsContent value="device" className="mt-0">
+          <DeviceTab taskId={id} taskStatus={task.status} onTaskControlChanged={load} />
         </TabsContent>
         <TabsContent value="files" className="mt-0">
           <FilesTab taskId={id} />

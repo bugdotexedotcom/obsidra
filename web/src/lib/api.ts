@@ -1622,4 +1622,105 @@ export const api = {
     linkCompany: (id: number | string, body: { company_id?: number; create_name?: string; import_scope?: boolean }) =>
       post<ProgramCompanyResult>(`/programs/${id}/company`, body),
   },
+  // ---- live mobile & cloud device control plane ----
+  mobile: {
+    devices: () =>
+      get<{
+        recommended_runtime: string;
+        device_preference: string;
+        vsphone_token_set?: boolean;
+        vsphone_user_id?: string;
+        local_adb?: { socket?: string; reachable?: boolean; devices?: string[] };
+        host_device_agent?: {
+          url?: string;
+          reachable?: boolean;
+          cloud_count?: number;
+          cloud_connected_count?: number;
+          vsphone_auto_refresh?: boolean;
+          cloud_devices?: Array<{
+            id: string;
+            pad_code?: string;
+            label?: string;
+            android_version?: string;
+            region?: string;
+            country_code?: string;
+            tier?: string;
+            serial?: string;
+            connected?: boolean;
+            tunnel_alive?: boolean;
+            leased_by?: string;
+            auto_refresh_ready?: boolean;
+            meta?: {
+              manufacturer?: string;
+              model?: string;
+              android_version?: string;
+              abi?: string;
+              phone_number?: string;
+              public_ip?: string;
+              rooted?: boolean;
+            };
+          }>;
+        };
+      }>("/mobile/devices"),
+    syncFleet: () =>
+      post<{ ok: boolean; synced_count: number; total_cloud_devices: number }>("/mobile/cloud/vsphone/sync"),
+    ensure: (body: {
+      task_id: string;
+      device_id?: string;
+      android_version?: string;
+      region?: string;
+      prefer?: string;
+      proxy_port?: number;
+    }) =>
+      post<{
+        ok: boolean;
+        serial: string;
+        device_id?: string;
+        device_type?: string;
+        device_proxy?: string;
+        proxy_mode?: string;
+        error?: string;
+      }>("/mobile/cloud/ensure", body),
+    disconnect: (body: { id?: string; serial?: string }) =>
+      post<{ ok: boolean; error?: string }>("/mobile/cloud/disconnect", body),
+    releaseTaskLeases: (taskId: string) =>
+      post<{ ok: boolean; released?: Array<{ serial: string; device_id: string }> }>("/mobile/cloud/lease/release", {
+        task_id: taskId,
+      }),
+    deviceInfo: (serial: string) =>
+      get<{
+        ok: boolean;
+        serial: string;
+        width: number;
+        height: number;
+        http_proxy: string;
+        foreground: string;
+      }>(`/mobile/device/info?serial=${encodeURIComponent(serial)}`),
+    deviceProxy: (serial: string, proxyPort: number) =>
+      post<{ ok: boolean; http_proxy: string; proxy_mode: string }>("/mobile/device/proxy", {
+        serial,
+        proxy: proxyPort > 0 ? `10.0.2.2:${proxyPort}` : "",
+        proxy_port: proxyPort,
+      }),
+    input: (body: {
+      serial: string;
+      action: "tap" | "swipe" | "text" | "key";
+      x?: number;
+      y?: number;
+      x2?: number;
+      y2?: number;
+      duration_ms?: number;
+      text?: string;
+      keycode?: string;
+    }) => post<{ ok: boolean }>("/mobile/device/input", body),
+    saveEvidence: (serial: string, taskId: string, label?: string) =>
+      post<{ ok: boolean; path: string; bytes: number; width: number; height: number }>("/mobile/device/save-evidence", {
+        serial,
+        task_id: taskId,
+        label,
+      }),
+    streamUrl: (serial: string) => sseUrl(`/api/mobile/device/stream?serial=${encodeURIComponent(serial)}`),
+    screenshotUrl: (serial: string) =>
+      sseUrl(`/api/mobile/device/screenshot?serial=${encodeURIComponent(serial)}&format=png&t=${Date.now()}`),
+  },
 };

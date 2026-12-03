@@ -26,6 +26,7 @@ func (s *Server) registerMobileCloudRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/list", s.mobileVSPhoneList)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/sync", s.mobileVSPhoneSync)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/refresh", s.mobileVSPhoneRefresh)
+	s.registerMobileStreamRoutes(mux)
 }
 
 func (s *Server) vsphoneConfig() (token, userID string) {
