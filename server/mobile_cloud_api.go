@@ -21,7 +21,9 @@ func (s *Server) registerMobileCloudRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/mobile/cloud/connect", s.mobileCloudConnect)
 	mux.HandleFunc("POST /api/mobile/cloud/disconnect", s.mobileCloudDisconnect)
 	mux.HandleFunc("DELETE /api/mobile/cloud/{id}", s.mobileCloudRemove)
+	mux.HandleFunc("POST /api/mobile/cloud/bootstrap", s.mobileCloudBootstrap)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/list", s.mobileVSPhoneList)
+	mux.HandleFunc("POST /api/mobile/cloud/vsphone/sync", s.mobileVSPhoneSync)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/refresh", s.mobileVSPhoneRefresh)
 }
 
@@ -254,6 +256,54 @@ func (s *Server) mobileVSPhoneList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(pads), "pads": pads})
 }
 
+func (s *Server) mobileCloudBootstrap(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Serial         string `json:"serial"`
+		ABI            string `json:"abi"`
+		BootstrapMITM  *bool  `json:"bootstrap_mitm"`
+		BootstrapFrida *bool  `json:"bootstrap_frida"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil || strings.TrimSpace(req.Serial) == "" {
+		writeErr(w, http.StatusBadRequest, "serial is required")
+		return
+	}
+	wantCA := true
+	if req.BootstrapMITM != nil {
+		wantCA = *req.BootstrapMITM
+	}
+	wantFrida := true
+	if req.BootstrapFrida != nil {
+		wantFrida = *req.BootstrapFrida
+	}
+	abi := strings.TrimSpace(req.ABI)
+	if abi == "" {
+		abi = "arm64-v8a"
+	}
+	revPort := 0
+	if strings.Contains(req.Serial, ":") && s.m != nil && s.m.TrafficEnabled() {
+		revPort = 8788
+	}
+	res := s.bootstrapMobileMITMAndFrida(r.Context(), strings.TrimSpace(req.Serial), abi, wantCA, wantFrida, revPort)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "serial": strings.TrimSpace(req.Serial), "bootstrap": res})
+}
+
+func (s *Server) mobileVSPhoneSync(w http.ResponseWriter, r *http.Request) {
+	token, userID := s.vsphoneConfig()
+	if token == "" {
+		writeErr(w, http.StatusBadRequest, "vsphone_token is not configured (set via PUT /api/mobile/settings)")
+		return
+	}
+	code, out, err := s.forwardDeviceAgentJSON(r.Context(), http.MethodPost, "/cloud/vsphone/sync", map[string]any{
+		"token":   token,
+		"user_id": userID,
+	}, 45*time.Second)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, code, out)
+}
+
 func (s *Server) mobileVSPhoneRefresh(w http.ResponseWriter, r *http.Request) {
 	token, userID := s.vsphoneConfig()
 	if token == "" {
@@ -270,7 +320,8 @@ func (s *Server) mobileVSPhoneRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	padCode := strings.TrimSpace(req.PadCode)
-	body, _ := json.Marshal(map[string]string{"padCode": padCode})
+	// VSPhone requires "enabled": true (without it the backend throws a 500 NPE).
+	body, _ := json.Marshal(map[string]any{"padCode": padCode, "enabled": true})
 	cctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(cctx, http.MethodPost, vsphoneAPIBase+"/userEquipment/padAdb", bytes.NewReader(body))

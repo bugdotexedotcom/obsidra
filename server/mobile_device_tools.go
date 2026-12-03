@@ -22,19 +22,27 @@ const settingMobileDeviceShutdownPath = "/release"
 
 func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 	return wrTool("mobile_ensure_device",
-		"Get a ready Android device without any operator action: the platform connects a registered cloud real device (self-healing SSH->ADB tunnel with adb reverse proxy) or boots/reuses a local emulator, installs the artifact named in the task description, and returns the adb serial plus exact recording-proxy/CA details. Call this when you need a device; never claim a device is impossible while this tool exists.",
+		"Get a ready Android device without any operator action: the platform connects a real ARM64 cloud device from the synced fleet (self-healing SSH->ADB tunnel with automatic 24h refresh, adb reverse proxy, Android 10-17 system CA install, and Frida server bootstrap) or falls back to a local emulator when prefer=local, installs the artifact named in the task description, and returns the exact adb serial, proxy, CA, and Frida details.",
 		objSchema(map[string]any{
-			"task_id":   strParam("current task id (from the task context)"),
-			"app":       strParam("optional: package name or APK/IPA path or URL; omit to use the mobile target named in this task's description"),
-			"prefer":    strParam("optional: auto (default, prefers healthy cloud real device then local emulator), cloud (require cloud real device), or local (require local emulator/USB)"),
-			"device_id": strParam("optional: explicit registered cloud device id to attach"),
+			"task_id":         strParam("current task id (from the task context)"),
+			"app":             strParam("optional: package name or APK/IPA path or URL; omit to use the mobile target named in this task's description"),
+			"prefer":          strParam("optional: cloud (default when configured), auto, or local"),
+			"device_id":       strParam("optional: explicit registered cloud pad_code / device id to attach"),
+			"android_version": strParam("optional: preferred Android major version from the fleet (e.g. 10, 12, 14, 16)"),
+			"region":          strParam("optional: preferred region/country from the fleet (e.g. HK, VN, KR, GB)"),
+			"bootstrap_mitm":  map[string]any{"type": "boolean", "description": "optional: install Obsidra's mitmproxy CA into the Android system trust store (default true when traffic capture is enabled)"},
+			"bootstrap_frida": map[string]any{"type": "boolean", "description": "optional: start cached frida-server and forward it to host.docker.internal:<port> (default true)"},
 		}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				TaskID   string `json:"task_id"`
-				App      string `json:"app"`
-				Prefer   string `json:"prefer"`
-				DeviceID string `json:"device_id"`
+				TaskID         string `json:"task_id"`
+				App            string `json:"app"`
+				Prefer         string `json:"prefer"`
+				DeviceID       string `json:"device_id"`
+				AndroidVersion string `json:"android_version"`
+				Region         string `json:"region"`
+				BootstrapMITM  *bool  `json:"bootstrap_mitm"`
+				BootstrapFrida *bool  `json:"bootstrap_frida"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid input"), nil
@@ -54,7 +62,22 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 			if app == "" {
 				return actool.Errorf("no mobile target in this task; pass app=<package or APK path/URL>"), nil
 			}
-			dev, err := s.ensureMobileDeviceWithOptions(ctx, app, taskID, a.Prefer, a.DeviceID)
+			wantMITM := s.m != nil && s.m.TrafficEnabled()
+			if a.BootstrapMITM != nil {
+				wantMITM = *a.BootstrapMITM
+			}
+			wantFrida := true
+			if a.BootstrapFrida != nil {
+				wantFrida = *a.BootstrapFrida
+			}
+			dev, err := s.ensureMobileDeviceWithCapability(ctx, app, taskID, mobileEnsureOptions{
+				Prefer:         a.Prefer,
+				DeviceID:       a.DeviceID,
+				AndroidVersion: a.AndroidVersion,
+				Region:         a.Region,
+				BootstrapMITM:  wantMITM,
+				BootstrapFrida: wantFrida,
+			})
 			if err != nil {
 				return actool.Errorf("device provisioning failed: " + err.Error()), nil
 			}
@@ -75,8 +98,8 @@ func formatProvisionedDeviceMessage(dev *provisionedMobileDevice, pkg string) st
 	if kind == "" {
 		kind = "local_emulator"
 	}
+	metaDesc := formatDeviceMetaSummary(dev.Meta)
 	if kind == "cloud_real" {
-		metaDesc := formatDeviceMetaSummary(dev.Meta)
 		if dev.DeviceID != "" {
 			fmt.Fprintf(&b, "Device ready: %s (cloud real device %s%s, package %s).\n", dev.Serial, dev.DeviceID, metaDesc, pkg)
 		} else {
@@ -87,24 +110,43 @@ func formatProvisionedDeviceMessage(dev *provisionedMobileDevice, pkg string) st
 		if proxy == "" {
 			proxy = "127.0.0.1:8788"
 		}
-		fmt.Fprintf(&b, "Recording proxy for the API behind the app: ALREADY routed via adb reverse tcp:8788 -> device-side http_proxy %s (do NOT use 10.0.2.2 on cloud devices). CA: /app/data/traffic/_ca/mitmproxy-ca-cert.cer.\n", proxy)
-		fmt.Fprintf(&b, "When your mobile work is finished, call mobile_shutdown_device(task_id=..., serial=%s) to clear proxy/reverse rules, release the lease, and close the SSH tunnel cleanly (the cloud VM is preserved).", dev.Serial)
+		fmt.Fprintf(&b, "Recording proxy for the API behind the app: ALREADY routed via adb reverse tcp:8788 -> device-side http_proxy %s (do NOT use 10.0.2.2 on cloud devices).\n", proxy)
+		appendBootstrapSummary(&b, dev.Bootstrap)
+		fmt.Fprintf(&b, "When your mobile work is finished, call mobile_shutdown_device(task_id=..., serial=%s) to clear proxy/reverse/frida, release the lease, and close the SSH tunnel cleanly (the cloud VM is preserved).", dev.Serial)
 		return b.String()
 	}
 
-	metaDesc := formatDeviceMetaSummary(dev.Meta)
 	fmt.Fprintf(&b, "Device ready: %s (platform-provisioned %s%s, package %s).\n", dev.Serial, kind, metaDesc, pkg)
 	fmt.Fprintf(&b, "Use it via ADB_SERVER_SOCKET (adb -s %s ...) and the mobile_* tools with device=%s.\n", dev.Serial, dev.Serial)
 	proxy := dev.DeviceProxy
 	if proxy == "" {
 		proxy = "10.0.2.2:8788"
 	}
-	fmt.Fprintf(&b, "Recording proxy for the API behind the app: device-side http_proxy %s; CA /app/data/traffic/_ca/mitmproxy-ca-cert.cer (install + unpin before HTTPS capture).\n", proxy)
+	fmt.Fprintf(&b, "Recording proxy for the API behind the app: device-side http_proxy %s; CA /app/data/traffic/_ca/mitmproxy-ca-cert.cer.\n", proxy)
+	appendBootstrapSummary(&b, dev.Bootstrap)
 	if dev.CloudFallbackReason != "" {
 		fmt.Fprintf(&b, "Note: cloud device fallback occurred (%s); running on local device.\n", dev.CloudFallbackReason)
 	}
 	fmt.Fprintf(&b, "When your mobile work is finished, call mobile_shutdown_device(serial=%s) so the host stops it.", dev.Serial)
 	return b.String()
+}
+
+func appendBootstrapSummary(b *strings.Builder, bs *mobileBootstrapResult) {
+	if bs == nil {
+		b.WriteString("CA: /app/data/traffic/_ca/mitmproxy-ca-cert.cer.\n")
+		return
+	}
+	if bs.CAInstalled {
+		fmt.Fprintf(b, "System CA: INSTALLED (%s.0 in %s — HTTPS traffic from apps trusts Obsidra's proxy automatically; use Frida only for explicit cert pinning).\n", bs.CAHash, bs.CAStore)
+	} else {
+		b.WriteString("CA: /app/data/traffic/_ca/mitmproxy-ca-cert.cer (not auto-installed into system store).\n")
+	}
+	if bs.FridaRunning && bs.FridaEndpoint != "" {
+		fmt.Fprintf(b, "Frida server: RUNNING as root — attach from container with `frida -H %s ...` or `frida-ps -H %s`.\n", bs.FridaEndpoint, bs.FridaEndpoint)
+	}
+	for _, n := range bs.Notes {
+		fmt.Fprintf(b, "Bootstrap note: %s.\n", n)
+	}
 }
 
 func formatDeviceMetaSummary(meta map[string]any) string {
@@ -122,6 +164,12 @@ func formatDeviceMetaSummary(meta map[string]any) string {
 	}
 	if abi, _ := meta["abi"].(string); abi != "" {
 		parts = append(parts, abi)
+	}
+	if reg, _ := meta["region"].(string); reg != "" {
+		parts = append(parts, reg)
+	}
+	if ph, _ := meta["phone_number"].(string); ph != "" {
+		parts = append(parts, "SIM "+ph)
 	}
 	if rooted, ok := meta["rooted"].(bool); ok {
 		if rooted {

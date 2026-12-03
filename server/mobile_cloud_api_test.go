@@ -195,3 +195,86 @@ func TestMobileCloudAPISettingsRegisterAndRelease(t *testing.T) {
 		t.Fatalf("unexpected cloud shutdown tool output: %s", res.Flatten())
 	}
 }
+
+func TestFormatProvisionedDeviceIncludesBootstrapCAFridaAndSIM(t *testing.T) {
+	dev := &provisionedMobileDevice{
+		Serial:      "localhost:63831",
+		Package:     "com.paylite.uat",
+		DeviceType:  "cloud_real",
+		DeviceID:    "ATP5CJ511QD2Q1KJ",
+		ProxyMode:   "adb_reverse",
+		DeviceProxy: "127.0.0.1:8788",
+		Meta: map[string]any{
+			"manufacturer":    "OnePlus",
+			"model":           "PKR110",
+			"android_version": "16",
+			"abi":             "arm64-v8a",
+			"region":          "Hong Kong",
+			"phone_number":    "+85245710003",
+			"rooted":          true,
+		},
+		Bootstrap: &mobileBootstrapResult{
+			Rooted:        true,
+			CAInstalled:   true,
+			CAHash:        "037aaf60",
+			CAStore:       "/apex/com.android.conscrypt/cacerts",
+			FridaRunning:  true,
+			FridaPort:     27042,
+			FridaEndpoint: "host.docker.internal:27042",
+		},
+	}
+	msg := formatProvisionedDeviceMessage(dev, dev.Package)
+	for _, want := range []string{
+		"OnePlus PKR110",
+		"SIM +85245710003",
+		"rooted=true",
+		"037aaf60.0 in /apex/com.android.conscrypt/cacerts",
+		"frida -H host.docker.internal:27042",
+		"127.0.0.1:8788",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("provisioned message missing %q:\n%s", want, msg)
+		}
+	}
+}
+
+func TestMobileVSPhoneSyncRouteForwardsTokenWithoutLeaking(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg, dir: t.TempDir()}}
+
+	var gotSyncToken, gotSyncUID string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/cloud/vsphone/sync" {
+			http.NotFound(w, r)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		gotSyncToken, _ = req["token"].(string)
+		gotSyncUID, _ = req["user_id"].(string)
+		_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "synced_count": 19, "total_cloud_devices": 19})
+	}))
+	defer srv.Close()
+
+	_ = f.pg.SetSetting(settingMobileDeviceAgentURL, srv.URL)
+	_ = f.pg.SetSetting(settingMobileVSPhoneToken, "SECRET_SYNC_TOK")
+	_ = f.pg.SetSetting(settingMobileVSPhoneUserID, "59334283")
+	t.Cleanup(func() {
+		_, _ = f.pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2,$3)`,
+			settingMobileDeviceAgentURL, settingMobileVSPhoneToken, settingMobileVSPhoneUserID)
+	})
+
+	mux := http.NewServeMux()
+	s.registerMobileCloudRoutes(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/mobile/cloud/vsphone/sync", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/mobile/cloud/vsphone/sync status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if gotSyncToken != "SECRET_SYNC_TOK" || gotSyncUID != "59334283" {
+		t.Fatalf("forwarded sync credentials mismatch: tok=%q uid=%q", gotSyncToken, gotSyncUID)
+	}
+	if strings.Contains(rec.Body.String(), "SECRET_SYNC_TOK") {
+		t.Fatalf("sync response leaked token: %s", rec.Body.String())
+	}
+}

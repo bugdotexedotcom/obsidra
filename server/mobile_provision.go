@@ -26,7 +26,7 @@ const (
 )
 
 // provisionedMobileDevice is what the host device agent returns: a ready, booted adb
-// serial (with the artifact installed when one was given) plus runtime/proxy metadata.
+// serial (with the artifact installed when one was given) plus runtime/proxy/MITM metadata.
 type provisionedMobileDevice struct {
 	Serial              string
 	Package             string
@@ -36,17 +36,29 @@ type provisionedMobileDevice struct {
 	DeviceProxy         string
 	Meta                map[string]any
 	CloudFallbackReason string
+	Bootstrap           *mobileBootstrapResult
 }
 
 type mobileDeviceRequest struct {
-	APK       string `json:"apk,omitempty"`
-	Package   string `json:"package,omitempty"`
-	AVD       string `json:"avd,omitempty"`
-	Proxy     string `json:"proxy,omitempty"`
-	ProxyPort int    `json:"proxy_port,omitempty"`
-	Prefer    string `json:"prefer,omitempty"`
-	DeviceID  string `json:"device_id,omitempty"`
-	TaskID    string `json:"task_id,omitempty"`
+	APK            string `json:"apk,omitempty"`
+	Package        string `json:"package,omitempty"`
+	AVD            string `json:"avd,omitempty"`
+	Proxy          string `json:"proxy,omitempty"`
+	ProxyPort      int    `json:"proxy_port,omitempty"`
+	Prefer         string `json:"prefer,omitempty"`
+	DeviceID       string `json:"device_id,omitempty"`
+	AndroidVersion string `json:"android_version,omitempty"`
+	Region         string `json:"region,omitempty"`
+	TaskID         string `json:"task_id,omitempty"`
+}
+
+type mobileEnsureOptions struct {
+	Prefer         string
+	DeviceID       string
+	AndroidVersion string
+	Region         string
+	BootstrapMITM  bool
+	BootstrapFrida bool
 }
 
 type mobileDeviceResponse struct {
@@ -95,10 +107,17 @@ func (s *Server) mobileDeviceAgentConfig() (base, token string) {
 // or local emulator and install the artifact the description named. It returns (nil, nil)
 // when no device agent is configured.
 func (s *Server) ensureMobileDevice(ctx context.Context, appRef, taskID string) (*provisionedMobileDevice, error) {
-	return s.ensureMobileDeviceWithOptions(ctx, appRef, taskID, "", "")
+	return s.ensureMobileDeviceWithCapability(ctx, appRef, taskID, mobileEnsureOptions{})
 }
 
 func (s *Server) ensureMobileDeviceWithOptions(ctx context.Context, appRef, taskID, prefer, deviceID string) (*provisionedMobileDevice, error) {
+	return s.ensureMobileDeviceWithCapability(ctx, appRef, taskID, mobileEnsureOptions{
+		Prefer:   prefer,
+		DeviceID: deviceID,
+	})
+}
+
+func (s *Server) ensureMobileDeviceWithCapability(ctx context.Context, appRef, taskID string, opts mobileEnsureOptions) (*provisionedMobileDevice, error) {
 	base, token := s.mobileDeviceAgentConfig()
 	if base == "" {
 		return nil, nil
@@ -107,14 +126,16 @@ func (s *Server) ensureMobileDeviceWithOptions(ctx context.Context, appRef, task
 	if ref == "" {
 		return nil, fmt.Errorf("no mobile target to provision")
 	}
-	pref := strings.ToLower(strings.TrimSpace(prefer))
+	pref := strings.ToLower(strings.TrimSpace(opts.Prefer))
 	if pref == "" {
 		pref = s.mobileDevicePreference()
 	}
 	req := mobileDeviceRequest{
-		TaskID:   strings.TrimSpace(taskID),
-		Prefer:   pref,
-		DeviceID: strings.TrimSpace(deviceID),
+		TaskID:         strings.TrimSpace(taskID),
+		Prefer:         pref,
+		DeviceID:       strings.TrimSpace(opts.DeviceID),
+		AndroidVersion: strings.TrimSpace(opts.AndroidVersion),
+		Region:         strings.TrimSpace(opts.Region),
 	}
 	var localArtifact string
 	lower := strings.ToLower(ref)
@@ -170,7 +191,9 @@ func (s *Server) ensureMobileDeviceWithOptions(ctx context.Context, appRef, task
 			if ierr := installMobileArtifactViaADB(ctx, out.Serial, localArtifact); ierr != nil {
 				return nil, fmt.Errorf("container adb install failed on %s: %w", out.Serial, ierr)
 			}
-			return mobileDeviceFromResp(out), nil
+			dev := mobileDeviceFromResp(out)
+			s.maybeRunMobileBootstrap(ctx, dev, opts)
+			return dev, nil
 		}
 	}
 	if statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "" {
@@ -180,7 +203,27 @@ func (s *Server) ensureMobileDeviceWithOptions(ctx context.Context, appRef, task
 		}
 		return nil, fmt.Errorf("device agent refused provisioning (HTTP %d): %s", statusCode, msg)
 	}
-	return mobileDeviceFromResp(out), nil
+	dev := mobileDeviceFromResp(out)
+	s.maybeRunMobileBootstrap(ctx, dev, opts)
+	return dev, nil
+}
+
+func (s *Server) maybeRunMobileBootstrap(ctx context.Context, dev *provisionedMobileDevice, opts mobileEnsureOptions) {
+	if dev == nil || dev.Serial == "" || (!opts.BootstrapMITM && !opts.BootstrapFrida) {
+		return
+	}
+	abi, _ := dev.Meta["abi"].(string)
+	revPort := 0
+	if dev.ProxyMode == "adb_reverse" || (dev.DeviceType == "cloud_real" && s.m != nil && s.m.TrafficEnabled()) {
+		revPort = 8788
+	}
+	dev.Bootstrap = s.bootstrapMobileMITMAndFrida(ctx, dev.Serial, abi, opts.BootstrapMITM, opts.BootstrapFrida, revPort)
+	if dev.Bootstrap != nil && dev.Bootstrap.Rooted {
+		if dev.Meta == nil {
+			dev.Meta = map[string]any{}
+		}
+		dev.Meta["rooted"] = true
+	}
 }
 
 func mobileDeviceFromResp(out mobileDeviceResponse) *provisionedMobileDevice {
@@ -289,14 +332,42 @@ func installMobileArtifactViaADB(ctx context.Context, serial, artifactPath strin
 		}
 		return nil
 	}
-	ic, cancel := context.WithTimeout(ctx, 4*time.Minute)
+	ic, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-	out, ierr := exec.CommandContext(ic, adbBin, "-s", serial, "install", "-r", "-t", artifactPath).CombinedOutput()
+	// Remote SSH->ADB tunnels drop streamed installs on 100MB+ APKs; push + pm install is reliable.
+	if strings.Contains(serial, ":") {
+		if err := installAPKViaPushAndPM(ic, adbBin, serial, artifactPath); err == nil {
+			return nil
+		}
+	}
+	out, ierr := exec.CommandContext(ic, adbBin, "-s", serial, "install", "--no-streaming", "-r", "-t", artifactPath).CombinedOutput()
 	if ierr != nil && strings.Contains(string(out), "DEPRECATED_SDK_VERSION") {
-		out, ierr = exec.CommandContext(ic, adbBin, "-s", serial, "install", "-r", "-t", "--bypass-low-target-sdk-block", artifactPath).CombinedOutput()
+		out, ierr = exec.CommandContext(ic, adbBin, "-s", serial, "install", "--no-streaming", "-r", "-t", "--bypass-low-target-sdk-block", artifactPath).CombinedOutput()
 	}
 	if ierr != nil || !strings.Contains(string(out), "Success") {
+		// Final fallback: push + pm install
+		if perr := installAPKViaPushAndPM(ic, adbBin, serial, artifactPath); perr == nil {
+			return nil
+		}
 		return fmt.Errorf("adb install failed: %s", strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+func installAPKViaPushAndPM(ctx context.Context, adbBin, serial, artifactPath string) error {
+	remote := "/data/local/tmp/obsidra_install.apk"
+	if out, err := exec.CommandContext(ctx, adbBin, "-s", serial, "push", artifactPath, remote).CombinedOutput(); err != nil {
+		return fmt.Errorf("adb push failed: %s", strings.TrimSpace(string(out)))
+	}
+	defer func() {
+		_, _ = exec.CommandContext(context.Background(), adbBin, "-s", serial, "shell", "rm", "-f", remote).CombinedOutput()
+	}()
+	out, err := exec.CommandContext(ctx, adbBin, "-s", serial, "shell", "pm", "install", "-r", "-t", remote).CombinedOutput()
+	if err != nil && strings.Contains(string(out), "DEPRECATED_SDK_VERSION") {
+		out, err = exec.CommandContext(ctx, adbBin, "-s", serial, "shell", "pm", "install", "-r", "-t", "--bypass-low-target-sdk-block", remote).CombinedOutput()
+	}
+	if err != nil || !strings.Contains(string(out), "Success") {
+		return fmt.Errorf("pm install failed: %s", strings.TrimSpace(string(out)))
 	}
 	return nil
 }

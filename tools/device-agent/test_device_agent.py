@@ -129,14 +129,82 @@ class TestDeviceAgentCloud(unittest.TestCase):
         self.assertTrue(res["tunnel_closed"])
         # Must NEVER call `emu kill` on a cloud device
         self.assertFalse(any("emu" in c and "kill" in c for c in adb_calls))
-        # Must clear proxy, remove reverse, disconnect adb, and terminate ssh
+        # Must clear proxy, remove reverse & forward, use pkill -x (never -f), disconnect adb, and terminate ssh
         self.assertTrue(any(c[-3:] == ["global", "http_proxy", ":0"] for c in adb_calls))
         self.assertTrue(any(c[-2:] == ["reverse", "--remove-all"] for c in adb_calls))
+        self.assertTrue(any(c[-2:] == ["forward", "--remove-all"] for c in adb_calls))
+        self.assertTrue(any("pkill -x frida-server" in " ".join(c) for c in adb_calls))
+        self.assertFalse(any("pkill -f frida-server" in " ".join(c) for c in adb_calls))
         self.assertTrue(any(c[-2:] == ["disconnect", "localhost:63831"] for c in adb_calls))
         fake_proc.terminate.assert_called_once()
         # Cloud device remains registered for future re-use
         self.assertIn("vs-1", p.cloud_devices)
         self.assertNotIn("localhost:63831", p.leases)
+
+    def test_vsphone_fleet_sync_and_capability_matching(self):
+        p = self._make_prov()
+        secret_tok = "SECRET_VS_TOKEN_NEVER_ECHO"
+        fake_list = {
+            "code": 200,
+            "data": [{
+                "userPads": [
+                    {"padCode": "PAD_HK_16", "configName": "VIP", "androidVersion": "16", "armCountryMsg": "Hong Kong", "countryCode": "HK", "signExpirationTimeTamp": 1811000000000},
+                    {"padCode": "PAD_VN_10", "configName": "VIP", "androidVersion": "10", "armCountryMsg": "Vietnam", "countryCode": "VN", "signExpirationTimeTamp": 1802000000000},
+                    {"padCode": "PAD_KR_12", "configName": "SVIP", "androidVersion": "12", "armCountryMsg": "South Korea", "countryCode": "KR", "signExpirationTimeTamp": 1805000000000},
+                ]
+            }]
+        }
+        with patch.object(p, "_vsphone_api_call", return_value=fake_list), \
+             patch.object(p, "_devices", return_value=[]):
+            res = p.sync_vsphone_fleet({"token": secret_tok, "user_id": "59334283"})
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["synced_count"], 3)
+        self.assertNotIn(secret_tok, str(res))
+        self.assertEqual(stat.S_IMODE(os.stat(p.vsphone_acct_path).st_mode), 0o600)
+
+        with patch.object(p, "_devices", return_value=[]):
+            self.assertEqual(p._pick_cloud_candidate_locked("t1", android_version="16", region="HK"), ["PAD_HK_16"])
+            self.assertEqual(p._pick_cloud_candidate_locked("t1", region="KR"), ["PAD_KR_12"])
+            self.assertEqual(p._pick_cloud_candidate_locked("t1", android_version="10", region="Vietnam"), ["PAD_VN_10"])
+
+    def test_auto_refresh_pad_adb_uses_enabled_true(self):
+        p = self._make_prov()
+        p.vsphone_account = {"token": "TOK", "user_id": "59334283"}
+        p.cloud_devices["PAD_HK_16"] = {
+            "provider": "vsphone",
+            "pad_code": "PAD_HK_16",
+            "android_version": "16",
+            "region": "Hong Kong",
+            "ssh_host": "",
+            "ssh_key": "",
+            "local_port": 0,
+            "meta": {},
+        }
+        calls = []
+
+        def fake_vs(path, body=None, timeout=20):
+            calls.append((path, body))
+            if path == "userEquipment/padAdb":
+                return {
+                    "code": 200,
+                    "data": {
+                        "command": "ssh -oStrictHostKeyChecking=accept-new s@129.227.134.130 -p 1824 -L 63831:localhost:1 -Nf",
+                        "key": "REFRESHED_24H_KEY==",
+                        "expireTime": "2026-12-05 15:00:00",
+                    },
+                }
+            if path == "utils/padInfo":
+                return {"code": 200, "data": {"phoneNumber": "+85245710003", "simCountry": "HK", "simIso": "CMHK", "publicIp": "122.10.199.78"}}
+            raise AssertionError("unexpected path: " + path)
+
+        with patch.object(p, "_vsphone_api_call", side_effect=fake_vs), \
+             patch.object(p, "_open_ssh_and_adb_locked", return_value=("localhost:63831", {"abi": "arm64-v8a", "rooted": True})):
+            serial, _ = p._connect_cloud_locked("PAD_HK_16")
+
+        self.assertEqual(serial, "localhost:63831")
+        self.assertIn(("userEquipment/padAdb", {"padCode": "PAD_HK_16", "enabled": True}), calls)
+        self.assertEqual(p.cloud_devices["PAD_HK_16"]["meta"]["phone_number"], "+85245710003")
+        self.assertEqual(p.cloud_devices["PAD_HK_16"]["ssh_key"], "REFRESHED_24H_KEY==")
 
 
 if __name__ == "__main__":

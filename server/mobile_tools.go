@@ -297,6 +297,7 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 		cloudConnected = int(v)
 	}
 	sshAvailable, _ := agentHealth["ssh_available"].(bool)
+	vsAutoRefresh, _ := agentHealth["vsphone_auto_refresh"].(bool)
 
 	// 4. Pre-staged frida-server cache check under data/mobile/bin
 	var fridaCached []string
@@ -326,6 +327,7 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 		"cloud_count":           cloudCount,
 		"cloud_connected_count": cloudConnected,
 		"ssh_available":         sshAvailable,
+		"vsphone_auto_refresh":  vsAutoRefresh,
 	}
 	if cloudDevices != nil {
 		agentSummary["cloud_devices"] = cloudDevices
@@ -340,7 +342,7 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 			"devices":   adbDevices,
 		},
 		"host_device_agent":   agentSummary,
-		"mobile_mcp_notes":    "In legacy robot mode, click/tap tools require integer x,y coordinates from mobile_list_elements_on_screen (do not pass element ref). On cloud devices proxy is auto-routed via adb reverse to 127.0.0.1:8788 (never use 10.0.2.2).",
+		"mobile_mcp_notes":    "In legacy robot mode, click/tap tools require integer x,y coordinates from mobile_list_elements_on_screen (do not pass element ref). On cloud devices proxy is auto-routed via adb reverse to 127.0.0.1:8788 (never use 10.0.2.2), and Frida connects from the container via `frida -H host.docker.internal:<port>`.",
 		"frida_server_cached": fridaCached,
 		"static_tools":        bins,
 	}
