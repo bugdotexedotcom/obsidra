@@ -202,15 +202,18 @@ function H264ScreenCanvas({
       try {
         decoder = new VideoDecoder({
           output: drawFrame,
-          error: () => {
+          error: (err) => {
             if (!cancelled) {
               ac.abort();
-              onFallbackRef.current("VideoDecoder error; switched to MJPEG");
+              onFallbackRef.current(`VideoDecoder error (${err?.message || "decode"}); switched to MJPEG`);
             }
           },
         });
 
-        const resp = await fetch(api.mobile.h264StreamUrl(serial), { signal: ac.signal });
+        const resp = await fetch(api.mobile.h264StreamUrl(serial), {
+          signal: ac.signal,
+          credentials: "include",
+        });
         if (!resp.ok || !resp.body) {
           throw new Error(`HTTP ${resp.status}`);
         }
@@ -244,23 +247,19 @@ function H264ScreenCanvas({
             const isConfig = (flags & 0x02) !== 0;
             const isKey = (flags & 0x01) !== 0;
 
-            if (isConfig && !configured && decoder && decoder.state !== "closed") {
+            if ((isConfig || isKey) && !configured && decoder && decoder.state !== "closed") {
               const codec = extractCodecFromAnnexBSPS(payload);
-              decoder.configure({
+              // WebCodecs defaults to MP4 'avc' length-prefixed format unless avc.format='annexb' is set!
+              const cfg = {
                 codec,
                 optimizeForLatency: true,
-              });
+                avc: { format: "annexb" },
+              } as VideoDecoderConfig & { avc?: { format: "annexb" | "avc" } };
+              decoder.configure(cfg);
               configured = true;
-              continue;
+              if (isConfig) continue;
             }
-            if (!configured && isKey && decoder && decoder.state !== "closed") {
-              const codec = extractCodecFromAnnexBSPS(payload);
-              decoder.configure({
-                codec,
-                optimizeForLatency: true,
-              });
-              configured = true;
-            }
+            if (isConfig) continue;
             if (!configured || !decoder || decoder.state !== "configured") continue;
             if (!gotFirstFrame && !isKey) continue;
 
@@ -279,7 +278,8 @@ function H264ScreenCanvas({
         }
       } catch (err) {
         if (!cancelled && !(err instanceof DOMException && err.name === "AbortError")) {
-          onFallbackRef.current("H.264 interrupted; switched to MJPEG");
+          const detail = err instanceof Error ? err.message : String(err);
+          onFallbackRef.current(`H.264 interrupted (${detail}); switched to MJPEG`);
         }
       }
     }
@@ -422,16 +422,22 @@ export function DeviceTab({
     [devices, selectedId],
   );
 
-  React.useEffect(() => {
+  const resolvedSerial = React.useMemo(() => {
     if (selectedCloud) {
-      setActiveSerial(selectedCloud.connected && selectedCloud.serial ? selectedCloud.serial : "");
-    } else if (rawAdbDevices.includes(selectedId)) {
-      setActiveSerial(selectedId);
-    } else {
-      setActiveSerial("");
+      return selectedCloud.connected && selectedCloud.serial ? selectedCloud.serial : "";
     }
-    setStreamError(false);
+    if (rawAdbDevices.includes(selectedId)) return selectedId;
+    return "";
   }, [selectedCloud, selectedId, rawAdbDevices]);
+
+  React.useEffect(() => {
+    if (busyAction === "connect" && !resolvedSerial) return;
+    setActiveSerial((prev) => {
+      if (prev === resolvedSerial) return prev;
+      setStreamError(false);
+      return resolvedSerial;
+    });
+  }, [resolvedSerial, busyAction]);
 
   const refreshDeviceInfo = React.useCallback(async (serial: string) => {
     if (!serial) {
@@ -602,10 +608,11 @@ export function DeviceTab({
       stageRef.current?.focus();
       if (taskStatus === "running") {
         try {
-          await api.controlTask(taskId, "pause");
+          // keep_mobile_leases: true pauses the AI agent WITHOUT disconnecting the live cloud phone!
+          await api.controlTask(taskId, "pause", { keep_mobile_leases: true });
           setPausedByTakeControl(true);
           onTaskControlChanged?.();
-          toast.info("Control armed — task paused until you hand back");
+          toast.info("Control armed — agent paused while keeping cloud device connected");
         } catch {
           toast.info("Control armed");
         }

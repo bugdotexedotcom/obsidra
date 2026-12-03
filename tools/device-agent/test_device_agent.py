@@ -24,7 +24,9 @@ class TestDeviceAgentCloud(unittest.TestCase):
 
     def _make_prov(self):
         with patch.object(device_agent, "find_tool", side_effect=lambda name, *a, **kw: "/usr/bin/" + name):
-            return device_agent.Provisioner(self.tmp.name, "test-avd", 5, lambda m: None, start_adb=False)
+            p = device_agent.Provisioner(self.tmp.name, "test-avd", 5, lambda m: None, start_adb=False)
+            p.vs_cli = ""
+            return p
 
     def test_parse_ssh_command_vsphone_and_rejection(self):
         cmd = "ssh -oStrictHostKeyChecking=accept-new s@129.227.134.130 -p 1824 -L 63831:localhost:1 -Nf adb connect localhost:63831"
@@ -234,7 +236,9 @@ class TestLeaseLifecycleAndFailures(unittest.TestCase):
 
     def _prov(self):
         with patch.object(device_agent, "find_tool", side_effect=lambda name, *a, **kw: "/usr/bin/" + name):
-            return device_agent.Provisioner(self.tmp.name, "test-avd", 5, lambda m: None, start_adb=False)
+            p = device_agent.Provisioner(self.tmp.name, "test-avd", 5, lambda m: None, start_adb=False)
+            p.vs_cli = ""
+            return p
 
     def test_expired_lease_is_reaped_and_tunnel_closed(self):
         p = self._prov()
@@ -343,7 +347,9 @@ class TestCloudDeviceHardeningFixes(unittest.TestCase):
 
     def _prov(self):
         with patch.object(device_agent, "find_tool", side_effect=lambda name, *a, **kw: "/usr/bin/" + name):
-            return device_agent.Provisioner(self.tmp.name, "test-avd", 5, lambda m: None, start_adb=False)
+            p = device_agent.Provisioner(self.tmp.name, "test-avd", 5, lambda m: None, start_adb=False)
+            p.vs_cli = ""
+            return p
 
     def test_explicit_device_id_rejects_double_booking_across_tasks(self):
         p = self._prov()

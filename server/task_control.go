@@ -90,10 +90,14 @@ func (s *Server) resumeAdmissionMode(t *Task) string {
 // deliberately limited to paused tasks; reruns and finding follow-ups use
 // admitTask directly when they need to revive a terminal task.
 func (s *Server) applyTaskControl(t *Task, action string) (taskControlResult, error) {
-	return s.applyTaskControlWithCause(t, action, agent.AbortPausedByUser)
+	return s.applyTaskControlWithOptions(t, action, agent.AbortPausedByUser, false)
 }
 
 func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause error) (taskControlResult, error) {
+	return s.applyTaskControlWithOptions(t, action, pauseCause, false)
+}
+
+func (s *Server) applyTaskControlWithOptions(t *Task, action string, pauseCause error, keepMobileLeases bool) (taskControlResult, error) {
 	if t == nil {
 		return taskControlResult{}, fmt.Errorf("task not found")
 	}
@@ -123,9 +127,11 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			pauseCause = agent.AbortPausedByUser
 		}
 		s.engine.Pause(t.ID, pauseCause)
-		// A paused task is no longer using its cloud device: release the lease so another task
-		// can take the pad (and the SSH tunnel closes). Backstop: device_agent also TTL-expires leases.
-		go s.releaseMobileLeasesForTask(t.ID)
+		// A paused task normally releases its cloud device so another task can use the pad,
+		// EXCEPT when pausing for interactive operator Take Control (keepMobileLeases=true).
+		if !keepMobileLeases {
+			go s.releaseMobileLeasesForTask(t.ID)
+		}
 		if err := s.m.ApplyTaskPause(t.ID); err != nil {
 			if !wasEnginePaused && !wasQueued {
 				s.engine.Resume(t)

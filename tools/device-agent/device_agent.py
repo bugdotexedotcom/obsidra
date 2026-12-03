@@ -305,6 +305,7 @@ class Provisioner:
         self.emulator = find_tool("emulator", "ANDROID_HOME", optional=True)
         self.ssh = find_tool("ssh", optional=True)
         self.xcrun = find_tool("xcrun", "XCODE_HOME", optional=True)
+        self.vs_cli = self._find_vs_cli()
         self.log = logger
         # Lock hierarchy (strict, deadlock-free):
         #   1. Per-device lock (self._device_lock(key)) is ALWAYS acquired OUTER, held across slow SSH/ADB/install I/O.
@@ -594,21 +595,67 @@ class Provisioner:
                 raise
         raise last_err if last_err else RuntimeError("vsphone request failed")
 
+    def _find_vs_cli(self):
+        cands = [
+            os.environ.get("VS_CLI_BIN") or "",
+            os.path.expanduser("~/Library/Application Support/VS-AI/bin/vs"),
+            shutil.which("vs") or "",
+        ]
+        for c in cands:
+            if c and os.path.isfile(c) and os.access(c, os.X_OK):
+                return c
+        return ""
+
+    def _vs_cli_json(self, args, timeout=30):
+        if not self.vs_cli:
+            return None
+        p = subprocess.run([self.vs_cli, *args, "--json"], capture_output=True, text=True, timeout=timeout)
+        if p.returncode != 0 or not (p.stdout or "").strip().startswith("{"):
+            return None
+        return json.loads(p.stdout)
+
+    def _has_vs_refresh_auth(self):
+        return bool(self.vs_cli or (self.vsphone_account.get("token") or "").strip())
+
     def _refresh_vsphone_pad_adb_locked(self, dev_id):
-        """Zero-copy-paste auto-fetch/auto-refresh of VSPhone 24h SSH+ADB tunnel & SIM/IP metadata."""
+        """Zero-copy-paste auto-fetch/auto-refresh of VSPhone SSH+ADB tunnel & SIM/IP metadata.
+        Prefers the official AK/SK-authenticated `vs` CLI (up to 7-day tunnel TTL, never expires
+        like a web session token) and falls back to the web token API if `vs` is absent."""
         dev = self.cloud_devices.get(dev_id)
         if not dev:
             raise RuntimeError("unknown cloud device %r" % (dev_id,))
         pad_code = (dev.get("pad_code") or "").strip()
         if not pad_code:
             raise RuntimeError("cloud device %s has no pad_code for VSPhone auto-refresh" % dev_id)
-        if not (self.vsphone_account.get("token") or "").strip():
-            raise RuntimeError("vsphone token not configured in device_agent for auto-refresh")
+        if not self._has_vs_refresh_auth():
+            raise RuntimeError("neither vs CLI nor vsphone token configured in device_agent for auto-refresh")
 
-        res = self._vsphone_api_call("userEquipment/padAdb", {"padCode": pad_code, "enabled": True})
-        if res.get("code") != 200 or not isinstance(res.get("data"), dict):
-            raise RuntimeError("vsphone padAdb failed for %s (code=%s msg=%s)" % (pad_code, res.get("code"), res.get("msg")))
-        data = res["data"]
+        data = None
+        # 1. Permanent AK/SK path via official `vs api adb` (request 7-day / 10080-min TTL)
+        if self.vs_cli:
+            try:
+                cli_res = self._vs_cli_json([
+                    "api", "adb", "--params",
+                    json.dumps({"padCode": pad_code, "enable": True, "expireMinutes": 10080}),
+                ], timeout=30)
+                if isinstance(cli_res, dict) and cli_res.get("status") == "succeeded":
+                    d = cli_res.get("data")
+                    if isinstance(d, list) and d:
+                        d = d[0]
+                    if isinstance(d, dict) and d.get("command") and d.get("key"):
+                        data = d
+            except Exception as exc:
+                self.log("vs api adb fallback for %s: %s" % (pad_code, exc))
+
+        # 2. Web token fallback if `vs` CLI unavailable or returned incomplete data
+        if data is None:
+            if not (self.vsphone_account.get("token") or "").strip():
+                raise RuntimeError("vs api adb returned incomplete credentials for %s and no web token fallback set" % pad_code)
+            res = self._vsphone_api_call("userEquipment/padAdb", {"padCode": pad_code, "enabled": True})
+            if res.get("code") != 200 or not isinstance(res.get("data"), dict):
+                raise RuntimeError("vsphone padAdb failed for %s (code=%s msg=%s)" % (pad_code, res.get("code"), res.get("msg")))
+            data = res["data"]
+
         raw_cmd = (data.get("command") or "").strip()
         key = (data.get("key") or "").strip()
         expire_at = (data.get("expireTime") or "").strip()
@@ -658,13 +705,21 @@ class Provisioner:
                 self.vsphone_account["user_id"] = user_id
             if token or user_id:
                 self._save_vsphone_account()
-            res = self._vsphone_api_call("userEquipment/list?supplierType=-1&queryAuthorizedEquipments=true")
-            if res.get("code") != 200:
-                raise RuntimeError("vsphone userEquipment/list failed (code=%s msg=%s)" % (res.get("code"), res.get("msg")))
             raw_pads = []
-            for grp in (res.get("data") or []):
-                if isinstance(grp, dict) and isinstance(grp.get("userPads"), list):
-                    raw_pads.extend(grp["userPads"])
+            if self.vs_cli:
+                try:
+                    cli_res = self._vs_cli_json(["device", "list"], timeout=30)
+                    if isinstance(cli_res, dict) and cli_res.get("status") == "succeeded" and isinstance(cli_res.get("data"), list):
+                        raw_pads = cli_res["data"]
+                except Exception as exc:
+                    self.log("vs device list fallback to web token: %s" % exc)
+            if not raw_pads:
+                res = self._vsphone_api_call("userEquipment/list?supplierType=-1&queryAuthorizedEquipments=true")
+                if res.get("code") != 200:
+                    raise RuntimeError("vsphone userEquipment/list failed (code=%s msg=%s)" % (res.get("code"), res.get("msg")))
+                for grp in (res.get("data") or []):
+                    if isinstance(grp, dict) and isinstance(grp.get("userPads"), list):
+                        raw_pads.extend(grp["userPads"])
             synced = 0
             for p in raw_pads:
                 pad_code = (p.get("padCode") or "").strip()
@@ -855,7 +910,7 @@ class Provisioner:
             if serial in self._devices() and self._booted(serial):
                 return serial, dev.get("meta") or {}
 
-        can_refresh = bool((dev.get("pad_code") or "").strip() and (self.vsphone_account.get("token") or "").strip())
+        can_refresh = bool((dev.get("pad_code") or "").strip() and self._has_vs_refresh_auth())
         refreshed = False
         if self._needs_credential_refresh(dev):
             if can_refresh:

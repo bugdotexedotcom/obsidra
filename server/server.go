@@ -1329,7 +1329,8 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Action string `json:"action"`
+		Action           string `json:"action"`
+		KeepMobileLeases bool   `json:"keep_mobile_leases"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1339,7 +1340,7 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "action must be pause|resume")
 		return
 	}
-	result, err := s.applyTaskControl(t, req.Action)
+	result, err := s.applyTaskControlWithOptions(t, req.Action, agent.AbortPausedByUser, req.KeepMobileLeases)
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
