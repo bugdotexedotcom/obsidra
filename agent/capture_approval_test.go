@@ -5,13 +5,13 @@ import (
 	"encoding/json"
 	"testing"
 
-	"obsidra/db"
-	"obsidra/guard"
-	"obsidra/intercept"
 	"obsidra-sdk/agentcore"
 	"obsidra-sdk/llm"
 	"obsidra-sdk/permission"
 	"obsidra-sdk/tool"
+	"obsidra/db"
+	"obsidra/guard"
+	"obsidra/intercept"
 )
 
 // Exercise the actual SDK event -> hook -> execution -> result path. No real

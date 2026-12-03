@@ -71,12 +71,12 @@ func TechKey(name, version string) string {
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
 var (
-	reNumeric          = regexp.MustCompile(`^\d+$`)
-	reUUID             = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
-	reHex              = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
-	rePrefixedHexID    = regexp.MustCompile(`^[A-Za-z]{2,12}[_-][0-9a-fA-F]{6,32}$`)
-	rePrefixedAlnumID  = regexp.MustCompile(`^[A-Za-z]{2,10}_[A-Za-z0-9]{8,32}$`)
-	reLong             = regexp.MustCompile(`^[A-Za-z0-9_-]{24,}$`)
+	reNumeric         = regexp.MustCompile(`^\d+$`)
+	reUUID            = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reHex             = regexp.MustCompile(`^[0-9a-fA-F]{16,}$`)
+	rePrefixedHexID   = regexp.MustCompile(`^[A-Za-z]{2,12}[_-][0-9a-fA-F]{6,32}$`)
+	rePrefixedAlnumID = regexp.MustCompile(`^[A-Za-z]{2,10}_[A-Za-z0-9]{8,32}$`)
+	reLong            = regexp.MustCompile(`^[A-Za-z0-9_-]{24,}$`)
 )
 
 // isPrefixedObjectID matches modern SaaS / API prefixed resource identifiers such as

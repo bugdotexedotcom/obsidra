@@ -261,9 +261,9 @@ func (s *Server) toolRecordArtifactReceipt() actool.CoreTool {
 			var a struct {
 				FindingID      json.RawMessage `json:"finding_id"`
 				ArtifactURL    string          `json:"artifact_url"`
-				Command        string `json:"command"`
-				Expected       string `json:"expected"`
-				TimeoutSeconds int64  `json:"timeout_seconds"`
+				Command        string          `json:"command"`
+				Expected       string          `json:"expected"`
+				TimeoutSeconds int64           `json:"timeout_seconds"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid input: " + err.Error()), nil

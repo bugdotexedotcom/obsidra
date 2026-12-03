@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	"obsidra/llmrec"
 	"obsidra-sdk/llm"
+	"obsidra/llmrec"
 )
 
 // End-to-end through a real the SDK provider: the Capture rides the context into

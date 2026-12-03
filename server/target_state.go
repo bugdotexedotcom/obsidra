@@ -67,24 +67,56 @@ func (e *Engine) targetStateLoop(ctx context.Context, t *Task) {
 	defer ticker.Stop()
 	host := ""
 	for {
-		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
 			return
 		}
-		// Resolve lazily every cycle: the scope is often declared by the planner's
-		// first round (or the operator) AFTER the task started, and a monitor that
-		// captured an empty host at startup would never probe at all.
-		if host == "" {
-			host = e.primaryTargetHost(t)
-		}
-		if host != "" {
-			e.probeTargetState(ctx, t, host)
-		}
+		host = e.targetStateTick(ctx, t, host, e.probeTargetState)
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
 		}
 	}
+}
+
+// targetStateTick runs one monitor cycle and returns the host to remember for the
+// next one. It never probes a paused task: pausing an engagement means "stop
+// touching the target", and Engine.Pause deliberately keeps the task's routine
+// goroutines alive for the resume path, so the monitor itself has to honour pause
+// here. Before this guard every paused task kept issuing GET https://<host>/ every
+// 60s through the capture proxy (measured live: nine paused engagements probing
+// real bug-bounty targets while zero intents were running) — unsolicited traffic,
+// a policy exposure, and a traffic-index write per probe.
+//
+// The host stays resolved while paused so a one-minute resume probes immediately
+// instead of waiting for a later scope read.
+func (e *Engine) targetStateTick(ctx context.Context, t *Task, host string, probe func(context.Context, *Task, string)) string {
+	if t == nil || e == nil {
+		return host
+	}
+	// Resolve lazily every cycle: the scope is often declared by the planner's
+	// first round (or the operator) AFTER the task started, and a monitor that
+	// captured an empty host at startup would never probe at all.
+	if host == "" {
+		host = e.primaryTargetHost(t)
+	}
+	if host == "" || !e.targetStateProbeAllowed(t) {
+		return host
+	}
+	probe(ctx, t, host)
+	return host
+}
+
+// targetStateProbeAllowed reports whether this task may contact its target right
+// now: never while user-paused, and never once the status is terminal.
+func (e *Engine) targetStateProbeAllowed(t *Task) bool {
+	if t == nil || e == nil {
+		return false
+	}
+	if e.IsPaused(t.ID) {
+		return false
+	}
+	return e.m == nil || !isTerminalStatus(e.m.TaskStatus(t.ID))
 }
 
 // primaryTargetHost returns the exact host to probe: the first declared subdomain, else

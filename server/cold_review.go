@@ -68,7 +68,9 @@ func (s *Server) coldOwnerAcceptVeto(ctx context.Context, f *db.DBFinding) strin
 	}
 
 	packet := s.buildColdOwnerPacket(ctx, f)
-	verdict, err := callColdOwner(ctx, prov, packet)
+	// Attribute the review lane to its task: a cold-owner call is real spend and
+	// must not disappear into the unattributed bucket.
+	verdict, err := callColdOwner(analysisLLMContext(ctx, taskID, "cold_owner"), prov, packet)
 	if err != nil {
 		log.Printf("[cold-owner] finding %d check failed (fail-open): %v", f.ID, err)
 		return ""

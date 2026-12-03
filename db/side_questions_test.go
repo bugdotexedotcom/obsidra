@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"obsidra/sidequestion"
 	"obsidra-sdk/llm"
+	"obsidra/sidequestion"
 )
 
 func sideFixture(t *testing.T) (*DB, sidequestion.Snapshot) {

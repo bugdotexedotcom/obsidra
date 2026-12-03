@@ -75,22 +75,22 @@ ORDER BY f.id DESC`, runInfo.TaskID)
 			defer rows.Close()
 
 			type invItem struct {
-				FileID          int64                          `json:"file_id"`
-				RecordID        int64                          `json:"record_id,omitempty"`
-				URL             string                         `json:"url"`
-				Bytes           int64                          `json:"bytes"`
-				Status          string                         `json:"status"`
-				Classification  string                         `json:"classification"`
-				VendorName      string                         `json:"vendor_name,omitempty"`
-				Libraries       []jsanalysis.LibraryFingerprint `json:"libraries,omitempty"`
-				Counts          map[string]any                 `json:"counts"`
-				ChunksCount     int                            `json:"chunks_count"`
-				Modules         []string                       `json:"modules,omitempty"`
-				DepLeads        []jsanalysis.DependencyLead    `json:"dependency_leads,omitempty"`
-				TopDataflows    []jsanalysis.DataflowLead      `json:"top_dataflows,omitempty"`
-				HasDeepRE       bool                           `json:"has_deep_re"`
-				DeepRESummary   string                         `json:"deep_re_summary,omitempty"`
-				priorityScore   int
+				FileID         int64                           `json:"file_id"`
+				RecordID       int64                           `json:"record_id,omitempty"`
+				URL            string                          `json:"url"`
+				Bytes          int64                           `json:"bytes"`
+				Status         string                          `json:"status"`
+				Classification string                          `json:"classification"`
+				VendorName     string                          `json:"vendor_name,omitempty"`
+				Libraries      []jsanalysis.LibraryFingerprint `json:"libraries,omitempty"`
+				Counts         map[string]any                  `json:"counts"`
+				ChunksCount    int                             `json:"chunks_count"`
+				Modules        []string                        `json:"modules,omitempty"`
+				DepLeads       []jsanalysis.DependencyLead     `json:"dependency_leads,omitempty"`
+				TopDataflows   []jsanalysis.DataflowLead       `json:"top_dataflows,omitempty"`
+				HasDeepRE      bool                            `json:"has_deep_re"`
+				DeepRESummary  string                          `json:"deep_re_summary,omitempty"`
+				priorityScore  int
 			}
 
 			var items []invItem
@@ -195,10 +195,10 @@ ORDER BY f.id DESC`, runInfo.TaskID)
 				items = items[:args.Limit]
 			}
 			return jsonResult(map[string]any{
-				"task_id":              runInfo.TaskID,
-				"returned":             len(items),
-				"filtered_vendor_waf":  skippedNoise,
-				"files":                items,
+				"task_id":             runInfo.TaskID,
+				"returned":            len(items),
+				"filtered_vendor_waf": skippedNoise,
+				"files":               items,
 			})
 		})
 }

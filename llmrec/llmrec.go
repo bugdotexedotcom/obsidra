@@ -53,6 +53,11 @@ func WithWorker(ctx context.Context, worker string) context.Context {
 	return context.WithValue(ctx, workerContextKey{}, worker)
 }
 
+// WorkerFrom is the exported read side of the lane label attached by WithWorker,
+// so a caller (or a test) can assert its own usage attribution instead of
+// silently recording an empty worker.
+func WorkerFrom(ctx context.Context) string { return workerFrom(ctx) }
+
 // workerFrom returns the explicit lane override, or "" when none is set.
 func workerFrom(ctx context.Context) string {
 	if ctx == nil {

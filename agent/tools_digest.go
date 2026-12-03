@@ -12,8 +12,8 @@ import (
 	"fmt"
 	"sort"
 
-	"obsidra/db"
 	actool "obsidra-sdk/tool"
+	"obsidra/db"
 )
 
 // digestMemberEntry builds the compact per-member view expand_digest returns —

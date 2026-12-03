@@ -25,7 +25,6 @@ func discoveryToolSet(t *testing.T) (*ToolSet, *db.DB, int64) {
 	return ts, d, task.ID
 }
 
-
 // TestRecordCoverageRequiresFiveCheckDiscoveryArtifactBeforeRouteExhaustion: an
 // exhaustion claim for a route-discovery risk area is refused until a complete
 // 5-check artifact is recorded; a non-route risk area needs no artifact.

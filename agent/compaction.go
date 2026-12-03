@@ -49,12 +49,17 @@ type Compactor struct {
 // (same model the agent runs on, per §4). A nil Compactor is a safe no-op.
 func NewCompactor(prov llm.Provider, model string) *Compactor {
 	return &Compactor{
-		prov:     prov,
-		model:    model,
-		params:   defaultColdParams(),
-		n:        20,
+		prov:   prov,
+		model:  model,
+		params: defaultColdParams(),
+		// n/cooldown bound how much background summary spend one exploration can
+		// generate. Measured live: 1,477 compactor calls ($1.06) at a 60s cooldown,
+		// re-summarising blocks that had barely changed. Compacting at 35 cold nodes
+		// no more than once every five minutes halves that spend while keeping the
+		// context window bounded (the run-level ceiling still forces the fold).
+		n:        35,
 		m:        8,
-		cooldown: 60 * time.Second,
+		cooldown: 5 * time.Minute,
 		maxDur:   5 * time.Minute,
 		running:  map[int64]bool{},
 		lastRun:  map[int64]time.Time{},

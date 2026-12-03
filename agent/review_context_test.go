@@ -7,11 +7,11 @@ import (
 	"strings"
 	"testing"
 
+	"obsidra-sdk/llm"
+	"obsidra-sdk/tool"
 	"obsidra/db"
 	"obsidra/guard"
 	"obsidra/intercept"
-	"obsidra-sdk/llm"
-	"obsidra-sdk/tool"
 )
 
 // Real PostgreSQL + SDK hooks: Worker reviews receive the current call only.

@@ -61,12 +61,12 @@ type ObservedExchangeSignal struct {
 }
 
 // ValidateLearningAdmission enforces the hard code-owned admission contract:
-// 1. Single-line concise statement (no multi-paragraph prose or opinions).
-// 2. Valid kind (fact, setup_recipe, tried_dead_end, proven_primitive).
-// 3. Mandatory non-empty EvidenceExchangeID (caller must verify it exists in traffic).
-// 4. Mandatory ControlExchangeID for setup_recipe and proven_primitive.
-// 5. Non-empty machine-checkable DeathCondition (must specify at least host/path_prefix
-//    plus an expected_status, contradict_status_codes, must_contain, or must_not_contain).
+//  1. Single-line concise statement (no multi-paragraph prose or opinions).
+//  2. Valid kind (fact, setup_recipe, tried_dead_end, proven_primitive).
+//  3. Mandatory non-empty EvidenceExchangeID (caller must verify it exists in traffic).
+//  4. Mandatory ControlExchangeID for setup_recipe and proven_primitive.
+//  5. Non-empty machine-checkable DeathCondition (must specify at least host/path_prefix
+//     plus an expected_status, contradict_status_codes, must_contain, or must_not_contain).
 func ValidateLearningAdmission(l TargetLearning) error {
 	if l.TaskID <= 0 {
 		return errors.New("target_learning: task_id must be positive")

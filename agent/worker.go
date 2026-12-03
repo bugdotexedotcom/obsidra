@@ -631,9 +631,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// full output preserved on disk. Truncation limit uses the SDK default (30000 characters).
 		ToolOutputDir: cmdOutDir(runDir),
 		Compaction:    compactionConfig(workerCompactionWindow(w.compactionWindow())), // cap worker context growth (~64K default) to cut steps×context re-reads
-		Todos:         actool.NewTodoStore(),                  // session-level scratch todos (TodoWrite), for planning only, dropped on exit
-		NonStreaming:  w.nonStreaming(),                       // when this profile picks non-streaming, go through Provider.Complete
-		MaxTokens:     w.maxTokens(),                          // 0 = send no limit, the server default decides
+		Todos:         actool.NewTodoStore(),                                          // session-level scratch todos (TodoWrite), for planning only, dropped on exit
+		NonStreaming:  w.nonStreaming(),                                               // when this profile picks non-streaming, go through Provider.Complete
+		MaxTokens:     w.maxTokens(),                                                  // 0 = send no limit, the server default decides
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks

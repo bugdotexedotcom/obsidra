@@ -27,9 +27,9 @@ var safeSpillNameRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
 
 // singlePageTool wraps an actool.CoreTool with two deterministic context-diet
 // invariants:
-//   1. Single-page ceiling with byte-exact spill-to-disk for oversized results.
-//   2. Consecutive identical-result delta collapse for polling/read tools so
-//      re-reading unchanged state costs ~25 tokens instead of thousands.
+//  1. Single-page ceiling with byte-exact spill-to-disk for oversized results.
+//  2. Consecutive identical-result delta collapse for polling/read tools so
+//     re-reading unchanged state costs ~25 tokens instead of thousands.
 type singlePageTool struct {
 	inner      actool.CoreTool
 	spillDir   string
@@ -94,12 +94,14 @@ func WrapSinglePageOutputBudget(tools []actool.CoreTool, spillDir string, maxByt
 	return out
 }
 
-func (w *singlePageTool) Name() string                              { return w.inner.Name() }
-func (w *singlePageTool) Description() string                       { return w.inner.Description() }
-func (w *singlePageTool) Prompt() string                            { return w.inner.Prompt() }
-func (w *singlePageTool) InputSchema() map[string]any               { return w.inner.InputSchema() }
-func (w *singlePageTool) IsReadOnly(in json.RawMessage) bool        { return w.inner.IsReadOnly(in) }
-func (w *singlePageTool) IsConcurrencySafe(in json.RawMessage) bool { return w.inner.IsConcurrencySafe(in) }
+func (w *singlePageTool) Name() string                       { return w.inner.Name() }
+func (w *singlePageTool) Description() string                { return w.inner.Description() }
+func (w *singlePageTool) Prompt() string                     { return w.inner.Prompt() }
+func (w *singlePageTool) InputSchema() map[string]any        { return w.inner.InputSchema() }
+func (w *singlePageTool) IsReadOnly(in json.RawMessage) bool { return w.inner.IsReadOnly(in) }
+func (w *singlePageTool) IsConcurrencySafe(in json.RawMessage) bool {
+	return w.inner.IsConcurrencySafe(in)
+}
 func (w *singlePageTool) CheckPermissions(ctx context.Context, in json.RawMessage, pc permission.Context) permission.Decision {
 	return w.inner.CheckPermissions(ctx, in, pc)
 }

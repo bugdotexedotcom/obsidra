@@ -635,7 +635,7 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	if s.m != nil && s.m.pg != nil {
 		pl.SetTargetLearningStore(s.m.pg, s.verifyTrafficExchange)
 	}
-	s.wireTaskLessons(t, wk, pl)     // RSI lessons: shadow log or code-owned prompt block
+	s.wireTaskLessons(t, wk, pl) // RSI lessons: shadow log or code-owned prompt block
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetVisionAnalyzer(visionAnalyze)
 	main.SetFindingRecorder(s.evidenceStore())

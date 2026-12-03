@@ -5,8 +5,8 @@ import (
 	"strconv"
 	"strings"
 
-	"obsidra/sidequestion"
 	"obsidra-sdk/agentcore"
+	"obsidra/sidequestion"
 )
 
 func attachSideCapture(ctx context.Context, opts *agentcore.Options) context.Context {

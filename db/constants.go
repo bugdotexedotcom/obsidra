@@ -47,4 +47,3 @@ const (
 	FactSubtypeTargetFingerprint = "target_fingerprint"
 	FactSubtypeDiscoveryCoverage = "discovery_coverage"
 )
-

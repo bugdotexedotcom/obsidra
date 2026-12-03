@@ -214,7 +214,9 @@ func (s *Server) deepAnalyzeJSFile(ctx context.Context, taskID, expID int64, fil
 		if ctx.Err() != nil {
 			break
 		}
-		callCtx, cancel := context.WithTimeout(ctx, jsDeepRECallTimeout)
+		// Attribute this background lane to its task so the spend is visible per
+		// engagement instead of landing in the unattributed llm_usage bucket.
+		callCtx, cancel := context.WithTimeout(analysisLLMContext(ctx, taskID, "js_deep_re"), jsDeepRECallTimeout)
 		userPrompt := fmt.Sprintf("Target JS URL: %s\nSlice %d/%d (%s):\n\n%s",
 			file.URL, idx+1, len(slices), sl.label, sl.code)
 		msg, _, _, callErr := prov.Complete(callCtx, llm.CompletionRequest{

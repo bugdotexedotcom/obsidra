@@ -359,12 +359,12 @@ func buildCanonicalSurfaceBacklog(routes []db.CanonicalRoute, inputs []db.Canoni
 		}
 	}
 	return map[string]any{
-		"routes_total":           len(routes),
-		"inputs_total":           len(inputs),
-		"untested_inputs_total":  untestedTotal,
-		"untested_object_ids":    untestedObjectIDs,
-		"high_value_inputs":      highValueInputs,
-		"open_hypotheses":        openHyps,
-		"note": "Authoritative canonical route/input inventory and open hypotheses. untested_inputs_total/untested_object_ids count inputs whose tested_classes is empty; dispatch intents against untested object-ID inputs first (IDOR/BOLA is the highest-yield class on multi-tenant targets), then untested json_path/form inputs, across distinct routes and vulnerability classes; call canonical_surface_matrix or list_untested_assets for full pages. The untested counts shrink only when intents anchored on those routes complete.",
+		"routes_total":          len(routes),
+		"inputs_total":          len(inputs),
+		"untested_inputs_total": untestedTotal,
+		"untested_object_ids":   untestedObjectIDs,
+		"high_value_inputs":     highValueInputs,
+		"open_hypotheses":       openHyps,
+		"note":                  "Authoritative canonical route/input inventory and open hypotheses. untested_inputs_total/untested_object_ids count inputs whose tested_classes is empty; dispatch intents against untested object-ID inputs first (IDOR/BOLA is the highest-yield class on multi-tenant targets), then untested json_path/form inputs, across distinct routes and vulnerability classes; call canonical_surface_matrix or list_untested_assets for full pages. The untested counts shrink only when intents anchored on those routes complete.",
 	}
 }

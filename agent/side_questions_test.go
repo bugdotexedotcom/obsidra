@@ -10,10 +10,10 @@ import (
 	"testing"
 	"time"
 
-	"obsidra/db"
-	"obsidra/sidequestion"
 	"obsidra-sdk/llm"
 	"obsidra-sdk/transcript"
+	"obsidra/db"
+	"obsidra/sidequestion"
 )
 
 type sideAgentProvider struct {

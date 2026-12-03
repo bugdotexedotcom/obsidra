@@ -24,21 +24,21 @@ type ToolBloatStat struct {
 // exact step allocation (at_target vs analysis vs wait vs paperwork), token re-read
 // economics (steps × context), blocked-unverified recall gaps, and top context-bloat tools.
 type FactoryMetrics struct {
-	AtTargetSteps           int             `json:"at_target_steps"`
-	AnalysisSteps           int             `json:"analysis_steps"`
-	WaitSteps               int             `json:"wait_steps"`
-	PaperworkSteps          int             `json:"paperwork_steps"`
-	TotalToolSteps          int             `json:"total_tool_steps"`
-	TargetStepRatio         float64         `json:"target_step_ratio"`
-	LLMCalls                int             `json:"llm_calls"`
-	TotalInputTokens        int64           `json:"total_input_tokens"`
-	TotalOutputTokens       int64           `json:"total_output_tokens"`
-	InputTokenSharePct      float64         `json:"input_token_share_pct"`
-	AvgContextTokens        int64           `json:"avg_context_tokens"`
-	MaxContextTokens        int64           `json:"max_context_tokens"`
-	InputTokensPerTarget    int64           `json:"input_tokens_per_target_step"`
-	BlockedUnverifiedCount  int             `json:"blocked_unverified_intents"`
-	TopContextBloatTools    []ToolBloatStat `json:"top_context_bloat_tools,omitempty"`
+	AtTargetSteps          int             `json:"at_target_steps"`
+	AnalysisSteps          int             `json:"analysis_steps"`
+	WaitSteps              int             `json:"wait_steps"`
+	PaperworkSteps         int             `json:"paperwork_steps"`
+	TotalToolSteps         int             `json:"total_tool_steps"`
+	TargetStepRatio        float64         `json:"target_step_ratio"`
+	LLMCalls               int             `json:"llm_calls"`
+	TotalInputTokens       int64           `json:"total_input_tokens"`
+	TotalOutputTokens      int64           `json:"total_output_tokens"`
+	InputTokenSharePct     float64         `json:"input_token_share_pct"`
+	AvgContextTokens       int64           `json:"avg_context_tokens"`
+	MaxContextTokens       int64           `json:"max_context_tokens"`
+	InputTokensPerTarget   int64           `json:"input_tokens_per_target_step"`
+	BlockedUnverifiedCount int             `json:"blocked_unverified_intents"`
+	TopContextBloatTools   []ToolBloatStat `json:"top_context_bloat_tools,omitempty"`
 }
 
 // TaskReview is the deterministic settlement audit of a task: what existed when

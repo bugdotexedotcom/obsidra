@@ -12,6 +12,7 @@ import (
 	"obsidra-sdk/llm"
 	"obsidra-sdk/transcript"
 	"obsidra/agent"
+	"obsidra/llmrec"
 )
 
 type previewGoal struct {
@@ -72,6 +73,7 @@ func (s *Server) deriveGoals(ctx context.Context, description string) derivedGoa
 	// derivation onto the old deterministic fallback. Attach one id per derivation, shared by
 	// its goal and rules calls.
 	ctx = transcript.WithSessionID(ctx, "task-goals-"+transcript.NewSessionID())
+	ctx = llmrec.WithWorker(ctx, "goals") // lane label: these calls sit outside any agent session
 	goals := completeGoalDerivation(ctx, prov, description)
 	if len(goals) == 0 {
 		log.Printf("[task-goals] the model returned no goals; using the default hunt goal")
@@ -321,6 +323,7 @@ func (s *Server) rewriteTaskGoal(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
 	defer cancel()
 	ctx = transcript.WithSessionID(ctx, "task-goal-rewrite-"+transcript.NewSessionID())
+	ctx = llmrec.WithWorker(ctx, "goals") // lane label (see deriveGoals)
 	sys := "Rewrite one bug-bounty goal. Return ONLY JSON: " +
 		`{"text":"...","vulnclass":"..."}. Keep the same target surface and the same minimum ` +
 		"business-impact bar; make the goal more precise and independently verifiable, under 220 " +

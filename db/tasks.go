@@ -870,6 +870,7 @@ func (d *DB) TaskAliasFamily(id int64) (string, error) {
 //   - absoluteSeconds > 0: the budget is replaced; deadline = first_run_at + budget
 //     (when the task already ran) or left unset (when it never ran).
 //   - absoluteSeconds == 0 with extendSeconds == 0: the limit is removed (deadline NULL).
+//
 // Returns the new budget and deadline (nil = no limit).
 func (d *DB) UpdateTaskTimeout(id int64, extendSeconds, absoluteSeconds int) (int, *time.Time, error) {
 	var timeout int

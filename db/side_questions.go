@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 
-	"obsidra/sidequestion"
 	"github.com/google/uuid"
+	"obsidra/sidequestion"
 )
 
 var ErrSideBusy = errors.New("a side question is already being answered in this conversation")

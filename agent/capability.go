@@ -118,7 +118,7 @@ func (t *ToolSet) recordCapability() actool.CoreTool {
 				"evidence":     strings.TrimSpace(a.Evidence),
 				"confidence":   strings.TrimSpace(a.Confidence),
 				"verified":     verified,
-				"summary": compactCapabilitySummary(status, a.Holder, a.Verb, a.Object, verified),
+				"summary":      compactCapabilitySummary(status, a.Holder, a.Verb, a.Object, verified),
 			}
 			if status == "closed" {
 				p["close_reason"] = strings.TrimSpace(a.CloseReason)

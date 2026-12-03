@@ -49,9 +49,10 @@ func (b *WAFBreaker) now() time.Time {
 }
 
 // ObserveResponse inspects an HTTP response status & headers for a host.
-// - 2xx/3xx/400/401/404 resets the consecutive throttle streak.
-// - 429, 503, or WAF-fingerprinted 403 trips exponential backoff with jitter
-//   (honoring Retry-After when present).
+//   - 2xx/3xx/400/401/404 resets the consecutive throttle streak.
+//   - 429, 503, or WAF-fingerprinted 403 trips exponential backoff with jitter
+//     (honoring Retry-After when present).
+//
 // Returns the applied cooldown duration (0 if not tripped).
 func (b *WAFBreaker) ObserveResponse(host string, statusCode int, hdr http.Header) time.Duration {
 	host = strings.ToLower(strings.TrimSpace(host))

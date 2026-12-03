@@ -18,12 +18,12 @@ type stubTool struct {
 	calls int
 }
 
-func (s *stubTool) Name() string                              { return s.name }
-func (s *stubTool) Description() string                       { return "stub" }
-func (s *stubTool) Prompt() string                            { return "" }
-func (s *stubTool) InputSchema() map[string]any               { return map[string]any{"type": "object"} }
-func (s *stubTool) IsReadOnly(json.RawMessage) bool           { return true }
-func (s *stubTool) IsConcurrencySafe(json.RawMessage) bool    { return true }
+func (s *stubTool) Name() string                           { return s.name }
+func (s *stubTool) Description() string                    { return "stub" }
+func (s *stubTool) Prompt() string                         { return "" }
+func (s *stubTool) InputSchema() map[string]any            { return map[string]any{"type": "object"} }
+func (s *stubTool) IsReadOnly(json.RawMessage) bool        { return true }
+func (s *stubTool) IsConcurrencySafe(json.RawMessage) bool { return true }
 func (s *stubTool) CheckPermissions(context.Context, json.RawMessage, permission.Context) permission.Decision {
 	return permission.Decision{Behavior: permission.Allow}
 }
