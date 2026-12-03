@@ -979,7 +979,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/report", s.getReport)
 	mux.HandleFunc("GET /api/tasks/{id}/review", s.taskReview)
 	mux.HandleFunc("GET /api/tasks/{id}/factory-metrics", s.taskFactoryMetrics)
-	mux.HandleFunc("POST /api/tasks/{id}/auth-handoff", s.taskAuthHandoff)
 	mux.HandleFunc("POST /api/traffic/compact", s.compactTrafficIndex)
 	mux.HandleFunc("POST /api/findings/cleanup-orphans", s.cleanupOrphanPendingFindings)
 	mux.HandleFunc("GET /api/tasks/{id}/finding-cases", s.taskFindingCases)

@@ -104,9 +104,6 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 				if vs != db.VerificationVerified {
 					return actool.Errorf(fmt.Sprintf("accepted requires verified evidence (POE L3+ and verbatim proof quotes, or a passing host-executed artifact receipt); current verification=%q poe=%d note=%s. For a finding whose proof is a file, not HTTP traffic (APK/IPA/binary/offline crypto), call record_artifact_receipt(artifact_url inside scope, command reading $ARTIFACT_FILE, expected output) and accept once it verifies.", vs, poe, note)), nil
 				}
-				if veto := s.coldOwnerAcceptVeto(ctx, f); veto != "" {
-					return actool.Errorf(veto), nil
-				}
 				status = db.FindingConfirmed
 			case "quarantined":
 				status = db.FindingQuarantined

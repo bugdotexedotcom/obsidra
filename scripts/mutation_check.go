@@ -75,12 +75,12 @@ var mutants = []mutant{
 		testRun: "TestWAFBreakerExponentialBackoffRetryAfterAndApp403Distinction",
 	},
 	{
-		name:    "cold_owner_mutating_tool_leak",
-		file:    "server/cold_review.go",
-		find:    `MaxTokens: 900,`,
-		replace: `MaxTokens: 900, Tools: []llm.ToolSchema{{Name: "update_finding_report"}},`,
+		name:    "paused_target_state_probe_bypass",
+		file:    "server/target_state.go",
+		find:    `if host == "" || !e.targetStateProbeAllowed(t) {`,
+		replace: `if host == "" {`,
 		pkg:     "./server",
-		testRun: "TestColdOwnerHasZeroToolsAndVetoesDecoy",
+		testRun: "TestTargetStateTickSkipsProbeWhilePaused",
 	},
 }
 

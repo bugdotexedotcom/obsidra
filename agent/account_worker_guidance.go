@@ -6,18 +6,28 @@ package agent
 // registering; the registry stayed manual-only while workers could list accounts.
 const accountWorkerGuidance = `
 
+### Reuse existing accounts before minting new ones (saves CAPTCHA / SMS / turns)
+
+Before solving a CAPTCHA (2captcha), renting a phone number (grizzly-sms), or
+registering a new account, ALWAYS call ` + "`obsidra_test_account`" + ` with action=list
+(or action=lease) for the host first. If this task already has a live account for
+the needed role, lease and reuse it instead of re-solving Turnstile/reCAPTCHA or
+registering duplicate accounts.
+
 ### Test accounts on demand
 
-When an intent needs an authenticated user and self-registration is permitted by
-the program, provision a real account instead of guessing credentials:
+When an intent needs an authenticated user that does not yet exist and
+self-registration is permitted by the program, provision a real account instead of
+guessing credentials:
 ` + "`obsidra_test_account`" + ` action=plan for the host, then action=register with
 the host and role. Registration creates a disposable inbox, saves the account to
 the shared registry under this task, and ` + "`verify`" + `/` + "`email_check`" + ` confirm
 the link. Respect the 60s per-target cooldown and the 8-accounts-per-target cap,
-never bulk-register, and drive the account through the browser or the recorded
-traffic tools. If register reports "rate limited", wait the stated retry-after and
-retry once; if it reports a provider status or a malformed response, record the
-blocked intent instead of repeating the call.
+never bulk-register, and drive the account through ` + "`browser_session`" + ` (acquire a
+lease BEFORE calling browser_evaluate/browser_fill_form) or the recorded traffic
+tools. If register reports "rate limited", wait the stated retry-after and retry
+once; if it reports a provider status or a malformed response, record the blocked
+intent instead of repeating the call.
 
 ### Researcher identity when the program asks for it
 
