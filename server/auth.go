@@ -178,15 +178,20 @@ func (s *Server) sessionRevoked(iat int64) (revoked bool, err error) {
 }
 
 // extractToken reads the JWT from Authorization: Bearer header,
-// obsidra_token cookie, or ?token= query param (for SSE connections).
+// explicit ?token= query param (used by SSE/MJPEG/H.264 streams), or obsidra_token cookie.
+// Explicit ?token= takes precedence over an ambient browser cookie so a stale cookie
+// never overrides a fresh localStorage token on <img>/EventSource requests.
 func extractToken(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
 	}
+	if q := r.URL.Query().Get("token"); q != "" {
+		return q
+	}
 	if c, err := r.Cookie("obsidra_token"); err == nil && c.Value != "" {
 		return c.Value
 	}
-	return r.URL.Query().Get("token")
+	return ""
 }
 
 // requireAuth wraps h with JWT validation.

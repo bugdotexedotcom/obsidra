@@ -322,3 +322,25 @@ func TestSetupFromLoopbackWithoutToken(t *testing.T) {
 		t.Fatalf("loopback init = %d, want 200; body %s", w.Code, w.Body.String())
 	}
 }
+
+// TestExtractTokenPrefersExplicitQueryTokenOverStaleCookie: SSE/MJPEG/H.264 stream URLs
+// pass the fresh localStorage JWT via ?token=. If an older/expired obsidra_token cookie is
+// still present in the browser, the explicit ?token= must win instead of returning 401.
+func TestExtractTokenPrefersExplicitQueryTokenOverStaleCookie(t *testing.T) {
+	req := httptest.NewRequest("GET", "/api/mobile/device/stream?serial=localhost:54333&token=fresh-query-jwt", nil)
+	req.AddCookie(&http.Cookie{Name: "obsidra_token", Value: "stale-expired-cookie-jwt"})
+	if got := extractToken(req); got != "fresh-query-jwt" {
+		t.Fatalf("extractToken = %q, want fresh-query-jwt (explicit ?token= must beat stale cookie)", got)
+	}
+	// Authorization: Bearer still takes highest precedence
+	req.Header.Set("Authorization", "Bearer header-jwt")
+	if got := extractToken(req); got != "header-jwt" {
+		t.Fatalf("extractToken with Bearer = %q, want header-jwt", got)
+	}
+	// Cookie alone still works when neither Bearer nor ?token= is sent
+	reqCookie := httptest.NewRequest("GET", "/api/mobile/device/stream?serial=localhost:54333", nil)
+	reqCookie.AddCookie(&http.Cookie{Name: "obsidra_token", Value: "cookie-only-jwt"})
+	if got := extractToken(reqCookie); got != "cookie-only-jwt" {
+		t.Fatalf("extractToken cookie-only = %q, want cookie-only-jwt", got)
+	}
+}

@@ -210,9 +210,11 @@ function H264ScreenCanvas({
           },
         });
 
+        const storedTok = typeof window !== "undefined" ? localStorage.getItem("obsidra_token") : null;
         const resp = await fetch(api.mobile.h264StreamUrl(serial), {
           signal: ac.signal,
           credentials: "include",
+          headers: storedTok ? { Authorization: `Bearer ${storedTok}` } : undefined,
         });
         if (!resp.ok || !resp.body) {
           throw new Error(`HTTP ${resp.status}`);
