@@ -17,30 +17,63 @@ import (
 )
 
 const (
-	settingMobileDeviceAgentURL   = "mobile_device_agent_url"
-	settingMobileDeviceAgentToken = "mobile_device_agent_token"
-	mobileProvisionTimeout        = 7 * time.Minute
+	settingMobileDeviceAgentURL    = "mobile_device_agent_url"
+	settingMobileDeviceAgentToken  = "mobile_device_agent_token"
+	settingMobileDevicePreference  = "mobile_device_preference"
+	settingMobileVSPhoneToken      = "mobile_vsphone_token"
+	settingMobileVSPhoneUserID     = "mobile_vsphone_user_id"
+	mobileProvisionTimeout         = 7 * time.Minute
 )
 
 // provisionedMobileDevice is what the host device agent returns: a ready, booted adb
-// serial (with the artifact installed when one was given).
+// serial (with the artifact installed when one was given) plus runtime/proxy metadata.
 type provisionedMobileDevice struct {
-	Serial  string
-	Package string
+	Serial              string
+	Package             string
+	DeviceType          string
+	DeviceID            string
+	ProxyMode           string
+	DeviceProxy         string
+	Meta                map[string]any
+	CloudFallbackReason string
 }
 
 type mobileDeviceRequest struct {
-	APK     string `json:"apk,omitempty"`
-	Package string `json:"package,omitempty"`
-	AVD     string `json:"avd,omitempty"`
-	Proxy   string `json:"proxy,omitempty"`
+	APK       string `json:"apk,omitempty"`
+	Package   string `json:"package,omitempty"`
+	AVD       string `json:"avd,omitempty"`
+	Proxy     string `json:"proxy,omitempty"`
+	ProxyPort int    `json:"proxy_port,omitempty"`
+	Prefer    string `json:"prefer,omitempty"`
+	DeviceID  string `json:"device_id,omitempty"`
+	TaskID    string `json:"task_id,omitempty"`
 }
 
 type mobileDeviceResponse struct {
-	OK      bool   `json:"ok"`
-	Serial  string `json:"serial"`
-	Package string `json:"package"`
-	Error   string `json:"error"`
+	OK                  bool           `json:"ok"`
+	Serial              string         `json:"serial"`
+	Package             string         `json:"package"`
+	DeviceType          string         `json:"device_type,omitempty"`
+	DeviceID            string         `json:"device_id,omitempty"`
+	ProxyMode           string         `json:"proxy_mode,omitempty"`
+	DeviceProxy         string         `json:"device_proxy,omitempty"`
+	Meta                map[string]any `json:"meta,omitempty"`
+	CloudFallbackReason string         `json:"cloud_fallback_reason,omitempty"`
+	Error               string         `json:"error"`
+}
+
+// mobileDevicePreference returns "auto", "cloud", or "local" (default "auto").
+func (s *Server) mobileDevicePreference() string {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return "auto"
+	}
+	v, _, _ := s.m.pg.GetSetting(settingMobileDevicePreference)
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "cloud", "local", "auto":
+		return strings.ToLower(strings.TrimSpace(v))
+	default:
+		return "auto"
+	}
 }
 
 // mobileDeviceAgentConfig returns the configured host device agent (empty = not configured,
@@ -58,11 +91,14 @@ func (s *Server) mobileDeviceAgentConfig() (base, token string) {
 	return base, token
 }
 
-// ensureMobileDevice asks the host device agent to boot/pool an emulator and install the
-// artifact the description named. That is what removes the "open an emulator yourself"
-// step from the operator's workflow: the platform owns device provisioning, the operator
-// only names a package or an APK. It returns (nil, nil) when no device agent is configured.
+// ensureMobileDevice asks the host device agent to provision/reuse a cloud real device
+// or local emulator and install the artifact the description named. It returns (nil, nil)
+// when no device agent is configured.
 func (s *Server) ensureMobileDevice(ctx context.Context, appRef, taskID string) (*provisionedMobileDevice, error) {
+	return s.ensureMobileDeviceWithOptions(ctx, appRef, taskID, "", "")
+}
+
+func (s *Server) ensureMobileDeviceWithOptions(ctx context.Context, appRef, taskID, prefer, deviceID string) (*provisionedMobileDevice, error) {
 	base, token := s.mobileDeviceAgentConfig()
 	if base == "" {
 		return nil, nil
@@ -71,7 +107,15 @@ func (s *Server) ensureMobileDevice(ctx context.Context, appRef, taskID string) 
 	if ref == "" {
 		return nil, fmt.Errorf("no mobile target to provision")
 	}
-	var req mobileDeviceRequest
+	pref := strings.ToLower(strings.TrimSpace(prefer))
+	if pref == "" {
+		pref = s.mobileDevicePreference()
+	}
+	req := mobileDeviceRequest{
+		TaskID:   strings.TrimSpace(taskID),
+		Prefer:   pref,
+		DeviceID: strings.TrimSpace(deviceID),
+	}
 	var localArtifact string
 	lower := strings.ToLower(ref)
 	switch {
@@ -98,9 +142,12 @@ func (s *Server) ensureMobileDevice(ctx context.Context, appRef, taskID string) 
 	default:
 		req.Package = ref
 	}
-	// Wire the emulator's global HTTP proxy to Obsidra's recording proxy when capture is enabled.
+	// Wire the device's HTTP proxy to Obsidra's recording proxy when capture is enabled:
+	// device_agent automatically translates proxy_port=8788 to `adb reverse tcp:8788` +
+	// `127.0.0.1:8788` on cloud devices, and `10.0.2.2:8788` on local emulators.
 	if s.m != nil && s.m.TrafficEnabled() {
 		req.Proxy = "10.0.2.2:8788"
+		req.ProxyPort = 8788
 	}
 
 	out, statusCode, raw, err := callDeviceAgentEnsure(ctx, base, token, req)
@@ -108,7 +155,7 @@ func (s *Server) ensureMobileDevice(ctx context.Context, appRef, taskID string) 
 		return nil, err
 	}
 	// Portable fallback: when the host device_agent uses a different --data-root
-	// (e.g. outside macOS Desktop TCC), boot the emulator via /ensure without req.APK
+	// (e.g. outside macOS Desktop TCC), boot/connect the device via /ensure without req.APK
 	// and install the container-local .apk/.xapk/.apks directly over ADB_SERVER_SOCKET.
 	if (statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "") &&
 		req.APK != "" && localArtifact != "" &&
@@ -123,7 +170,7 @@ func (s *Server) ensureMobileDevice(ctx context.Context, appRef, taskID string) 
 			if ierr := installMobileArtifactViaADB(ctx, out.Serial, localArtifact); ierr != nil {
 				return nil, fmt.Errorf("container adb install failed on %s: %w", out.Serial, ierr)
 			}
-			return &provisionedMobileDevice{Serial: out.Serial, Package: out.Package}, nil
+			return mobileDeviceFromResp(out), nil
 		}
 	}
 	if statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "" {
@@ -133,7 +180,20 @@ func (s *Server) ensureMobileDevice(ctx context.Context, appRef, taskID string) 
 		}
 		return nil, fmt.Errorf("device agent refused provisioning (HTTP %d): %s", statusCode, msg)
 	}
-	return &provisionedMobileDevice{Serial: out.Serial, Package: out.Package}, nil
+	return mobileDeviceFromResp(out), nil
+}
+
+func mobileDeviceFromResp(out mobileDeviceResponse) *provisionedMobileDevice {
+	return &provisionedMobileDevice{
+		Serial:              out.Serial,
+		Package:             out.Package,
+		DeviceType:          out.DeviceType,
+		DeviceID:            out.DeviceID,
+		ProxyMode:           out.ProxyMode,
+		DeviceProxy:         out.DeviceProxy,
+		Meta:                out.Meta,
+		CloudFallbackReason: out.CloudFallbackReason,
+	}
 }
 
 func callDeviceAgentEnsure(ctx context.Context, base, token string, req mobileDeviceRequest) (mobileDeviceResponse, int, []byte, error) {

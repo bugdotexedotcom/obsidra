@@ -230,13 +230,13 @@ func (s *Server) maybeAutoDispatchMobile(t *Task) {
 		objective = agent.DefaultHuntGoal
 	}
 	msg := fmt.Sprintf("%s\n\nAutomatic mobile dispatch (the task description names a mobile target, no handoff instruction was needed):\nApp/artifact: %s\nObjective: %s", mobilePentestHandoffMessage, app, objective)
-	msg += "\n\nPlatform recorder for the API behind the app: from the device use http_proxy 10.0.2.2:8788; the platform CA is /app/data/traffic/_ca/mitmproxy-ca-cert.cer (install it as a user CA and bypass pinning before HTTPS capture). Then test the captured endpoints with the app's own tokens and two accounts (obsidra_test_account)."
-	msg += "\n\nDevice lifecycle is yours to decide: call mobile_ensure_device(task_id, app=<package or APK>) when you need a device (the platform boots/reuses an emulator and installs the artifact), and mobile_shutdown_device(serial=...) when mobile work is finished. Do not claim a device is impossible because the worker container has no emulator binary: the platform owns the device agent."
+	msg += "\n\nPlatform recorder for the API behind the app: call mobile_ensure_device first — it wires the recording proxy automatically (adb reverse -> 127.0.0.1:8788 on cloud real devices, or 10.0.2.2:8788 on local emulators) and returns the exact serial and proxy address; the platform CA is /app/data/traffic/_ca/mitmproxy-ca-cert.cer (install it and bypass pinning before HTTPS capture). Then test the captured endpoints with the app's own tokens and two accounts (obsidra_test_account)."
+	msg += "\n\nDevice lifecycle is yours to decide: call mobile_ensure_device(task_id, app=<package or APK>) when you need a device (the platform connects a cloud real device or boots/reuses a local emulator and installs the artifact), and mobile_shutdown_device(task_id, serial=...) when mobile work is finished (cleans proxy/reverse and releases cloud tunnels cleanly, or stops local emulators). Do not claim a device is impossible because the worker container has no emulator binary: the platform owns the device agent."
 	s.StartTriggeredRun(mobilePentestAgentKey, "auto mobile dispatch · task#"+t.ID, msg, taskID, true, t.Description, t.Goal)
 	targets := db.ParseTaskTargets(t.Description + "\n" + t.Goal)
 	scopeHint := ""
 	if len(targets) == 0 {
-		scopeHint = "Scope: mobile app artifact is authorized. Run mobile_pipeline first to extract first-party backend hosts and auto-declare them as dependencies, then run the app through the recording proxy (10.0.2.2:8788) and declare any additional first-party API hosts observed in captured runtime traffic via declare_dependency_scope before testing them. Do not scan third-party vendor/analytics hosts or unrelated infrastructure."
+		scopeHint = "Scope: mobile app artifact is authorized. Run mobile_pipeline first to extract first-party backend hosts and auto-declare them as dependencies, then run the app through the recording proxy (auto-wired by mobile_ensure_device: 127.0.0.1:8788 via adb reverse on cloud devices, 10.0.2.2:8788 on local emulators) and declare any additional first-party API hosts observed in captured runtime traffic via declare_dependency_scope before testing them. Do not scan third-party vendor/analytics hosts or unrelated infrastructure."
 	} else {
 		wildcard := false
 		for _, tg := range targets {

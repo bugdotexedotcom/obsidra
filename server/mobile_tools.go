@@ -226,14 +226,14 @@ func (s *Server) toolMobilePipeline() actool.CoreTool {
 		})
 }
 
-// toolMobileDoctor performs a 1-call health check across ALL local mobile
-// runtimes (local ADB + connected devices/emulators, host device_agent :8799,
-// and installed static/dynamic tools: apktool, jadx, frida, objection, aapt2)
-// so agents immediately know what is ready without wasting turns. Cloud mobile
-// providers are intentionally deferred.
+// toolMobileDoctor performs a 1-call health check across ALL mobile runtimes
+// (local ADB + connected devices/emulators, host device_agent :8799 including
+// registered cloud real devices, and installed static/dynamic tools: apktool,
+// jadx, frida, objection, aapt2) so agents immediately know what is ready without
+// wasting turns.
 func (s *Server) toolMobileDoctor() actool.CoreTool {
 	return roTool(mobileDoctorToolName,
-		"Check health of local mobile pentest runtimes in one call: local ADB server & connected Android devices/emulators, host device_agent (:8799), and installed static/dynamic tools (apktool, jadx, frida, objection, aapt2, mcp-server-mobile). Returns recommended_runtime so you never waste turns probing dead device endpoints.",
+		"Check health of mobile pentest runtimes in one call: ADB server & connected Android devices/emulators, host device_agent (:8799) including registered cloud real devices (SSH->ADB pool), and installed static/dynamic tools (apktool, jadx, frida, objection, aapt2, mcp-server-mobile). Returns recommended_runtime so you never waste turns probing dead device endpoints.",
 		objSchema(map[string]any{}),
 		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
 			status := s.checkMobileDoctor(ctx)
@@ -268,9 +268,10 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 		}
 	}
 
-	// 3. Host device_agent (:8799) health
+	// 3. Host device_agent (:8799) health + registered cloud real devices
 	devURL, devTok := s.mobileDeviceAgentConfig()
 	devAgentReachable := false
+	var agentHealth map[string]any
 	if devURL != "" {
 		hctx, cancel := context.WithTimeout(ctx, 3*time.Second)
 		req, rerr := http.NewRequestWithContext(hctx, http.MethodGet, devURL+"/health", nil)
@@ -279,12 +280,23 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 				req.Header.Set("X-Obsidra-Device-Token", devTok)
 			}
 			if resp, derr := (&http.Client{Timeout: 3 * time.Second}).Do(req); derr == nil && resp != nil {
-				devAgentReachable = resp.StatusCode == http.StatusOK
+				if resp.StatusCode == http.StatusOK {
+					devAgentReachable = true
+					_ = json.NewDecoder(resp.Body).Decode(&agentHealth)
+				}
 				resp.Body.Close()
 			}
 		}
 		cancel()
 	}
+
+	cloudDevices, _ := agentHealth["cloud_devices"].([]any)
+	cloudCount := len(cloudDevices)
+	cloudConnected := 0
+	if v, ok := agentHealth["cloud_connected_count"].(float64); ok {
+		cloudConnected = int(v)
+	}
+	sshAvailable, _ := agentHealth["ssh_available"].(bool)
 
 	// 4. Pre-staged frida-server cache check under data/mobile/bin
 	var fridaCached []string
@@ -296,27 +308,39 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 		}
 	}
 
-	// 5. Recommended local runtime selection (zero cloud cost)
+	// 5. Recommended runtime selection
+	pref := s.mobileDevicePreference()
 	recommended := "static_only"
 	switch {
+	case devAgentReachable && pref != "local" && (cloudConnected > 0 || (cloudCount > 0 && sshAvailable)):
+		recommended = "cloud_real_android_mitm_and_frida"
 	case adbReachable && len(adbDevices) > 0:
 		recommended = "local_android_mitm_and_frida"
 	case devAgentReachable:
 		recommended = "local_device_agent_provision_emulator"
 	}
 
+	agentSummary := map[string]any{
+		"url":                   devURL,
+		"reachable":             devAgentReachable,
+		"cloud_count":           cloudCount,
+		"cloud_connected_count": cloudConnected,
+		"ssh_available":         sshAvailable,
+	}
+	if cloudDevices != nil {
+		agentSummary["cloud_devices"] = cloudDevices
+	}
+
 	return map[string]any{
 		"recommended_runtime": recommended,
+		"device_preference":   pref,
 		"local_adb": map[string]any{
 			"socket":    adbSocket,
 			"reachable": adbReachable,
 			"devices":   adbDevices,
 		},
-		"host_device_agent": map[string]any{
-			"url":       devURL,
-			"reachable": devAgentReachable,
-		},
-		"mobile_mcp_notes":    "In legacy robot mode, click/tap tools require integer x,y coordinates from mobile_list_elements_on_screen (do not pass element ref).",
+		"host_device_agent":   agentSummary,
+		"mobile_mcp_notes":    "In legacy robot mode, click/tap tools require integer x,y coordinates from mobile_list_elements_on_screen (do not pass element ref). On cloud devices proxy is auto-routed via adb reverse to 127.0.0.1:8788 (never use 10.0.2.2).",
 		"frida_server_cached": fridaCached,
 		"static_tools":        bins,
 	}

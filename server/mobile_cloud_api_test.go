@@ -1,0 +1,197 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestEnsureMobileDeviceCloudRealDevice(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg, dir: t.TempDir()}}
+
+	var gotReq mobileDeviceRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/ensure" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewDecoder(r.Body).Decode(&gotReq)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":           true,
+			"serial":       "localhost:63831",
+			"package":      "com.paylite.uat",
+			"device_type":  "cloud_real",
+			"device_id":    "vsphone-hk1",
+			"proxy_mode":   "adb_reverse",
+			"device_proxy": "127.0.0.1:8788",
+			"meta": map[string]any{
+				"manufacturer":    "OnePlus",
+				"model":           "PKR110",
+				"android_version": "16",
+				"abi":             "arm64-v8a",
+				"rooted":          false,
+			},
+		})
+	}))
+	defer srv.Close()
+
+	if err := f.pg.SetSetting(settingMobileDeviceAgentURL, srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.pg.SetSetting(settingMobileDeviceAgentToken, "devsecret"); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2,$3)`,
+			settingMobileDeviceAgentURL, settingMobileDeviceAgentToken, settingMobileDevicePreference)
+	})
+
+	dev, err := s.ensureMobileDeviceWithOptions(context.Background(), "com.paylite.uat", "2533", "cloud", "vsphone-hk1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotReq.TaskID != "2533" || gotReq.Prefer != "cloud" || gotReq.DeviceID != "vsphone-hk1" {
+		t.Fatalf("unexpected request sent to device_agent: %+v", gotReq)
+	}
+	if dev.Serial != "localhost:63831" || dev.DeviceType != "cloud_real" || dev.ProxyMode != "adb_reverse" || dev.DeviceProxy != "127.0.0.1:8788" {
+		t.Fatalf("unexpected provisioned device: %+v", dev)
+	}
+	msg := formatProvisionedDeviceMessage(dev, dev.Package)
+	if !strings.Contains(msg, "adb reverse tcp:8788") || !strings.Contains(msg, "127.0.0.1:8788") || !strings.Contains(msg, "OnePlus PKR110") {
+		t.Fatalf("cloud provisioned message missing expected reverse-proxy/hardware guidance:\n%s", msg)
+	}
+}
+
+func TestMobileDoctorReportsCloudRealRuntime(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg, dir: t.TempDir()}}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":                    true,
+			"service":               "obsidra-device-agent",
+			"cloud_count":           1,
+			"cloud_connected_count": 1,
+			"ssh_available":         true,
+			"cloud_devices": []map[string]any{
+				{"id": "vs-1", "serial": "localhost:63831", "connected": true, "key_set": true},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	if err := f.pg.SetSetting(settingMobileDeviceAgentURL, srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2)`, settingMobileDeviceAgentURL, settingMobileDevicePreference)
+	})
+
+	status := s.checkMobileDoctor(context.Background())
+	if got, _ := status["recommended_runtime"].(string); got != "cloud_real_android_mitm_and_frida" {
+		t.Fatalf("recommended_runtime = %q, want cloud_real_android_mitm_and_frida (full=%+v)", got, status)
+	}
+	agentInfo, _ := status["host_device_agent"].(map[string]any)
+	if cc, _ := agentInfo["cloud_count"].(int); cc != 1 {
+		t.Fatalf("expected cloud_count=1, got %+v", agentInfo)
+	}
+
+	// Switching preference to local must not recommend cloud runtime
+	_ = f.pg.SetSetting(settingMobileDevicePreference, "local")
+	statusLocal := s.checkMobileDoctor(context.Background())
+	if got, _ := statusLocal["recommended_runtime"].(string); got == "cloud_real_android_mitm_and_frida" {
+		t.Fatalf("preference=local should not recommend cloud runtime, got %q", got)
+	}
+}
+
+func TestMobileCloudAPISettingsRegisterAndRelease(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg, dir: t.TempDir()}}
+
+	var seenPaths []string
+	var seenTok string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenPaths = append(seenPaths, r.URL.Path)
+		seenTok = r.Header.Get("X-Obsidra-Device-Token")
+		switch r.URL.Path {
+		case "/health":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "cloud_devices": []any{}, "cloud_count": 0, "ssh_available": true})
+		case "/cloud/register":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "device": map[string]any{"id": "vs-1", "serial": "localhost:63831", "key_set": true}})
+		case "/release":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "released": "localhost:63831", "device_type": "cloud_real", "tunnel_closed": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Cleanup(func() {
+		_, _ = f.pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2,$3,$4,$5)`,
+			settingMobileDeviceAgentURL, settingMobileDeviceAgentToken, settingMobileDevicePreference,
+			settingMobileVSPhoneToken, settingMobileVSPhoneUserID)
+	})
+
+	mux := http.NewServeMux()
+	s.registerMobileCloudRoutes(mux)
+
+	// 1. PUT /api/mobile/settings
+	secretTok := "SECRET_VSPHONE_TOKEN_NEVER_ECHO"
+	putBody, _ := json.Marshal(map[string]any{
+		"device_preference":  "cloud",
+		"device_agent_url":   srv.URL,
+		"device_agent_token": "tok123",
+		"vsphone_token":      secretTok,
+		"vsphone_user_id":    "59334283",
+	})
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPut, "/api/mobile/settings", bytes.NewReader(putBody)))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("PUT /api/mobile/settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), secretTok) {
+		t.Fatalf("vsphone_token leaked in GET/PUT response: %s", rec.Body.String())
+	}
+	var statusResp map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &statusResp)
+	if set, _ := statusResp["vsphone_token_set"].(bool); !set {
+		t.Fatalf("expected vsphone_token_set=true, got %+v", statusResp)
+	}
+	if pref, _ := statusResp["device_preference"].(string); pref != "cloud" {
+		t.Fatalf("expected device_preference=cloud, got %+v", statusResp)
+	}
+
+	// 2. POST /api/mobile/cloud/register
+	regBody, _ := json.Marshal(map[string]any{
+		"id":          "vs-1",
+		"ssh_command": "ssh s@129.227.134.130 -p 1824 -L 63831:localhost:1 -Nf",
+		"ssh_key":     "FAKE_KEY",
+	})
+	rec2 := httptest.NewRecorder()
+	mux.ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/mobile/cloud/register", bytes.NewReader(regBody)))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("POST /api/mobile/cloud/register status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+	if seenTok != "tok123" {
+		t.Fatalf("device agent token = %q, want tok123", seenTok)
+	}
+
+	// 3. mobile_shutdown_device returns non-destructive cloud message
+	tool := s.toolMobileShutdownDevice()
+	res, err := tool.Call(context.Background(), json.RawMessage(`{"task_id":"2533","serial":"localhost:63831"}`), nil)
+	if err != nil {
+		t.Fatalf("shutdown tool call err: %v", err)
+	}
+	if !strings.Contains(res.Flatten(), "SSH tunnel closed and pad remains registered") {
+		t.Fatalf("unexpected cloud shutdown tool output: %s", res.Flatten())
+	}
+}
