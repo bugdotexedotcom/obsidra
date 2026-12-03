@@ -133,6 +133,9 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			if _, err := s.m.pg.SetFindingTriageWithEvidence(f.ID, status, reason, a.MissingEvidence, "triager", a.DuplicateOf); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			if a.Status == "needs_evidence" {
+				s.notifyTaskNeedsEvidence(ctx, f, reason, a.MissingEvidence)
+			}
 			escalation := ""
 			if a.Status == "accepted" {
 				hypothesis := strings.TrimSpace(a.EscalationHypothesis)
@@ -157,4 +160,71 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			}
 			return actool.Text(fmt.Sprintf("finding %d triage=%s (db status %s%s)", f.ID, a.Status, status, escalation)), nil
 		})
+}
+
+// buildNeedsEvidenceHint renders a concise, actionable planner/worker handoff
+// carrying the exact proof items the triager asked for, so needs_evidence
+// findings never silently stall out of the exploration loop.
+func buildNeedsEvidenceHint(f *db.DBFinding, reason string, missing []string) string {
+	title := strings.TrimSpace(f.Name)
+	if title == "" {
+		title = strings.TrimSpace(f.VulnClass)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Triager marked finding #%d [%s] (%s) as needs_evidence.", f.ID, f.VulnClass, title)
+	if len(missing) > 0 {
+		b.WriteString(" Missing proof required to confirm: ")
+		for i, item := range missing {
+			if i >= 4 {
+				break
+			}
+			if i > 0 {
+				b.WriteString(" | ")
+			}
+			fmt.Fprintf(&b, "(%d) %s", i+1, strings.TrimSpace(item))
+		}
+		b.WriteString(".")
+	} else if r := strings.TrimSpace(reason); r != "" {
+		if len(r) > 300 {
+			r = r[:300] + "..."
+		}
+		fmt.Fprintf(&b, " Reason: %s.", r)
+	}
+	fmt.Fprintf(&b, " Dispatch a focused worker to gather this exact proof/control, bind it with bind_finding_traffic(finding_id=%d), and re-verify instead of leaving it stranded.", f.ID)
+	out := b.String()
+	if len(out) > 1400 {
+		out = out[:1400] + "..."
+	}
+	return out
+}
+
+// notifyTaskNeedsEvidence closes the triager -> planner feedback loop: when
+// triager marks a finding needs_evidence, emit one deduplicated hint into the
+// owning task's exploration graph and wake its planner.
+func (s *Server) notifyTaskNeedsEvidence(ctx context.Context, f *db.DBFinding, reason string, missing []string) {
+	if s == nil || s.m == nil || s.m.pg == nil || f == nil || f.TaskID == nil || *f.TaskID <= 0 {
+		return
+	}
+	taskID := *f.TaskID
+	var expID int64
+	if err := s.m.pg.QueryRowContext(ctx, `SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil || expID <= 0 {
+		return
+	}
+	dedup := fmt.Sprintf("triage_needs_evidence|f%d|ev%d", f.ID, f.EvidenceVersion)
+	var existing int
+	_ = s.m.pg.QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing)
+	if existing > 0 {
+		return
+	}
+	text := buildNeedsEvidenceHint(f, reason, missing)
+	_, _ = s.m.pg.Exploration(expID).AddNode(db.KindHint, map[string]any{
+		"text":             text,
+		"dedup_key":        dedup,
+		"finding_id":       f.ID,
+		"evidence_version": f.EvidenceVersion,
+		"missing_evidence": missing,
+	}, 0, "active", "triager", nil)
+	if t, ok := s.m.Task(fmt.Sprintf("%d", taskID)); ok && t != nil {
+		t.Notify()
+	}
 }

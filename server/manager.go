@@ -730,7 +730,7 @@ func (m *Manager) syncBrowserMCPProxy() {
 	proxy := m.ProxyAddr()  // "" when capture off
 	cert := m.ProxyCACert() // "" when capture off
 
-	args, captureEnv := browserProxyArgs(decodeStrSlice(srv.Args), proxy, cert)
+	args, captureEnv := browserProxyArgs(ensureBrowserIsolatedArg(decodeStrSlice(srv.Args)), proxy, cert)
 	// Keep the rest of the MCP's environment: only the capture-owned key is ours to set or clear.
 	env := decodeStrMap(srv.Env)
 	delete(env, "NODE_EXTRA_CA_CERTS")
@@ -762,6 +762,22 @@ func (m *Manager) syncBrowserMCPProxy() {
 // against the pinned Playwright: the same page fails with that error without the flag and returns 200
 // with it. With capture off both the proxy and the flag are removed, so the browser never keeps
 // trusting certificates for traffic that is not being recorded.
+// ensureBrowserIsolatedArg guarantees playwright-mcp runs with --isolated unless
+// the operator explicitly pinned --user-data-dir. Without --isolated, concurrent
+// workers collide on /root/.cache/ms-playwright-mcp/mcp-chrome-* (observed live:
+// 44/49 ExecuteExtraTool crashes).
+func ensureBrowserIsolatedArg(args []string) []string {
+	for _, a := range args {
+		if a == "--isolated" || a == "--user-data-dir" || strings.HasPrefix(a, "--user-data-dir=") {
+			return args
+		}
+	}
+	out := make([]string, 0, len(args)+1)
+	out = append(out, args...)
+	out = append(out, "--isolated")
+	return out
+}
+
 func browserProxyArgs(args []string, proxy, cert string) ([]string, map[string]string) {
 	out := stripProxyArgs(args)
 	env := map[string]string{}

@@ -299,6 +299,9 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 		// The release container runs as root; Chromium cannot start with its
 		// sandbox enabled there.
 		"--no-sandbox",
+		// Isolate browser contexts per MCP session so concurrent workers do not
+		// collide on /root/.cache/ms-playwright-mcp/mcp-chrome-* ("Browser is already in use").
+		"--isolated",
 		"--user-agent", requestpolicy.DefaultAssessmentUserAgent,
 	})
 	if err != nil {
