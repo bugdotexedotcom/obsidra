@@ -18,12 +18,14 @@ and handles:
   - Opt-in local Android AVD / iOS Simulator fallback when prefer="local"
 """
 import argparse
+import atexit
 import datetime
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -266,7 +268,33 @@ class Provisioner:
         self._load_cloud_devices()
         self._load_vsphone_account()
         if start_adb:
+            self._reap_orphaned_tunnels()
             self._ensure_adb_all_interfaces()
+
+    def _reap_orphaned_tunnels(self):
+        """Terminate any stale ssh processes left behind by a prior crashed/restarted device-agent."""
+        marker = "UserKnownHostsFile=%s" % self.known_hosts_path
+        try:
+            out = subprocess.run(["ps", "-eo", "pid,comm,args"], capture_output=True, text=True, timeout=10).stdout
+            for line in out.splitlines()[1:]:
+                parts = line.strip().split(None, 2)
+                if len(parts) < 3:
+                    continue
+                pid_s, comm, args = parts
+                if os.path.basename(comm) != "ssh" or marker not in args:
+                    continue
+                try:
+                    os.kill(int(pid_s), signal.SIGTERM)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    def shutdown_all_tunnels(self):
+        """Cleanly terminate all managed SSH tunnel child processes on agent exit."""
+        with self.lock:
+            for dev_id in list(self.cloud_procs.keys()):
+                self._stop_tunnel_locked(dev_id)
 
     def _ensure_askpass_helper(self):
         os.makedirs(self.data_root, exist_ok=True)
@@ -1301,6 +1329,14 @@ def main():
     os.makedirs(os.path.join(os.path.abspath(args.data_root), "mobile"), exist_ok=True)
     PROVISIONER = Provisioner(args.data_root, args.avd, args.boot_timeout,
                               lambda m: sys.stderr.write("device-agent: " + m + "\n"))
+    atexit.register(PROVISIONER.shutdown_all_tunnels)
+
+    def _handle_sig(signum, _frame):
+        PROVISIONER.shutdown_all_tunnels()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _handle_sig)
+    signal.signal(signal.SIGINT, _handle_sig)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     sys.stderr.write("device-agent: listening on %s:%d (avd=%s data=%s cloud=%d)\n" % (
         args.host, args.port, args.avd, args.data_root, len(PROVISIONER.cloud_devices)))

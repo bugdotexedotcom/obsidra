@@ -206,6 +206,18 @@ class TestDeviceAgentCloud(unittest.TestCase):
         self.assertEqual(p.cloud_devices["PAD_HK_16"]["meta"]["phone_number"], "+85245710003")
         self.assertEqual(p.cloud_devices["PAD_HK_16"]["ssh_key"], "REFRESHED_24H_KEY==")
 
+    def test_shutdown_all_tunnels_terminates_all_managed_ssh_procs(self):
+        p = self._make_prov()
+        p1, p2 = MagicMock(), MagicMock()
+        p1.poll.return_value = None
+        p2.poll.return_value = None
+        p.cloud_procs["pad-1"] = p1
+        p.cloud_procs["pad-2"] = p2
+        p.shutdown_all_tunnels()
+        p1.terminate.assert_called_once()
+        p2.terminate.assert_called_once()
+        self.assertEqual(len(p.cloud_procs), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
