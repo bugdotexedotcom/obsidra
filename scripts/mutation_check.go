@@ -75,12 +75,12 @@ var mutants = []mutant{
 		testRun: "TestWAFBreakerExponentialBackoffRetryAfterAndApp403Distinction",
 	},
 	{
-		name:    "cold_reader_mutating_tool_leak",
+		name:    "cold_owner_mutating_tool_leak",
 		file:    "server/cold_review.go",
 		find:    `MaxTokens: 900,`,
 		replace: `MaxTokens: 900, Tools: []llm.ToolSchema{{Name: "update_finding_report"}},`,
 		pkg:     "./server",
-		testRun: "TestColdReaderHasZeroToolsAndRejectsDecoy",
+		testRun: "TestColdOwnerHasZeroToolsAndVetoesDecoy",
 	},
 }
 

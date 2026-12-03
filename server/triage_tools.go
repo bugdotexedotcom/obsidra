@@ -71,7 +71,7 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			"duplicate_of":          map[string]any{"type": "integer", "description": "canonical finding id for duplicate"},
 			"escalation_hypothesis": strParam("accepted only: one concrete higher-impact chain hypothesis for the planner; required for critical findings to be escalation candidates"),
 		}, "finding_id", "status", "reason"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				FindingID            int64    `json:"finding_id"`
 				Status               string   `json:"status"`
@@ -103,6 +103,9 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 				}
 				if vs != db.VerificationVerified {
 					return actool.Errorf(fmt.Sprintf("accepted requires verified evidence (POE L3+ and verbatim proof quotes, or a passing host-executed artifact receipt); current verification=%q poe=%d note=%s. For a finding whose proof is a file, not HTTP traffic (APK/IPA/binary/offline crypto), call record_artifact_receipt(artifact_url inside scope, command reading $ARTIFACT_FILE, expected output) and accept once it verifies.", vs, poe, note)), nil
+				}
+				if veto := s.coldOwnerAcceptVeto(ctx, f); veto != "" {
+					return actool.Errorf(veto), nil
 				}
 				status = db.FindingConfirmed
 			case "quarantined":
