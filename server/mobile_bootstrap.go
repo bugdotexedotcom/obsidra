@@ -217,6 +217,7 @@ if [ -d /apex/com.android.conscrypt/cacerts ]; then
     chmod 644 /apex/com.android.conscrypt/cacerts/%s
   fi
   test -f /apex/com.android.conscrypt/cacerts/%s
+  rm -rf /data/local/tmp/obsidra_cacerts "$CERT"
   echo APEX
 else
   if ! mount | grep -q "tmpfs on /system/etc/security/cacerts"; then
@@ -233,6 +234,7 @@ else
     chmod 644 /system/etc/security/cacerts/%s
   fi
   test -f /system/etc/security/cacerts/%s
+  rm -rf /data/local/tmp/obsidra_cacerts "$CERT"
   echo SYS
 fi`, remoteCert, certName, certName, certName, certName, certName, certName, certName, certName, certName)
 

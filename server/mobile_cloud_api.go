@@ -22,6 +22,7 @@ func (s *Server) registerMobileCloudRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/mobile/cloud/disconnect", s.mobileCloudDisconnect)
 	mux.HandleFunc("DELETE /api/mobile/cloud/{id}", s.mobileCloudRemove)
 	mux.HandleFunc("POST /api/mobile/cloud/bootstrap", s.mobileCloudBootstrap)
+	mux.HandleFunc("POST /api/mobile/cloud/lease/release", s.mobileCloudReleaseLeases)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/list", s.mobileVSPhoneList)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/sync", s.mobileVSPhoneSync)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/refresh", s.mobileVSPhoneRefresh)

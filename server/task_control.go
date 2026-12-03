@@ -123,6 +123,9 @@ func (s *Server) applyTaskControlWithCause(t *Task, action string, pauseCause er
 			pauseCause = agent.AbortPausedByUser
 		}
 		s.engine.Pause(t.ID, pauseCause)
+		// A paused task is no longer using its cloud device: release the lease so another task
+		// can take the pad (and the SSH tunnel closes). Backstop: device_agent also TTL-expires leases.
+		go s.releaseMobileLeasesForTask(t.ID)
 		if err := s.m.ApplyTaskPause(t.ID); err != nil {
 			if !wasEnginePaused && !wasQueued {
 				s.engine.Resume(t)

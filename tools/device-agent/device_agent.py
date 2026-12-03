@@ -232,15 +232,68 @@ def match_region(dev, want_region):
     return any(tok in hay for tok in tokens)
 
 
+def _parse_ver_tuple(raw):
+    s = (raw or "").strip().lower().replace("android", "").strip()
+    m = re.match(r"^(\d+)(?:\.(\d+))?$", s)
+    if not m:
+        return None
+    return (int(m.group(1)), int(m.group(2) or 0))
+
+
 def match_android_version(dev, want_ver):
     want = (want_ver or "").strip().lower().replace("android", "").strip()
     if not want:
         return True
     meta = dev.get("meta") or {}
-    have = str(dev.get("android_version") or meta.get("android_version") or "").strip().lower().replace("android", "").strip()
-    if not have:
+    have_raw = str(dev.get("android_version") or meta.get("android_version") or "").strip().lower().replace("android", "").strip()
+    have = _parse_ver_tuple(have_raw)
+    if have is None:
         return False
-    return have == want or have.startswith(want + ".")
+
+    # Range syntax: "12-15" (inclusive)
+    rm = re.match(r"^(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)$", want)
+    if rm:
+        lo = _parse_ver_tuple(rm.group(1))
+        hi = _parse_ver_tuple(rm.group(2))
+        return lo is not None and hi is not None and lo <= have <= hi
+
+    # Suffix syntax: "13+"
+    if want.endswith("+"):
+        lo = _parse_ver_tuple(want[:-1])
+        return lo is not None and have >= lo
+
+    # Comparator syntax: ">=12", "<=15", ">11", "<16", "=12"
+    cm = re.match(r"^(>=|<=|>|<|=)\s*(\d+(?:\.\d+)?)$", want)
+    if cm:
+        op, rhs_s = cm.group(1), cm.group(2)
+        rhs = _parse_ver_tuple(rhs_s)
+        if rhs is None:
+            return False
+        if op == ">=":
+            return have >= rhs
+        if op == "<=":
+            return have <= rhs
+        if op == ">":
+            return have > rhs
+        if op == "<":
+            return have < rhs
+        return have == rhs
+
+    # Exact major or major.minor match: "12" matches "12" or "12.1"
+    exact = _parse_ver_tuple(want)
+    if exact is None:
+        return False
+    if "." not in want:
+        return have[0] == exact[0]
+    return have == exact
+
+
+def _is_adb_transport_error(exc):
+    s = str(exc or "").lower()
+    for pat in ("not found", "device offline", "closed", "broken pipe", "protocol fault", "cannot connect", "unauthorized", "no devices"):
+        if pat in s:
+            return True
+    return False
 
 
 class Provisioner:
@@ -253,23 +306,74 @@ class Provisioner:
         self.ssh = find_tool("ssh", optional=True)
         self.xcrun = find_tool("xcrun", "XCODE_HOME", optional=True)
         self.log = logger
-        self.lock = threading.Lock()
+        # Lock hierarchy (strict, deadlock-free):
+        #   1. Per-device lock (self._device_lock(key)) is ALWAYS acquired OUTER, held across slow SSH/ADB/install I/O.
+        #   2. self.lock is ALWAYS a short INNER state lock (dict reads/writes + atomic JSON saves ONLY).
+        #   NEVER acquire a device lock while holding self.lock.
+        self.lock = threading.RLock()
+        self._dev_locks = {}
 
         self.cloud_state_path = os.path.join(self.data_root, "cloud_devices.json")
+        self.leases_state_path = os.path.join(self.data_root, "leases.json")
         self.vsphone_acct_path = os.path.join(self.data_root, "vsphone_account.json")
         self.known_hosts_path = os.path.join(self.data_root, "cloud_known_hosts")
         self.askpass_path = os.path.join(self.data_root, ".obsidra-ssh-askpass")
         self.cloud_devices = {}   # id -> dict (contains ssh_key internally; never returned over HTTP)
         self.vsphone_account = {} # {"token": str, "user_id": str} (0600 on disk; never returned)
         self.cloud_procs = {}     # id -> subprocess.Popen
-        self.leases = {}          # serial -> {"task_id": str, "leased_at": float, ...}
+        self.leases = {}          # serial -> {"task_id", "leased_at", "lease_seconds", "device_id", ...}
+        self.pending_leases = {}  # dev_id -> task_id (in-flight reservation while connecting/installing)
+        # A lease must not outlive the run that took it: without a TTL a crashed/cancelled
+        # task wedges a paid cloud device (and its SSH tunnel) until the agent restarts, and
+        # starves every later task. Live evidence: two of 19 pads stayed leased to dead tasks.
+        self.lease_ttl = int(os.environ.get("OBSIDRA_MOBILE_LEASE_TTL", "7200"))
 
         self._ensure_askpass_helper()
         self._load_cloud_devices()
         self._load_vsphone_account()
+        self._load_leases()
         if start_adb:
             self._reap_orphaned_tunnels()
             self._ensure_adb_all_interfaces()
+
+    def _device_lock(self, key):
+        with self.lock:
+            lk = self._dev_locks.get(key)
+            if lk is None:
+                lk = threading.Lock()
+                self._dev_locks[key] = lk
+            return lk
+
+    def _load_leases(self):
+        if not os.path.isfile(self.leases_state_path):
+            return
+        try:
+            with open(self.leases_state_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict):
+                return
+            now = time.time()
+            kept = {}
+            for serial, lease in data.items():
+                if not isinstance(lease, dict):
+                    continue
+                ttl = int(lease.get("lease_seconds") or self.lease_ttl)
+                if ttl > 0 and now - float(lease.get("leased_at") or 0) >= ttl:
+                    continue
+                kept[serial] = lease
+            self.leases = kept
+            if len(kept) != len(data):
+                self._save_leases()
+        except Exception as exc:
+            self.log("warning: failed reading %s: %s" % (self.leases_state_path, exc))
+
+    def _save_leases(self):
+        os.makedirs(self.data_root, exist_ok=True)
+        tmp = self.leases_state_path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(self.leases, f, indent=2, sort_keys=True)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, self.leases_state_path)
 
     def _reap_orphaned_tunnels(self):
         """Terminate any stale ssh processes left behind by a prior crashed/restarted device-agent."""
@@ -464,8 +568,31 @@ class Provisioner:
             headers=headers,
             method="POST" if body is not None else "GET",
         )
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        # VSPhone intermittently answers HTTP 200 + {"code":500,"msg":"System is busy"} or 5xx.
+        # Retry with backoff so a transient blip does not fail a whole sync/refresh.
+        last_err = None
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    out = json.loads(resp.read().decode("utf-8"))
+                if isinstance(out, dict) and out.get("code") in (500, 502, 503, 504) and attempt < 2:
+                    last_err = RuntimeError("vsphone busy: %s" % out.get("msg"))
+                    time.sleep(1.0 + attempt)
+                    continue
+                return out
+            except urllib.error.HTTPError as exc:
+                if exc.code in (500, 502, 503, 504) and attempt < 2:
+                    last_err = exc
+                    time.sleep(1.0 + attempt)
+                    continue
+                raise
+            except urllib.error.URLError as exc:
+                if attempt < 2:
+                    last_err = exc
+                    time.sleep(1.0 + attempt)
+                    continue
+                raise
+        raise last_err if last_err else RuntimeError("vsphone request failed")
 
     def _refresh_vsphone_pad_adb_locked(self, dev_id):
         """Zero-copy-paste auto-fetch/auto-refresh of VSPhone 24h SSH+ADB tunnel & SIM/IP metadata."""
@@ -764,17 +891,118 @@ class Provisioner:
             self._run([self.adb, "-s", serial, "shell", "pkill -x frida-server 2>/dev/null || killall frida-server 2>/dev/null || true"], timeout=10)
         except Exception:
             pass
+        # Remove platform artifacts from /data/local/tmp: hardened apps scan that directory for
+        # root/tamper indicators (live proof: Pay-Lite root-guards on leftover frida-server / CA files).
+        try:
+            self._run([self.adb, "-s", serial, "shell",
+                       "rm -rf /data/local/tmp/frida-server /data/local/tmp/frida-server.gz "
+                       "/data/local/tmp/obsidra_cacerts /data/local/tmp/obsidra_install.apk "
+                       "/data/local/tmp/*.0 2>/dev/null || true"], timeout=15)
+        except Exception:
+            pass
         if cleanup_package:
             try:
                 self._run([self.adb, "-s", serial, "shell", "pm", "clear", cleanup_package], timeout=20)
             except Exception:
                 pass
 
+    def _pop_expired_leases_locked(self):
+        """Pop and persist expired leases under self.lock without running slow ADB I/O under the lock."""
+        now = time.time()
+        expired = []
+        for serial, lease in list(self.leases.items()):
+            ttl = int(lease.get("lease_seconds") or self.lease_ttl)
+            if ttl <= 0:
+                continue
+            if now - float(lease.get("leased_at") or 0) >= ttl:
+                dev_id, _ = self._find_cloud_by_serial(serial)
+                expired.append((serial, lease, dev_id))
+                self.leases.pop(serial, None)
+        if expired:
+            self._save_leases()
+        return expired
+
+    def _teardown_released_serial(self, serial, dev_id, cleanup_package=""):
+        lock_key = dev_id or serial or "__local__"
+        with self._device_lock(lock_key):
+            try:
+                if serial and serial in self._devices():
+                    self._cleanup_cloud_device_locked(serial, cleanup_package)
+                if serial:
+                    self._run([self.adb, "disconnect", serial], timeout=10)
+            except Exception:
+                pass
+            if dev_id:
+                with self.lock:
+                    self._stop_tunnel_locked(dev_id)
+
+    def _reap_expired_leases(self):
+        """Reap expired leases: fast pop under self.lock, slow ADB/SSH teardown outside self.lock."""
+        with self.lock:
+            expired = self._pop_expired_leases_locked()
+        now = time.time()
+        for serial, lease, dev_id in expired:
+            self.log("lease expired for %s (task %s, held %ds); releasing"
+                     % (serial, lease.get("task_id") or "-", int(now - float(lease.get("leased_at") or 0))))
+            self._teardown_released_serial(serial, dev_id)
+        return [s for s, _, _ in expired]
+
+    def _check_lease_conflict_locked(self, dev_id, task_id, force=False):
+        """Prevent double-booking a pad already leased or reserved by another task."""
+        if force:
+            return
+        pending_owner = self.pending_leases.get(dev_id)
+        if pending_owner and (not task_id or pending_owner != task_id):
+            raise RuntimeError("cloud device %s is currently leased by task %s (in-flight)" % (dev_id, pending_owner))
+        dev = self.cloud_devices.get(dev_id)
+        ser = self._cloud_serial(dev) if dev else ""
+        lease = self.leases.get(ser) if ser else None
+        if not lease:
+            for l in self.leases.values():
+                if l.get("device_id") == dev_id:
+                    lease = l
+                    break
+        if lease:
+            owner = str(lease.get("task_id") or "")
+            if owner and (not task_id or owner != task_id):
+                raise RuntimeError("cloud device %s is currently leased by task %s" % (dev_id, owner))
+
+    def release_leases_by_task(self, req):
+        """Release every lease owned by a task (called when a task stops, so pads never wedge)."""
+        task_id = str(req.get("task_id") or "").strip()
+        if not task_id:
+            raise ValueError("task_id is required")
+        to_release = []
+        with self.lock:
+            for serial, lease in list(self.leases.items()):
+                if str(lease.get("task_id") or "") != task_id:
+                    continue
+                dev_id, _ = self._find_cloud_by_serial(serial)
+                if not dev_id:
+                    dev_id = lease.get("device_id") or None
+                self.leases.pop(serial, None)
+                to_release.append((serial, dev_id))
+            if to_release:
+                self._save_leases()
+        released = []
+        for serial, dev_id in to_release:
+            self._teardown_released_serial(serial, dev_id)
+            released.append({"serial": serial, "device_id": dev_id or ""})
+        return {"ok": True, "task_id": task_id, "released": released}
+
     def _sanitize_cloud_record(self, dev_id, dev, connected_serials=None):
-        serial = self._cloud_serial(dev)
-        alive = bool(serial and self._tunnel_alive(dev_id) and self._port_listening(dev.get("local_port")))
-        adb_ready = bool(alive and (serial in connected_serials if connected_serials is not None else serial in self._devices()))
-        lease = self.leases.get(serial) if serial else None
+        full_serial = self._cloud_serial(dev)
+        alive = bool(full_serial and self._tunnel_alive(dev_id) and self._port_listening(dev.get("local_port")))
+        # Never hand out a serial for a dead tunnel: hosts would `adb -s localhost:<dead>` and hang.
+        serial = full_serial if alive else ""
+        adb_ready = bool(alive and (full_serial in connected_serials if connected_serials is not None else full_serial in self._devices()))
+        lease = self.leases.get(full_serial) if full_serial else None
+        if not lease:
+            for l in self.leases.values():
+                if l.get("device_id") == dev_id:
+                    lease = l
+                    break
+        leased_by = (lease.get("task_id", "") if lease else "") or self.pending_leases.get(dev_id, "")
         return {
             "id": dev_id,
             "provider": dev.get("provider", "vsphone"),
@@ -796,14 +1024,15 @@ class Provisioner:
             "pad_expire_ms": int(dev.get("pad_expire_ms") or 0),
             "tunnel_alive": alive,
             "connected": adb_ready,
-            "leased_by": lease.get("task_id", "") if lease else "",
+            "leased_by": leased_by,
             "meta": dev.get("meta") or {},
             "last_connected_at": dev.get("last_connected_at", 0),
         }
 
     def list_cloud_devices(self):
+        self._reap_expired_leases()
+        connected = set(self._devices())
         with self.lock:
-            connected = set(self._devices())
             items = [self._sanitize_cloud_record(k, v, connected) for k, v in sorted(self.cloud_devices.items())]
             return {
                 "ok": True,
@@ -870,13 +1099,58 @@ class Provisioner:
 
     def connect_cloud_device(self, req):
         dev_id = (req.get("id") or req.get("device_id") or req.get("pad_code") or "").strip()
+        android_version = str(req.get("android_version") or "").strip()
+        region = (req.get("region") or "").strip()
+        task_id = str(req.get("task_id") or "").strip()
+        force = bool(req.get("force", False))
+        self._reap_expired_leases()
+
+        if dev_id:
+            with self.lock:
+                if dev_id not in self.cloud_devices:
+                    raise RuntimeError("unknown cloud device %r" % (dev_id,))
+                self._check_lease_conflict_locked(dev_id, task_id, force=force)
+                self.pending_leases[dev_id] = task_id or "__connect__"
+            try:
+                with self._device_lock(dev_id):
+                    self._connect_cloud_locked(dev_id)
+                with self.lock:
+                    rec = self._sanitize_cloud_record(dev_id, self.cloud_devices[dev_id])
+                    return {"ok": True, "device": rec}
+            finally:
+                with self.lock:
+                    self.pending_leases.pop(dev_id, None)
+
         with self.lock:
-            if not dev_id:
-                if not self.cloud_devices:
-                    raise RuntimeError("no cloud devices registered")
-                dev_id = sorted(self.cloud_devices.keys())[0]
-            self._connect_cloud_locked(dev_id)
-            rec = self._sanitize_cloud_record(dev_id, self.cloud_devices[dev_id])
+            if not self.cloud_devices:
+                raise RuntimeError("no cloud devices registered")
+            candidates = self._pick_cloud_candidate_locked(task_id, android_version=android_version, region=region)
+        if not candidates:
+            raise RuntimeError("no available cloud device matching android_version=%r region=%r"
+                               % (android_version, region))
+        errors = []
+        chosen = ""
+        for cand in candidates:
+            with self.lock:
+                try:
+                    self._check_lease_conflict_locked(cand, task_id, force=force)
+                except RuntimeError:
+                    continue
+                self.pending_leases[cand] = task_id or "__connect__"
+            try:
+                with self._device_lock(cand):
+                    self._connect_cloud_locked(cand)
+                chosen = cand
+                break
+            except Exception as exc:
+                errors.append("%s: %s" % (cand, exc))
+            finally:
+                with self.lock:
+                    self.pending_leases.pop(cand, None)
+        if not chosen:
+            raise RuntimeError("cloud device connect failed: %s" % "; ".join(errors[:3]))
+        with self.lock:
+            rec = self._sanitize_cloud_record(chosen, self.cloud_devices[chosen])
             return {"ok": True, "device": rec}
 
     def disconnect_cloud_device(self, req):
@@ -888,15 +1162,12 @@ class Provisioner:
                 dev_id, _ = self._find_cloud_by_serial(serial)
             if not dev_id or dev_id not in self.cloud_devices:
                 raise RuntimeError("unknown cloud device %r" % (dev_id or serial,))
-            dev = self.cloud_devices[dev_id]
-            ser = self._cloud_serial(dev)
-            if ser and ser in self._devices():
-                self._cleanup_cloud_device_locked(ser, cleanup_pkg)
-            if ser:
-                self._run([self.adb, "disconnect", ser], timeout=10)
-                self.leases.pop(ser, None)
-            self._stop_tunnel_locked(dev_id)
-            rec = self._sanitize_cloud_record(dev_id, dev)
+            ser = self._cloud_serial(self.cloud_devices[dev_id])
+            if ser and self.leases.pop(ser, None) is not None:
+                self._save_leases()
+        self._teardown_released_serial(ser, dev_id, cleanup_pkg)
+        with self.lock:
+            rec = self._sanitize_cloud_record(dev_id, self.cloud_devices[dev_id])
             return {"ok": True, "device": rec}
 
     def remove_cloud_device(self, req):
@@ -904,15 +1175,12 @@ class Provisioner:
         with self.lock:
             if dev_id not in self.cloud_devices:
                 raise RuntimeError("unknown cloud device %r" % (dev_id,))
-            dev = self.cloud_devices[dev_id]
-            ser = self._cloud_serial(dev)
-            if ser and ser in self._devices():
-                self._cleanup_cloud_device_locked(ser)
-            if ser:
-                self._run([self.adb, "disconnect", ser], timeout=10)
-                self.leases.pop(ser, None)
-            self._stop_tunnel_locked(dev_id)
-            del self.cloud_devices[dev_id]
+            ser = self._cloud_serial(self.cloud_devices[dev_id])
+            if ser and self.leases.pop(ser, None) is not None:
+                self._save_leases()
+        self._teardown_released_serial(ser, dev_id)
+        with self.lock:
+            self.cloud_devices.pop(dev_id, None)
             self._save_cloud_devices()
             return {"ok": True, "removed": dev_id}
 
@@ -1000,12 +1268,15 @@ class Provisioner:
         serial = (req.get("serial") or "").strip()
         proxy = (req.get("proxy") or "").strip()
         proxy_port = req.get("proxy_port")
+        if not serial:
+            devices = self._devices()
+            if not devices:
+                raise RuntimeError("no connected Android device")
+            serial = devices[0]
         with self.lock:
-            if not serial:
-                devices = self._devices()
-                if not devices:
-                    raise RuntimeError("no connected Android device")
-                serial = devices[0]
+            dev_id, _ = self._find_cloud_by_serial(serial)
+        lock_key = dev_id or serial
+        with self._device_lock(lock_key):
             val, mode = self._apply_proxy_locked(serial, proxy, proxy_port)
             return {"ok": True, "serial": serial, "http_proxy": val, "proxy_mode": mode}
 
@@ -1036,27 +1307,34 @@ class Provisioner:
             self._run([self.xcrun, "simctl", "boot", chosen_udid], timeout=60, check=True)
         return {"ok": True, "serial": chosen_udid, "platform": "ios", "package": (req.get("package") or "")}
 
-    def _pick_cloud_candidate_locked(self, task_id, android_version="", region=""):
+    def _pick_cloud_candidate_locked(self, task_id, android_version="", region="", connected=None):
         """Rank unleased (or same-task-leased) cloud devices matching requested capabilities."""
         candidates = []
-        connected = set(self._devices())
+        if connected is None:
+            connected = set(self._devices())
         has_vs_tok = bool((self.vsphone_account.get("token") or "").strip())
         for dev_id, dev in sorted(self.cloud_devices.items()):
             if not match_android_version(dev, android_version):
                 continue
             if not match_region(dev, region):
                 continue
-            # Must either have tunnel creds or be auto-refreshable via VSPhone token
             if not (dev.get("ssh_host") and dev.get("ssh_key")) and not (has_vs_tok and (dev.get("pad_code") or "").strip()):
+                continue
+            pending_owner = self.pending_leases.get(dev_id)
+            if pending_owner and (not task_id or pending_owner != task_id):
                 continue
             ser = self._cloud_serial(dev)
             lease = self.leases.get(ser) if ser else None
-            if lease and lease.get("task_id") and task_id and lease["task_id"] != task_id:
+            if not lease:
+                for l in self.leases.values():
+                    if l.get("device_id") == dev_id:
+                        lease = l
+                        break
+            if lease and lease.get("task_id") and (not task_id or lease["task_id"] != task_id):
                 continue
             same_task = bool(lease and task_id and lease.get("task_id") == task_id)
             is_conn = bool(ser and ser in connected and self._tunnel_alive(dev_id))
             has_creds = bool(dev.get("ssh_host") and dev.get("ssh_key"))
-            # Prefer: 1) same task, 2) already connected, 3) already has creds, 4) longest pad expiry
             score = (
                 0 if same_task else 1,
                 0 if is_conn else 1,
@@ -1068,15 +1346,98 @@ class Provisioner:
         candidates.sort(key=lambda x: x[0])
         return [c[1] for c in candidates]
 
-    def ensure(self, req):
-        if (req.get("platform") or "").strip().lower() == "ios":
-            with self.lock:
-                return self._ensure_ios(req)
+    def _run_cloud_op_with_heal(self, dev_id, serial, fn):
+        """Run a cloud ADB op; if the SSH/ADB transport drops mid-op, heal tunnel once and retry."""
+        try:
+            return serial, fn(serial)
+        except Exception as exc:
+            if not dev_id or not _is_adb_transport_error(exc):
+                raise
+            self.log("cloud ADB transport error on %s (%s); healing tunnel and retrying once: %s" % (dev_id, serial, exc))
+            new_serial, _ = self._connect_cloud_locked(dev_id)
+            return new_serial, fn(new_serial)
+
+    def _prepare_and_install_device(self, serial, device_type, chosen_dev_id, meta, req, cloud_errors):
         apk_rel = (req.get("apk") or "").strip()
         package = (req.get("package") or "").strip()
-        avd = (req.get("avd") or "").strip() or self.avd
         proxy = (req.get("proxy") or "").strip()
         proxy_port = req.get("proxy_port")
+        task_id = (req.get("task_id") or "").strip()
+
+        # 4. Wire recording proxy cleanly for cloud (adb reverse) vs local (10.0.2.2)
+        device_proxy = ""
+        proxy_mode = ""
+        eff_port = parse_proxy_port(proxy, proxy_port)
+        if proxy or eff_port > 0:
+            if device_type == "cloud_real" and chosen_dev_id:
+                serial, (device_proxy, proxy_mode) = self._run_cloud_op_with_heal(
+                    chosen_dev_id, serial, lambda s: self._apply_proxy_locked(s, proxy, eff_port))
+            else:
+                device_proxy, proxy_mode = self._apply_proxy_locked(serial, proxy, eff_port)
+
+        # 4b. Tamper/cross-task hygiene: purge leftover artifacts in /data/local/tmp
+        try:
+            self._run([self.adb, "-s", serial, "shell",
+                       "rm -rf /data/local/tmp/frida-server /data/local/tmp/frida-server.gz "
+                       "/data/local/tmp/obsidra_cacerts /data/local/tmp/obsidra_install.apk "
+                       "/data/local/tmp/*.0 2>/dev/null || true"], timeout=15)
+        except Exception:
+            pass
+
+        # 5. Record & persist lease (0600)
+        lease_rec = {
+            "task_id": task_id,
+            "leased_at": time.time(),
+            "lease_seconds": int(req.get("lease_seconds") or self.lease_ttl),
+            "device_id": chosen_dev_id,
+            "is_cloud": device_type == "cloud_real",
+            "proxy_port": eff_port,
+            "package": package,
+        }
+        with self.lock:
+            self.leases[serial] = lease_rec
+            self._save_leases()
+
+        # 6. Install APK / verify package (with 1-retry tunnel heal for cloud devices)
+        if apk_rel:
+            apk = os.path.abspath(os.path.join(self.data_root, apk_rel))
+            if not os.path.isfile(apk):
+                raise RuntimeError("APK/XAPK not found under data root: %s" % apk)
+            if device_type == "cloud_real" and chosen_dev_id:
+                serial, _ = self._run_cloud_op_with_heal(
+                    chosen_dev_id, serial, lambda s: self._install_artifact(s, apk))
+                # If reconnect changed serial/dropped reverse, re-apply proxy & lease key
+                if eff_port > 0:
+                    device_proxy, proxy_mode = self._apply_proxy_locked(serial, proxy, eff_port)
+            else:
+                self._install_artifact(serial, apk)
+        installed = True
+        if package:
+            p = self._run([self.adb, "-s", serial, "shell", "pm", "list", "packages", package], timeout=30)
+            if package not in p.stdout:
+                if apk_rel:
+                    raise RuntimeError("package %s is not installed on %s after apk install" % (package, serial))
+                installed = False
+        resp = {
+            "ok": True,
+            "serial": serial,
+            "package": package or self._foreground_package(serial),
+            "installed": installed,
+            "device_type": device_type,
+            "device_id": chosen_dev_id,
+            "proxy_mode": proxy_mode,
+            "device_proxy": device_proxy,
+            "meta": meta,
+        }
+        if cloud_errors and device_type != "cloud_real":
+            resp["cloud_fallback_reason"] = "; ".join(cloud_errors)[:400]
+        return resp
+
+    def ensure(self, req):
+        if (req.get("platform") or "").strip().lower() == "ios":
+            with self._device_lock("__ios__"):
+                return self._ensure_ios(req)
+        avd = (req.get("avd") or "").strip() or self.avd
         prefer = (req.get("prefer") or "auto").strip().lower()
         if prefer not in ("auto", "cloud", "local"):
             prefer = "auto"
@@ -1084,123 +1445,102 @@ class Provisioner:
         android_version = str(req.get("android_version") or "").strip()
         region = (req.get("region") or "").strip()
         task_id = (req.get("task_id") or "").strip()
+        force = bool(req.get("force", False))
 
-        with self.lock:
-            serial = ""
-            device_type = "local_emulator"
-            chosen_dev_id = ""
-            meta = {}
-            cloud_errors = []
+        self._reap_expired_leases()
+        cloud_errors = []
 
-            # 1. Explicit cloud device_id / pad_code
-            if device_id:
-                serial, meta = self._connect_cloud_locked(device_id)
-                device_type = "cloud_real"
-                chosen_dev_id = device_id
-            # 2. Cloud fleet (capability-matched + auto-refreshing 24h SSH credentials)
-            elif prefer in ("cloud", "auto") and self.cloud_devices:
-                cands = self._pick_cloud_candidate_locked(task_id, android_version=android_version, region=region)
-                for cand_id in cands:
-                    try:
-                        serial, meta = self._connect_cloud_locked(cand_id)
-                        device_type = "cloud_real"
-                        chosen_dev_id = cand_id
-                        self.log("selected cloud device id=%s serial=%s" % (cand_id, serial))
-                        break
-                    except Exception as exc:
-                        cloud_errors.append("%s: %s" % (cand_id, exc))
-                if not serial and prefer == "cloud":
-                    if not cands:
-                        raise RuntimeError("no available cloud device matching android_version=%r region=%r" % (android_version, region))
-                    raise RuntimeError("cloud device provisioning failed: %s" % "; ".join(cloud_errors[:3]))
-            elif prefer == "cloud" and not self.cloud_devices:
+        # 1. Explicit cloud device_id / pad_code (enforces lease ownership to prevent double-booking!)
+        if device_id:
+            with self.lock:
+                if device_id not in self.cloud_devices:
+                    raise RuntimeError("unknown cloud device %r" % (device_id,))
+                self._check_lease_conflict_locked(device_id, task_id, force=force)
+                self.pending_leases[device_id] = task_id or "__ensure__"
+            try:
+                with self._device_lock(device_id):
+                    serial, meta = self._connect_cloud_locked(device_id)
+                    return self._prepare_and_install_device(serial, "cloud_real", device_id, meta, req, cloud_errors)
+            finally:
+                with self.lock:
+                    self.pending_leases.pop(device_id, None)
+
+        # 2. Cloud fleet (capability-matched, concurrent per-device locking, non-blocking /health!)
+        if prefer in ("cloud", "auto"):
+            connected_now = set(self._devices())
+            with self.lock:
+                has_cloud = bool(self.cloud_devices)
+                cands = self._pick_cloud_candidate_locked(task_id, android_version=android_version, region=region, connected=connected_now) if has_cloud else []
+            if prefer == "cloud" and not has_cloud:
                 raise RuntimeError("prefer=cloud requested, but no cloud devices are registered in device_agent")
+            for cand_id in cands:
+                # Atomically reserve candidate so concurrent tasks never pick the same pad
+                with self.lock:
+                    try:
+                        self._check_lease_conflict_locked(cand_id, task_id, force=force)
+                    except RuntimeError:
+                        continue
+                    self.pending_leases[cand_id] = task_id or "__ensure__"
+                try:
+                    with self._device_lock(cand_id):
+                        serial, meta = self._connect_cloud_locked(cand_id)
+                        self.log("selected cloud device id=%s serial=%s" % (cand_id, serial))
+                        return self._prepare_and_install_device(serial, "cloud_real", cand_id, meta, req, cloud_errors)
+                except Exception as exc:
+                    cloud_errors.append("%s: %s" % (cand_id, exc))
+                finally:
+                    with self.lock:
+                        self.pending_leases.pop(cand_id, None)
+            if prefer == "cloud":
+                if not cands and not cloud_errors:
+                    raise RuntimeError("no available cloud device matching android_version=%r region=%r" % (android_version, region))
+                raise RuntimeError("cloud device provisioning failed: %s" % "; ".join(cloud_errors[:3]))
 
-            # 3. Local emulator / USB fallback (only when prefer=local or auto without available cloud)
-            if not serial:
-                devices = [d for d in self._devices() if not self._is_cloud_serial(d)]
-                if devices:
-                    serial = devices[0]
-                    self.log("reusing local device %s" % serial)
-                else:
-                    self._start_emulator(avd)
-                    deadline = time.time() + self.boot_timeout
-                    while time.time() < deadline:
-                        time.sleep(3)
-                        devices = [d for d in self._devices() if not self._is_cloud_serial(d)]
-                        if devices:
-                            serial = devices[0]
-                            break
-                    if not serial:
-                        raise RuntimeError("emulator did not appear within %ds" % self.boot_timeout)
-                if not self._wait_boot(serial):
-                    raise RuntimeError("device %s did not finish booting" % serial)
-                device_type = "local_emulator" if serial.startswith("emulator-") else "local_usb"
-                meta = self._probe_device_meta(serial)
-
-            # 4. Wire recording proxy cleanly for cloud (adb reverse) vs local (10.0.2.2)
-            device_proxy = ""
-            proxy_mode = ""
-            eff_port = parse_proxy_port(proxy, proxy_port)
-            if proxy or eff_port > 0:
-                device_proxy, proxy_mode = self._apply_proxy_locked(serial, proxy, eff_port)
-
-            # 5. Record lease
-            self.leases[serial] = {
-                "task_id": task_id,
-                "leased_at": time.time(),
-                "device_id": chosen_dev_id,
-                "is_cloud": device_type == "cloud_real",
-                "proxy_port": eff_port,
-                "package": package,
-            }
-
-            # 6. Install APK / verify package
-            if apk_rel:
-                apk = os.path.abspath(os.path.join(self.data_root, apk_rel))
-                if not os.path.isfile(apk):
-                    raise RuntimeError("APK/XAPK not found under data root: %s" % apk)
-                self._install_artifact(serial, apk)
-            installed = True
-            if package:
-                p = self._run([self.adb, "-s", serial, "shell", "pm", "list", "packages", package], timeout=30)
-                if package not in p.stdout:
-                    if apk_rel:
-                        raise RuntimeError("package %s is not installed on %s after apk install" % (package, serial))
-                    installed = False
-            resp = {
-                "ok": True,
-                "serial": serial,
-                "package": package or self._foreground_package(serial),
-                "installed": installed,
-                "device_type": device_type,
-                "device_id": chosen_dev_id,
-                "proxy_mode": proxy_mode,
-                "device_proxy": device_proxy,
-                "meta": meta,
-            }
-            if cloud_errors and device_type != "cloud_real":
-                resp["cloud_fallback_reason"] = "; ".join(cloud_errors)[:400]
-            return resp
+        # 3. Local emulator / USB fallback (serialized only on __local__, never blocking cloud or /health)
+        with self._device_lock("__local__"):
+            devices = [d for d in self._devices() if not self._is_cloud_serial(d)]
+            serial = ""
+            if devices:
+                serial = devices[0]
+                self.log("reusing local device %s" % serial)
+            else:
+                self._start_emulator(avd)
+                deadline = time.time() + self.boot_timeout
+                while time.time() < deadline:
+                    time.sleep(3)
+                    devices = [d for d in self._devices() if not self._is_cloud_serial(d)]
+                    if devices:
+                        serial = devices[0]
+                        break
+                if not serial:
+                    raise RuntimeError("emulator did not appear within %ds" % self.boot_timeout)
+            if not self._wait_boot(serial):
+                raise RuntimeError("device %s did not finish booting" % serial)
+            device_type = "local_emulator" if serial.startswith("emulator-") else "local_usb"
+            meta = self._probe_device_meta(serial)
+            return self._prepare_and_install_device(serial, device_type, "", meta, req, cloud_errors)
 
     def health(self):
+        # Never hold self.lock across subprocess I/O so /health stays <20ms during 40s APK installs.
+        self._reap_expired_leases()
+        devs = self._devices()
+        connected = set(devs)
         with self.lock:
-            devs = self._devices()
-            connected = set(devs)
             cloud = [self._sanitize_cloud_record(k, v, connected) for k, v in sorted(self.cloud_devices.items())]
-            return {
-                "ok": True,
-                "service": "obsidra-device-agent",
-                "avd": self.avd,
-                "adb_devices": devs,
-                "cloud_devices": cloud,
-                "cloud_count": len(cloud),
-                "cloud_connected_count": sum(1 for c in cloud if c["connected"]),
-                "vsphone_auto_refresh": bool((self.vsphone_account.get("token") or "").strip()),
-                "ssh_available": bool(self.ssh),
-                "emulator_available": bool(self.emulator),
-                "ios_simctl": bool(self.xcrun),
-            }
+            vs_auto = bool((self.vsphone_account.get("token") or "").strip())
+        return {
+            "ok": True,
+            "service": "obsidra-device-agent",
+            "avd": self.avd,
+            "adb_devices": devs,
+            "cloud_devices": cloud,
+            "cloud_count": len(cloud),
+            "cloud_connected_count": sum(1 for c in cloud if c["connected"]),
+            "vsphone_auto_refresh": vs_auto,
+            "ssh_available": bool(self.ssh),
+            "emulator_available": bool(self.emulator),
+            "ios_simctl": bool(self.xcrun),
+        }
 
     def _foreground_package(self, serial):
         p = self._run([self.adb, "-s", serial, "shell", "dumpsys", "window"], timeout=20)
@@ -1218,18 +1558,24 @@ class Provisioner:
         cleanup_pkg = (req.get("cleanup_package") or "").strip()
         shutdown = bool(req.get("shutdown"))
         close_tunnel = bool(req.get("close_tunnel", shutdown))
+        if not serial:
+            return {"ok": True, "kept": "pool"}
         with self.lock:
-            if not serial:
-                return {"ok": True, "kept": "pool"}
             dev_id, _ = self._find_cloud_by_serial(serial)
-            if dev_id or self._is_cloud_serial(serial):
+            is_cloud = bool(dev_id or self._is_cloud_serial(serial))
+        lock_key = dev_id if dev_id else (serial if is_cloud else "__local__")
+        with self._device_lock(lock_key):
+            if is_cloud:
                 if serial in self._devices():
                     self._cleanup_cloud_device_locked(serial, cleanup_pkg)
-                self.leases.pop(serial, None)
+                with self.lock:
+                    if self.leases.pop(serial, None) is not None:
+                        self._save_leases()
                 tunnel_closed = False
                 if close_tunnel and dev_id:
                     self._run([self.adb, "disconnect", serial], timeout=10)
-                    self._stop_tunnel_locked(dev_id)
+                    with self.lock:
+                        self._stop_tunnel_locked(dev_id)
                     tunnel_closed = True
                 return {
                     "ok": True,
@@ -1238,7 +1584,9 @@ class Provisioner:
                     "device_id": dev_id or "",
                     "tunnel_closed": tunnel_closed,
                 }
-            self.leases.pop(serial, None)
+            with self.lock:
+                if self.leases.pop(serial, None) is not None:
+                    self._save_leases()
             if shutdown:
                 try:
                     self._run([self.adb, "-s", serial, "shell", "settings", "put", "global", "http_proxy", ":0"], timeout=10)
@@ -1305,6 +1653,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, PROVISIONER.remove_cloud_device(req))
             if self.path == "/cloud/vsphone/sync":
                 return self._send(200, PROVISIONER.sync_vsphone_fleet(req))
+            if self.path == "/cloud/lease/release":
+                return self._send(200, PROVISIONER.release_leases_by_task(req))
             return self._send(404, {"ok": False, "error": "not found"})
         except ValueError as exc:
             return self._send(400, {"ok": False, "error": str(exc)[:800]})

@@ -1,7 +1,9 @@
+import json
 import os
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -221,3 +223,302 @@ class TestDeviceAgentCloud(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLeaseLifecycleAndFailures(unittest.TestCase):
+    """Regression tests for the defects found in the systematic cloud-device audit."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _prov(self):
+        with patch.object(device_agent, "find_tool", side_effect=lambda name, *a, **kw: "/usr/bin/" + name):
+            return device_agent.Provisioner(self.tmp.name, "test-avd", 5, lambda m: None, start_adb=False)
+
+    def test_expired_lease_is_reaped_and_tunnel_closed(self):
+        p = self._prov()
+        p.register_cloud_device({
+            "id": "pad-1",
+            "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45001:localhost:1 -Nf",
+            "ssh_key": "K",
+        })
+        serial = "localhost:45001"
+        p.leases[serial] = {"task_id": "9999", "leased_at": time.time() - 100, "lease_seconds": 60}
+        proc = MagicMock(); proc.poll.return_value = None
+        p.cloud_procs["pad-1"] = proc
+        calls = []
+        with patch.object(p, "_devices", return_value=[serial]), \
+             patch.object(p, "_run", side_effect=lambda args, **kw: (calls.append(args), FakeCompleted())[1]):
+            p.health()
+        self.assertNotIn(serial, p.leases, "expired lease must be reaped")
+        self.assertTrue(any(c[-2:] == ["disconnect", serial] for c in calls))
+        proc.terminate.assert_called_once()
+
+    def test_live_lease_is_not_reaped(self):
+        p = self._prov()
+        p.register_cloud_device({"id": "pad-1", "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45002:localhost:1 -Nf", "ssh_key": "K"})
+        serial = "localhost:45002"
+        p.leases[serial] = {"task_id": "1234", "leased_at": time.time(), "lease_seconds": 7200}
+        with patch.object(p, "_devices", return_value=[serial]), patch.object(p, "_run", return_value=FakeCompleted()):
+            p.health()
+        self.assertIn(serial, p.leases, "a fresh lease must survive")
+
+    def test_release_leases_by_task_only_frees_that_task(self):
+        p = self._prov()
+        for pid, port in (("pad-a", 45003), ("pad-b", 45004)):
+            p.register_cloud_device({"id": pid, "ssh_command": "ssh s@1.2.3.4 -p 1824 -L %d:localhost:1 -Nf" % port, "ssh_key": "K"})
+        p.leases["localhost:45003"] = {"task_id": "111", "leased_at": time.time(), "lease_seconds": 7200}
+        p.leases["localhost:45004"] = {"task_id": "222", "leased_at": time.time(), "lease_seconds": 7200}
+        with patch.object(p, "_devices", return_value=[]), patch.object(p, "_run", return_value=FakeCompleted()):
+            out = p.release_leases_by_task({"task_id": "111"})
+        self.assertEqual(out["released"][0]["serial"], "localhost:45003")
+        self.assertNotIn("localhost:45003", p.leases)
+        self.assertIn("localhost:45004", p.leases, "another task's lease must be untouched")
+
+    def test_sanitize_never_advertises_a_dead_serial(self):
+        p = self._prov()
+        p.register_cloud_device({"id": "pad-1", "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45005:localhost:1 -Nf", "ssh_key": "K"})
+        # tunnel process gone -> record must not hand out a serial
+        rec = p._sanitize_cloud_record("pad-1", p.cloud_devices["pad-1"], connected_serials=set())
+        self.assertEqual(rec["serial"], "")
+        self.assertFalse(rec["connected"])
+        proc = MagicMock(); proc.poll.return_value = None
+        p.cloud_procs["pad-1"] = proc
+        with patch.object(p, "_port_listening", return_value=True), \
+             patch.object(p, "_devices", return_value=["localhost:45005"]):
+            rec2 = p._sanitize_cloud_record("pad-1", p.cloud_devices["pad-1"])
+        self.assertEqual(rec2["serial"], "localhost:45005")
+
+    def test_connect_honours_android_version_and_region(self):
+        p = self._prov()
+        fake = {"code": 200, "data": [{"userPads": [
+            {"padCode": "PAD_A15_HK", "configName": "VIP", "androidVersion": "15", "armCountryMsg": "Hong Kong", "countryCode": "HK", "signExpirationTimeTamp": 1},
+            {"padCode": "PAD_A12_KR", "configName": "VIP", "androidVersion": "12", "armCountryMsg": "South Korea", "countryCode": "KR", "signExpirationTimeTamp": 2},
+        ]}]}
+        with patch.object(p, "_vsphone_api_call", return_value=fake), patch.object(p, "_devices", return_value=[]):
+            p.sync_vsphone_fleet({"token": "TOK", "user_id": "1"})
+            p.vsphone_account = {"token": "TOK", "user_id": "1"}
+            with patch.object(p, "_connect_cloud_locked", return_value=("localhost:1", {})) as conn:
+                p.connect_cloud_device({"android_version": "12", "region": "KR"})
+                conn.assert_called_once_with("PAD_A12_KR")
+            with self.assertRaises(RuntimeError):
+                p.connect_cloud_device({"android_version": "9"})
+
+    def test_vsphone_transient_busy_is_retried(self):
+        import urllib.error
+        p = self._prov()
+        p.vsphone_account = {"token": "TOK", "user_id": "1"}
+        results = [{"code": 500, "msg": "System is busy"}, {"code": 200, "data": []}]
+        calls = {"n": 0}
+
+        class FakeResp:
+            def __init__(self, payload):
+                self._payload = json.dumps(payload).encode()
+            def read(self):
+                return self._payload
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=20):
+            payload = results[min(calls["n"], len(results) - 1)]
+            calls["n"] += 1
+            return FakeResp(payload)
+
+        with patch.object(device_agent.urllib.request, "urlopen", side_effect=fake_urlopen), \
+             patch.object(device_agent.time, "sleep", return_value=None):
+            out = p._vsphone_api_call("userEquipment/list")
+        self.assertEqual(out["code"], 200)
+        self.assertEqual(calls["n"], 2, "the busy response must be retried once")
+
+
+class TestCloudDeviceHardeningFixes(unittest.TestCase):
+    """TDD regression tests for all 5 remaining cloud-device weaknesses."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _prov(self):
+        with patch.object(device_agent, "find_tool", side_effect=lambda name, *a, **kw: "/usr/bin/" + name):
+            return device_agent.Provisioner(self.tmp.name, "test-avd", 5, lambda m: None, start_adb=False)
+
+    def test_explicit_device_id_rejects_double_booking_across_tasks(self):
+        p = self._prov()
+        p.register_cloud_device({
+            "id": "pad-lock",
+            "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45101:localhost:1 -Nf",
+            "ssh_key": "K",
+        })
+        with patch.object(p, "_connect_cloud_locked", return_value=("localhost:45101", {"abi": "arm64-v8a"})), \
+             patch.object(p, "_devices", return_value=["localhost:45101"]), \
+             patch.object(p, "_booted", return_value=True), \
+             patch.object(p, "_run", return_value=FakeCompleted("package:com.a\n")):
+            r1 = p.ensure({"device_id": "pad-lock", "task_id": "task-A", "package": "com.a"})
+            self.assertEqual(r1["serial"], "localhost:45101")
+
+            # Another task explicitly targeting the same pad MUST be rejected (no silent double-booking)
+            with self.assertRaises(RuntimeError) as ctx:
+                p.ensure({"device_id": "pad-lock", "task_id": "task-B", "package": "com.b"})
+            self.assertIn("leased by task", str(ctx.exception).lower())
+
+            # Same task may reuse its own leased pad cleanly
+            r_same = p.ensure({"device_id": "pad-lock", "task_id": "task-A", "package": "com.a"})
+            self.assertEqual(r_same["serial"], "localhost:45101")
+
+    def test_leases_persist_across_restart_with_0600(self):
+        p1 = self._prov()
+        p1.register_cloud_device({
+            "id": "pad-dur",
+            "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45102:localhost:1 -Nf",
+            "ssh_key": "K",
+        })
+        with patch.object(p1, "_connect_cloud_locked", return_value=("localhost:45102", {})), \
+             patch.object(p1, "_devices", return_value=["localhost:45102"]), \
+             patch.object(p1, "_booted", return_value=True), \
+             patch.object(p1, "_run", return_value=FakeCompleted("package:com.a\n")):
+            p1.ensure({"device_id": "pad-dur", "task_id": "task-persist", "package": "com.a"})
+
+        leases_path = os.path.join(self.tmp.name, "leases.json")
+        self.assertTrue(os.path.isfile(leases_path), "leases.json must be persisted on disk")
+        self.assertEqual(stat.S_IMODE(os.stat(leases_path).st_mode), 0o600)
+
+        # Fresh Provisioner on the same data_root must restore the active lease
+        p2 = self._prov()
+        self.assertIn("localhost:45102", p2.leases)
+        self.assertEqual(p2.leases["localhost:45102"]["task_id"], "task-persist")
+
+    def test_health_does_not_block_behind_slow_device_ensure(self):
+        import threading
+        p = self._prov()
+        p.register_cloud_device({
+            "id": "pad-slow",
+            "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45103:localhost:1 -Nf",
+            "ssh_key": "K",
+        })
+        apk_path = os.path.join(self.tmp.name, "slow.apk")
+        with open(apk_path, "wb") as f:
+            f.write(b"PK")
+
+        in_install = threading.Event()
+        release_install = threading.Event()
+
+        def slow_install(serial, path):
+            in_install.set()
+            release_install.wait(timeout=2.0)
+
+        err_holder = []
+
+        def run_ensure():
+            try:
+                p.ensure({"device_id": "pad-slow", "task_id": "t-slow", "apk": "slow.apk"})
+            except Exception as e:
+                err_holder.append(e)
+
+        with patch.object(p, "_connect_cloud_locked", return_value=("localhost:45103", {})), \
+             patch.object(p, "_install_artifact", side_effect=slow_install), \
+             patch.object(p, "_devices", return_value=["localhost:45103"]), \
+             patch.object(p, "_booted", return_value=True), \
+             patch.object(p, "_run", return_value=FakeCompleted("")):
+            th = threading.Thread(target=run_ensure)
+            th.start()
+            self.assertTrue(in_install.wait(timeout=1.0), "ensure never reached install")
+            t0 = time.time()
+            h = p.health()
+            dt = time.time() - t0
+            release_install.set()
+            th.join(timeout=2.0)
+
+        self.assertFalse(err_holder, "ensure raised: %r" % err_holder)
+        self.assertTrue(h["ok"])
+        self.assertLess(dt, 0.25, "health() blocked for %.2fs behind slow install!" % dt)
+
+    def test_parallel_ensures_on_two_pads_run_concurrently(self):
+        import threading
+        p = self._prov()
+        p.register_cloud_device({"id": "pad-p1", "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45104:localhost:1 -Nf", "ssh_key": "K"})
+        p.register_cloud_device({"id": "pad-p2", "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45105:localhost:1 -Nf", "ssh_key": "K"})
+        apk_path = os.path.join(self.tmp.name, "par.apk")
+        with open(apk_path, "wb") as f:
+            f.write(b"PK")
+
+        both_in = threading.Barrier(2, timeout=1.5)
+        results = []
+
+        def slow_install(serial, path):
+            both_in.wait()
+
+        def worker(tid):
+            res = p.ensure({"prefer": "cloud", "task_id": tid, "apk": "par.apk"})
+            results.append(res["serial"])
+
+        def fake_conn(dev_id):
+            return ("localhost:45104" if dev_id == "pad-p1" else "localhost:45105"), {}
+
+        with patch.object(p, "_connect_cloud_locked", side_effect=fake_conn), \
+             patch.object(p, "_install_artifact", side_effect=slow_install), \
+             patch.object(p, "_devices", return_value=["localhost:45104", "localhost:45105"]), \
+             patch.object(p, "_booted", return_value=True), \
+             patch.object(p, "_run", return_value=FakeCompleted("")):
+            t1 = threading.Thread(target=worker, args=("t1",))
+            t2 = threading.Thread(target=worker, args=("t2",))
+            t1.start(); t2.start()
+            t1.join(timeout=2.5); t2.join(timeout=2.5)
+
+        self.assertEqual(len(results), 2, "both parallel ensures must complete concurrently via barrier")
+        self.assertEqual(len(set(results)), 2, "parallel tasks must get distinct pads")
+
+    def test_cloud_adb_transport_drop_heals_and_retries_once(self):
+        p = self._prov()
+        p.register_cloud_device({"id": "pad-heal", "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45106:localhost:1 -Nf", "ssh_key": "K"})
+        apk_path = os.path.join(self.tmp.name, "heal.apk")
+        with open(apk_path, "wb") as f:
+            f.write(b"PK")
+
+        attempts = {"install": 0, "connect": 0}
+
+        def fake_connect(dev_id):
+            attempts["connect"] += 1
+            return "localhost:45106", {}
+
+        def flaky_install(serial, path):
+            attempts["install"] += 1
+            if attempts["install"] == 1:
+                raise RuntimeError("adb push failed: error: device 'localhost:45106' not found")
+
+        with patch.object(p, "_connect_cloud_locked", side_effect=fake_connect), \
+             patch.object(p, "_install_artifact", side_effect=flaky_install), \
+             patch.object(p, "_devices", return_value=["localhost:45106"]), \
+             patch.object(p, "_booted", return_value=True), \
+             patch.object(p, "_run", return_value=FakeCompleted("")):
+            out = p.ensure({"device_id": "pad-heal", "task_id": "t-heal", "apk": "heal.apk"})
+
+        self.assertTrue(out["ok"])
+        self.assertEqual(attempts["install"], 2, "dropped cloud install must retry once")
+        self.assertEqual(attempts["connect"], 2, "tunnel must be re-established before retry")
+
+    def test_match_android_version_supports_ranges_and_comparators(self):
+        d10 = {"android_version": "10"}
+        d12 = {"android_version": "12"}
+        d15 = {"android_version": "15"}
+        d16 = {"android_version": "16"}
+        self.assertTrue(device_agent.match_android_version(d12, "12"))
+        self.assertFalse(device_agent.match_android_version(d15, "12"))
+        self.assertTrue(device_agent.match_android_version(d15, ">=12"))
+        self.assertFalse(device_agent.match_android_version(d10, ">=12"))
+        self.assertTrue(device_agent.match_android_version(d15, ">12"))
+        self.assertFalse(device_agent.match_android_version(d12, ">12"))
+        self.assertTrue(device_agent.match_android_version(d12, "<=14"))
+        self.assertFalse(device_agent.match_android_version(d15, "<=14"))
+        self.assertTrue(device_agent.match_android_version(d12, "<13"))
+        self.assertFalse(device_agent.match_android_version(d12, "<12"))
+        self.assertTrue(device_agent.match_android_version(d16, "13+"))
+        self.assertFalse(device_agent.match_android_version(d12, "13+"))
+        self.assertTrue(device_agent.match_android_version(d12, "12-15"))
+        self.assertTrue(device_agent.match_android_version(d15, "12-15"))
+        self.assertFalse(device_agent.match_android_version(d16, "12-15"))
+        self.assertFalse(device_agent.match_android_version(d10, "12-15"))
+        self.assertFalse(device_agent.match_android_version(d12, "garbage-spec"))
+

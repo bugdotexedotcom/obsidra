@@ -28,10 +28,10 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 			"app":             strParam("optional: package name or APK/IPA path or URL; omit to use the mobile target named in this task's description"),
 			"prefer":          strParam("optional: cloud (default when configured), auto, or local"),
 			"device_id":       strParam("optional: explicit registered cloud pad_code / device id to attach"),
-			"android_version": strParam("optional: preferred Android major version from the fleet (e.g. 10, 12, 14, 16)"),
+			"android_version": strParam("optional: preferred Android version or range from the fleet (e.g. 12, >=13, <=15, 13+, 12-15)"),
 			"region":          strParam("optional: preferred region/country from the fleet (e.g. HK, VN, KR, GB)"),
-			"bootstrap_mitm":  map[string]any{"type": "boolean", "description": "optional: install Obsidra's mitmproxy CA into the Android system trust store (default true when traffic capture is enabled)"},
-			"bootstrap_frida": map[string]any{"type": "boolean", "description": "optional: start cached frida-server and forward it to host.docker.internal:<port> (default true)"},
+			"bootstrap_mitm":  map[string]any{"type": "boolean", "description": "optional (default false): root + install Obsidra's CA into the Android SYSTEM trust store. Needed only for HTTPS inspection of apps that do not trust user CAs (targetSdk >= 24). Rooting trips root/tamper detection in hardened apps, so request it deliberately; proxy-only capture already covers cleartext APIs."},
+			"bootstrap_frida": map[string]any{"type": "boolean", "description": "optional (default false): start cached frida-server and forward it to host.docker.internal:<port>. Requires root and leaves detectable artifacts; enable only for instrumentation/pinning work."},
 		}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -62,11 +62,16 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 			if app == "" {
 				return actool.Errorf("no mobile target in this task; pass app=<package or APK path/URL>"), nil
 			}
-			wantMITM := s.m != nil && s.m.TrafficEnabled()
+			// Root-based bootstrap (system CA + frida-server) is a deliberate escalation, NOT the
+			// default: rooting the device or leaving root-owned artifacts in /data/local/tmp trips
+			// root/tamper detection in hardened apps (live proof: Pay-Lite closes with "Root access
+			// detected" the moment adb root runs, while running fine with proxy-only on a clean
+			// non-rooted device). Proxy-only capture still covers cleartext APIs.
+			wantMITM := false
 			if a.BootstrapMITM != nil {
 				wantMITM = *a.BootstrapMITM
 			}
-			wantFrida := true
+			wantFrida := false
 			if a.BootstrapFrida != nil {
 				wantFrida = *a.BootstrapFrida
 			}

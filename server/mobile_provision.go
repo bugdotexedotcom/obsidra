@@ -110,13 +110,6 @@ func (s *Server) ensureMobileDevice(ctx context.Context, appRef, taskID string) 
 	return s.ensureMobileDeviceWithCapability(ctx, appRef, taskID, mobileEnsureOptions{})
 }
 
-func (s *Server) ensureMobileDeviceWithOptions(ctx context.Context, appRef, taskID, prefer, deviceID string) (*provisionedMobileDevice, error) {
-	return s.ensureMobileDeviceWithCapability(ctx, appRef, taskID, mobileEnsureOptions{
-		Prefer:   prefer,
-		DeviceID: deviceID,
-	})
-}
-
 func (s *Server) ensureMobileDeviceWithCapability(ctx context.Context, appRef, taskID string, opts mobileEnsureOptions) (*provisionedMobileDevice, error) {
 	base, token := s.mobileDeviceAgentConfig()
 	if base == "" {

@@ -51,11 +51,16 @@ func TestEnsureMobileDeviceCloudRealDevice(t *testing.T) {
 			settingMobileDeviceAgentURL, settingMobileDeviceAgentToken, settingMobileDevicePreference)
 	})
 
-	dev, err := s.ensureMobileDeviceWithOptions(context.Background(), "com.paylite.uat", "2533", "cloud", "vsphone-hk1")
+	dev, err := s.ensureMobileDeviceWithCapability(context.Background(), "com.paylite.uat", "2533", mobileEnsureOptions{
+		Prefer:         "cloud",
+		DeviceID:       "vsphone-hk1",
+		AndroidVersion: ">=12",
+		Region:         "HK",
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotReq.TaskID != "2533" || gotReq.Prefer != "cloud" || gotReq.DeviceID != "vsphone-hk1" {
+	if gotReq.TaskID != "2533" || gotReq.Prefer != "cloud" || gotReq.DeviceID != "vsphone-hk1" || gotReq.AndroidVersion != ">=12" || gotReq.Region != "HK" {
 		t.Fatalf("unexpected request sent to device_agent: %+v", gotReq)
 	}
 	if dev.Serial != "localhost:63831" || dev.DeviceType != "cloud_real" || dev.ProxyMode != "adb_reverse" || dev.DeviceProxy != "127.0.0.1:8788" {
