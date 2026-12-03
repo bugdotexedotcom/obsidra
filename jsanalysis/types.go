@@ -61,11 +61,15 @@ type Candidate struct {
 // degraded coverage. A file-level failure returns a non-nil error together
 // with a Result whose Analysis status is "failed".
 type Result struct {
-	File           File
-	Candidates     []Candidate
-	Chunks         []string
-	SecretFindings []map[string]any
-	Sinks          []map[string]any
-	Analysis       Record
-	Warnings       []string
+	File            File
+	Classification  BundleClassification
+	Candidates      []Candidate
+	Chunks          []string
+	SecretFindings  []map[string]any
+	Sinks           []map[string]any
+	DependencyLeads []DependencyLead
+	DataflowLeads   []DataflowLead
+	Modules         []ModuleSummary
+	Analysis        Record
+	Warnings        []string
 }

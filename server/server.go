@@ -2190,6 +2190,10 @@ func (s *Server) taskScopeAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	// A scope row added mid-run must also arm the wire-level program policy for the
+	// new host (mandatory researcher headers + per-host RPS), otherwise a limit stated
+	// in the description is only enforced for hosts present at task launch.
+	applyTaskPolicyRuntime(s.m.pg, as, s.m.traffic, t)
 	writeJSON(w, 200, ts)
 }
 

@@ -56,9 +56,16 @@ const (
 // holds: the body's own SHA-256 plus the .js suffix.
 var jsProtectedSHAName = regexp.MustCompile(`^[0-9a-f]{64}\.js$`)
 
-// jsTools builds the synchronous JavaScript pipeline host tools.
+// jsTools builds the synchronous JavaScript pipeline and reverse-engineering workbench host tools.
 func (s *Server) jsTools() []actool.CoreTool {
-	return []actool.CoreTool{s.toolJSPipeline()}
+	return []actool.CoreTool{
+		s.toolJSPipeline(),
+		s.toolJSInventory(),
+		s.toolJSRead(),
+		s.toolJSSearch(),
+		s.toolJSDeepAnalyze(),
+		s.toolJSDepConfCheck(),
+	}
 }
 
 // protectedJSDir returns the task's protected JavaScript root. The traffic
@@ -71,17 +78,21 @@ func (s *Server) protectedJSDir(taskID int64) string {
 // jsPipelineFileOut is the public per-file summary: durable pointers, counts
 // and warnings. No body content and no secret value ever appears here.
 type jsPipelineFileOut struct {
-	ID           int64                   `json:"id"`
-	URL          string                  `json:"url"`
-	SHA256       string                  `json:"sha256"`
-	Bytes        int64                   `json:"bytes"`
-	Status       int                     `json:"status"`
-	RecordID     int64                   `json:"record_id"`
-	RecordStatus string                  `json:"record_status"`
-	Counts       map[string]int          `json:"counts"`
-	Promoted     []int64                 `json:"promoted"`
-	Unpromoted   []jsanalysis.Unpromoted `json:"unpromoted"`
-	Warnings     []string                `json:"warnings,omitempty"`
+	ID                 int64                   `json:"id"`
+	URL                string                  `json:"url"`
+	SHA256             string                  `json:"sha256"`
+	Bytes              int64                   `json:"bytes"`
+	Status             int                     `json:"status"`
+	RecordID           int64                   `json:"record_id"`
+	RecordStatus       string                  `json:"record_status"`
+	Classification     string                  `json:"classification,omitempty"`
+	ModulesCount       int                     `json:"modules_count,omitempty"`
+	DepLeadsCount      int                     `json:"dep_leads_count,omitempty"`
+	DataflowLeadsCount int                     `json:"dataflow_leads_count,omitempty"`
+	Counts             map[string]int          `json:"counts"`
+	Promoted           []int64                 `json:"promoted"`
+	Unpromoted         []jsanalysis.Unpromoted `json:"unpromoted"`
+	Warnings           []string                `json:"warnings,omitempty"`
 }
 
 // jsPipelineRunOut is the whole run's public result.
@@ -164,6 +175,10 @@ func (s *Server) analyzeJSFile(ctx context.Context, taskID int64, runInfo agent.
 	}
 	out.RecordID = record.ID
 	out.RecordStatus = record.Status
+	out.Classification = result.Classification.Kind
+	out.ModulesCount = len(result.Modules)
+	out.DepLeadsCount = len(result.DependencyLeads)
+	out.DataflowLeadsCount = len(result.DataflowLeads)
 	out.Counts = jsRecordCounts(record)
 	out.Warnings = append(out.Warnings, result.Warnings...)
 	if analyzeErr != nil {
@@ -246,7 +261,17 @@ func (s *Server) autoRunTaskJSPipeline(ctx context.Context, taskID, expID int64,
 		sinceTS = trow.CreatedAt
 	}
 	records, err := s.m.Traffic().ExportJavaScriptScoped(ctx, limit, s.protectedJSDir(taskID), hostSuffixes, sinceTS)
-	if err != nil || len(records) == 0 {
+	if err != nil {
+		records = nil
+	}
+	// Also export inline <script>, __NEXT_DATA__/__NUXT__ state, and <link rel="modulepreload">
+	// blocks from captured in-scope HTML pages.
+	if inlineRecs, ierr := s.m.Traffic().ExportInlineScriptsScoped(ctx, limit, s.protectedJSDir(taskID), hostSuffixes, sinceTS); ierr == nil && len(inlineRecs) > 0 {
+		records = append(records, inlineRecs...)
+	}
+	if len(records) == 0 {
+		// Even if no new raw JS arrived, run bounded background deep RE on any pending first-party bundles.
+		s.autoDeepRETaskJS(ctx, taskID, expID)
 		return 0, 0
 	}
 	store := s.m.PG().JavaScript()
@@ -262,7 +287,7 @@ func (s *Server) autoRunTaskJSPipeline(ctx context.Context, taskID, expID int64,
 		var doneCount int
 		_ = s.m.PG().QueryRowContext(ctx, `
 SELECT COUNT(*) FROM js_files f
-JOIN js_analysis_records r ON r.js_file_id = f.id
+JOIN js_analysis_records r ON r.file_id = f.id
 WHERE f.task_id = $1 AND f.sha256 = $2`, taskID, rec.SHA256).Scan(&doneCount)
 		if doneCount > 0 {
 			continue
@@ -296,6 +321,9 @@ WHERE f.task_id = $1 AND f.sha256 = $2`, taskID, rec.SHA256).Scan(&doneCount)
 	if analyzed > 0 {
 		_, _ = s.m.PG().SyncReconObservationsToCanonical(ctx, taskID)
 	}
+	// Run bounded automatic background deep LLM reverse-engineering on newly
+	// discovered first-party bundles so auth/logic/API/sink dossiers land in the graph.
+	s.autoDeepRETaskJS(ctx, taskID, expID)
 	return analyzed, promoted
 }
 
@@ -323,8 +351,13 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 	_ = json.Unmarshal(sinksRaw, &sinks)
 	_ = json.Unmarshal(metaRaw, &meta)
 
+	// Skip planner hint noise for third-party vendor libraries and WAF/bot-defense scripts.
+	if entry.Classification == jsanalysis.BundleVendor || entry.Classification == jsanalysis.BundleWAFBot {
+		return
+	}
+
 	// 1. Collect high-signal non-secret leads for a compact planner hint.
-	highlights := make([]string, 0, 8)
+	highlights := make([]string, 0, 12)
 	if len(secrets) > 0 {
 		kinds := map[string]int{}
 		for _, sec := range secrets {
@@ -342,7 +375,7 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 	for _, sk := range sinks {
 		k, _ := sk["kind"].(string)
 		switch k {
-		case "postMessage-listener", "postMessage-wildcard", "graphql-operation", "grpc-service", "cloud-storage", "client-auth-gate":
+		case "postMessage-listener", "postMessage-wildcard", "graphql-operation", "grpc-service", "websocket-endpoint", "trpc-procedure", "cloud-storage", "client-auth-gate":
 			lbl, _ := sk["label"].(string)
 			if lbl == "" {
 				lbl = k
@@ -355,21 +388,69 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 	for k, vals := range sinkLabels {
 		highlights = append(highlights, fmt.Sprintf("%s: %s", k, strings.Join(vals, ", ")))
 	}
-
-	var fetchTargets []string
-	if sm, ok := meta["source_map"].(map[string]any); ok {
-		if smURL, _ := sm["url"].(string); strings.HasPrefix(smURL, "http://") || strings.HasPrefix(smURL, "https://") {
-			highlights = append(highlights, "source_map: "+smURL)
-			fetchTargets = append(fetchTargets, smURL)
+	// Surface dependency-confusion & private-registry leads.
+	if depRaw, ok := meta["dependency_confusion"]; ok {
+		if b, merr := json.Marshal(depRaw); merr == nil {
+			var leads []jsanalysis.DependencyLead
+			if json.Unmarshal(b, &leads) == nil && len(leads) > 0 {
+				var pkgs []string
+				for _, l := range leads {
+					if len(pkgs) >= 5 {
+						break
+					}
+					pkgs = append(pkgs, l.Package+"("+l.Kind+")")
+				}
+				highlights = append(highlights, "dep_confusion_candidates: "+strings.Join(pkgs, ", "))
+			}
 		}
 	}
+	// Surface structural dataflow leads (postMessage origin flaws, CSPT, DOM XSS, redirect validators, crypto).
+	if dfRaw, ok := meta["dataflow_leads"]; ok {
+		if b, merr := json.Marshal(dfRaw); merr == nil {
+			var flows []jsanalysis.DataflowLead
+			if json.Unmarshal(b, &flows) == nil && len(flows) > 0 {
+				var hi []string
+				for _, fl := range flows {
+					if fl.Severity == "high" || fl.Severity == "medium" {
+						if len(hi) < 5 {
+							hi = append(hi, fmt.Sprintf("%s@L%d(%s)", fl.Kind, fl.Line, fl.Label))
+						}
+					}
+				}
+				if len(hi) > 0 {
+					highlights = append(highlights, "dataflows: "+strings.Join(hi, ", "))
+				}
+			}
+		}
+	}
+
+	var fetchTargets []string
+	seenTarget := map[string]bool{}
+	addTarget := func(u string) {
+		if u == "" || seenTarget[u] || len(fetchTargets) >= 16 {
+			return
+		}
+		if strings.HasPrefix(u, "http://") || strings.HasPrefix(u, "https://") {
+			seenTarget[u] = true
+			fetchTargets = append(fetchTargets, u)
+		}
+	}
+	hasDeclaredMap := false
+	if sm, ok := meta["source_map"].(map[string]any); ok {
+		if smURL, _ := sm["url"].(string); strings.HasPrefix(smURL, "http://") || strings.HasPrefix(smURL, "https://") {
+			hasDeclaredMap = true
+			highlights = append(highlights, "source_map: "+smURL)
+			addTarget(smURL)
+		}
+	}
+	// Opportunistically probe `<bundle>.js.map` on first-party bundles when no
+	// sourceMappingURL header was embedded (common in stripped production builds).
+	if !hasDeclaredMap && entry.Classification == jsanalysis.BundleFirstParty &&
+		(strings.HasSuffix(file.URL, ".js") || strings.HasSuffix(file.URL, ".mjs")) {
+		addTarget(file.URL + ".map")
+	}
 	for _, ch := range chunks {
-		if len(fetchTargets) >= 10 {
-			break
-		}
-		if strings.HasPrefix(ch, "http://") || strings.HasPrefix(ch, "https://") {
-			fetchTargets = append(fetchTargets, ch)
-		}
+		addTarget(ch)
 	}
 
 	if expID > 0 && len(highlights) > 0 {
@@ -377,8 +458,8 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 		var existing int
 		_ = s.m.PG().QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing)
 		if existing == 0 {
-			text := fmt.Sprintf("JS mining leads from %s (%d endpoints promoted): %s",
-				file.URL, len(entry.Promoted), strings.Join(highlights, " | "))
+			text := fmt.Sprintf("JS mining leads from %s (file_id=%d, %d endpoints promoted — inspect with js_read/js_deep_analyze/js_depconf_check): %s",
+				file.URL, file.ID, len(entry.Promoted), strings.Join(highlights, " | "))
 			_, _ = s.m.PG().Exploration(expID).AddNode("hint", map[string]any{
 				"text": text, "dedup_key": dedup, "js_file_id": file.ID, "js_url": file.URL,
 			}, 0, "active", "discovery", nil)
@@ -403,7 +484,7 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 	}
 	fetched := 0
 	for _, rawURL := range fetchTargets {
-		if fetched >= 8 || ctx.Err() != nil {
+		if fetched >= 15 || ctx.Err() != nil {
 			break
 		}
 		u, uerr := url.Parse(rawURL)
@@ -509,6 +590,9 @@ func (s *Server) toolJSPipeline() actool.CoreTool {
 				records, err := tr.ExportJavaScriptScoped(ctx, limit, s.protectedJSDir(runInfo.TaskID), hostSuffixes, sinceTS)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
+				}
+				if inlineRecs, ierr := tr.ExportInlineScriptsScoped(ctx, limit, s.protectedJSDir(runInfo.TaskID), hostSuffixes, sinceTS); ierr == nil && len(inlineRecs) > 0 {
+					records = append(records, inlineRecs...)
 				}
 				run.Exported = len(records)
 				if len(records) == 0 {
@@ -782,8 +866,8 @@ func (s *Server) readProtectedJSBody(taskID int64, path string) ([]byte, error) 
 	return body, nil
 }
 
-// seedJSTools keeps js_pipeline discoverable and deferred, bound to the worker
-// by default so task runs can resolve it.
+// seedJSTools keeps js_pipeline and the deep JS reverse-engineering workbench
+// tools discoverable and deferred, bound to the worker by default.
 func (s *Server) seedJSTools() {
 	if s == nil || s.m == nil || s.m.PG() == nil {
 		return
@@ -800,6 +884,19 @@ func (s *Server) seedJSTools() {
 	if v, _, _ := s.m.PG().GetSetting(flag); v != "true" {
 		if err := s.m.PG().AddAgentToToolBinding("worker", []string{jsPipelineToolName}); err == nil {
 			_ = s.m.PG().SetSetting(flag, "true")
+		}
+	}
+	const wbFlag = "js_workbench_worker_binding_v1"
+	if v, _, _ := s.m.PG().GetSetting(wbFlag); v != "true" {
+		wbTools := []string{
+			jsInventoryToolName,
+			jsReadToolName,
+			jsSearchToolName,
+			jsDeepAnalyzeToolName,
+			jsDepConfCheckToolName,
+		}
+		if err := s.m.PG().AddAgentToToolBinding("worker", wbTools); err == nil {
+			_ = s.m.PG().SetSetting(wbFlag, "true")
 		}
 	}
 }

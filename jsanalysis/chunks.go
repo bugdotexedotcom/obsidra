@@ -47,6 +47,13 @@ var (
 	nextManifestPattern   = regexp.MustCompile(`__BUILD_MANIFEST`)
 	manifestRoutePattern  = regexp.MustCompile(`["']?([A-Za-z0-9_./~-]{1,128})["']?\s*:\s*\[([^\]]{0,1000})\]`)
 	manifestQuotedPattern = regexp.MustCompile(`["']([^"']+)["']`)
+
+	// Minified Webpack 4/5 runtime patterns (r.u = e => ..., r.p = "...", {12:"hash"}[e])
+	minifiedWebpackPublicPath = regexp.MustCompile(`\b[A-Za-z_$][\w$]{0,16}\.p\s*=\s*["']((?:https?://|/)[^"'\n]{0,200})["']`)
+	minifiedWebpackUAssign    = regexp.MustCompile(`\b[A-Za-z_$][\w$]{0,16}\.u\s*=\s*(?:function\s*\(\s*([A-Za-z_$][\w$]*)\s*\)|(?:\(\s*)?([A-Za-z_$][\w$]*)(?:\s*\))?\s*=>)`)
+	minifiedChunkHashMap      = regexp.MustCompile(`\{((?:\s*["']?[A-Za-z0-9_-]{1,40}["']?\s*:\s*["'][A-Za-z0-9_.-]{4,64}["']\s*,?){2,})\}\s*\[`)
+	viteMapDepsPattern        = regexp.MustCompile(`__vite__mapDeps\s*=\s*[^[]*\[([^\]]+)\]`)
+	explicitChunkAssetPattern = regexp.MustCompile(`["']((?:https?://|/|./)?[A-Za-z0-9_./~-]{1,160}\.(?:chunk\.js|bundle\.js|js\.map))["']`)
 )
 
 type chunkOutput struct {
@@ -87,9 +94,88 @@ func reconstructChunks(body []byte, resolver referenceResolver) chunkOutput {
 		resolve: func(ref string) string { return resolveChunkRef(ref, resolver) },
 	}
 	reconstructWebpackChunks(body, collector)
+	reconstructMinifiedWebpackChunks(body, collector)
 	reconstructViteChunks(body, collector)
 	reconstructNextChunks(body, collector)
+	reconstructExplicitChunkRefs(body, collector)
 	return out
+}
+
+// reconstructMinifiedWebpackChunks handles minified Webpack 4/5 runtime chunk
+// builders such as:
+//   r.u = e => "static/js/" + ({12:"admin",15:"billing"}[e]||e) + "." + {12:"a1b2c3",15:"d4e5f6"}[e] + ".chunk.js"
+//   n.u = function(e){ return "chunks/" + e + "." + {96:"d9f4e1a2",313:"b7c391ab"}[e] + ".js"; }
+func reconstructMinifiedWebpackChunks(body []byte, collector *chunkCollector) {
+	publicPath := ""
+	if p, ok := collector.out.metadata["webpack_public_path"].(string); ok {
+		publicPath = p
+	}
+	if publicPath == "" {
+		if m := minifiedWebpackPublicPath.FindSubmatch(body); m != nil {
+			publicPath = string(m[1])
+			collector.out.metadata["webpack_public_path"] = publicPath
+		}
+	}
+	for _, loc := range minifiedWebpackUAssign.FindAllSubmatchIndex(body, 6) {
+		rhs := statementAfter(body, loc[1])
+		maps := minifiedChunkHashMap.FindAllStringSubmatchIndex(rhs, 4)
+		if len(maps) == 0 {
+			continue
+		}
+		var nameMap, hashMap map[string]string
+		if len(maps) >= 2 {
+			nameMap = parseHashEntries(rhs[maps[0][2]:maps[0][3]])
+			hashMap = parseHashEntries(rhs[maps[1][2]:maps[1][3]])
+		} else {
+			hashMap = parseHashEntries(rhs[maps[0][2]:maps[0][3]])
+		}
+		if len(hashMap) == 0 {
+			continue
+		}
+		// Extract surrounding literal fragments (prefix, middle, suffix).
+		prefix, middle, suffix := "", ".", ".js"
+		firstMapStart := maps[0][0]
+		lastMapEnd := maps[len(maps)-1][1]
+		preLits := webpackStringPattern.FindAllStringSubmatch(rhs[:firstMapStart], -1)
+		if len(preLits) >= 1 {
+			prefix = preLits[0][1]
+		}
+		if len(preLits) >= 2 {
+			middle = preLits[len(preLits)-1][1]
+		} else if len(maps) >= 2 {
+			midLits := webpackStringPattern.FindAllStringSubmatch(rhs[maps[0][1]:maps[1][0]], -1)
+			if len(midLits) >= 1 {
+				middle = midLits[len(midLits)-1][1]
+			}
+		}
+		sufLits := webpackStringPattern.FindAllStringSubmatch(rhs[lastMapEnd:], -1)
+		if len(sufLits) >= 1 {
+			suffix = sufLits[0][1]
+		}
+		if !strings.HasSuffix(suffix, ".js") && !strings.HasSuffix(suffix, ".mjs") {
+			continue
+		}
+		for cid, chash := range hashMap {
+			namePart := cid
+			if nameMap != nil {
+				if mapped, ok := nameMap[cid]; ok && mapped != "" {
+					namePart = mapped
+				}
+			}
+			ref := publicPath + prefix + namePart + middle + chash + suffix
+			collector.add(ref)
+		}
+	}
+}
+
+func reconstructExplicitChunkRefs(body []byte, collector *chunkCollector) {
+	for _, match := range explicitChunkAssetPattern.FindAllSubmatch(body, 80) {
+		ref := string(match[1])
+		if strings.HasPrefix(ref, "./") {
+			ref = strings.TrimPrefix(ref, "./")
+		}
+		collector.add(ref)
+	}
 }
 
 // resolveChunkRef resolves a chunk reference like a path reference; absolute
@@ -252,6 +338,11 @@ func statementAfter(body []byte, from int) string {
 func reconstructViteChunks(body []byte, collector *chunkCollector) {
 	for _, match := range viteImportPattern.FindAllSubmatch(body, -1) {
 		collector.add(string(match[1]))
+	}
+	for _, match := range viteMapDepsPattern.FindAllSubmatch(body, 20) {
+		for _, asset := range viteAssetPattern.FindAllSubmatch(match[1], -1) {
+			collector.add(string(asset[1]))
+		}
 	}
 	for _, location := range vitePreloadPattern.FindAllIndex(body, -1) {
 		end := location[1] + 512

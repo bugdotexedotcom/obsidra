@@ -1,0 +1,486 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"strings"
+	"time"
+
+	"obsidra-sdk/llm"
+	"obsidra/agent"
+	pgdb "obsidra/db"
+	"obsidra/jsanalysis"
+)
+
+const (
+	jsDeepREMaxFilesPerCycle = 3
+	jsDeepREMaxFilesPerTask  = 12
+	jsDeepREMaxSlicesPerFile = 3
+	jsDeepREMaxSliceBytes    = 14000
+	jsDeepRECallTimeout      = 50 * time.Second
+)
+
+// JSDeepREDossier is the structured reverse-engineering output persisted under
+// js_analysis_records.metadata["deep_re"] for one first-party JavaScript file.
+type JSDeepREDossier struct {
+	AnalyzedAt         string                `json:"analyzed_at"`
+	Model              string                `json:"model,omitempty"`
+	SlicesAnalyzed     int                   `json:"slices_analyzed"`
+	TotalModules       int                   `json:"total_modules"`
+	Summary            string                `json:"summary"`
+	APIContracts       []JSDeepREAPIContract `json:"api_contracts,omitempty"`
+	AuthAndLogicFlaws  []JSDeepREFinding     `json:"auth_and_logic_flaws,omitempty"`
+	ClientSideSinks    []JSDeepREFinding     `json:"client_side_sinks,omitempty"`
+	CryptoAndSigning   []JSDeepREFinding     `json:"crypto_and_signing,omitempty"`
+	SupplyChainAndConf []JSDeepREFinding     `json:"supply_chain_and_config,omitempty"`
+	TestHypotheses     []string              `json:"test_hypotheses,omitempty"`
+}
+
+type JSDeepREAPIContract struct {
+	Method       string   `json:"method,omitempty"`
+	Path         string   `json:"path"`
+	Params       []string `json:"params,omitempty"`
+	Headers      []string `json:"headers,omitempty"`
+	AuthRequired string   `json:"auth_required,omitempty"`
+	Line         int      `json:"line,omitempty"`
+	Notes        string   `json:"notes,omitempty"`
+}
+
+type JSDeepREFinding struct {
+	Kind   string `json:"kind"`
+	Line   int    `json:"line,omitempty"`
+	Module string `json:"module,omitempty"`
+	Detail string `json:"detail"`
+}
+
+const jsDeepRESystemPrompt = `You are a principal JavaScript security researcher performing deep static reverse engineering of first-party client-side application code during an authorized security assessment.
+
+Analyze the provided beautified/unpacked JavaScript slice carefully and return ONLY a valid JSON object (no markdown fences, no prose outside JSON) with this exact schema:
+{
+  "summary": "1-2 sentence concrete summary of what this code does",
+  "api_contracts": [
+    {"method": "POST", "path": "/api/...", "params": ["field1"], "headers": ["X-Custom"], "auth_required": "yes|no|unknown", "line": 42, "notes": "undocumented/admin/state-changing behavior"}
+  ],
+  "auth_and_logic_flaws": [
+    {"kind": "client_auth_gate|redirect_allowlist|role_check|state_machine|pricing_logic|session_handling", "line": 12, "module": "name", "detail": "exact predicate, allowlist, or client-side assumption that should be verified on the server"}
+  ],
+  "client_side_sinks": [
+    {"kind": "postmessage_origin|dom_xss|cspt|open_redirect|prototype_pollution", "line": 30, "module": "name", "detail": "exact source -> transform -> sink path observed in this slice"}
+  ],
+  "crypto_and_signing": [
+    {"kind": "token_derivation|hmac_signing|client_validation|canonicalization", "line": 55, "module": "name", "detail": "exact algorithm, inputs, or custom header/signature logic"}
+  ],
+  "supply_chain_and_config": [
+    {"kind": "dependency_confusion|internal_host|cloud_bucket|oauth_config|feature_flag", "line": 8, "module": "name", "detail": "exact package name, internal domain, bucket, or config lead"}
+  ],
+  "test_hypotheses": [
+    "Concrete, prioritized verification step referencing exact route/parameter/logic found in this slice"
+  ]
+}
+
+Rules:
+- Report ONLY facts directly evidenced by the provided code with accurate line numbers.
+- Do NOT invent endpoints, parameters, or vulnerabilities that are not in the snippet.
+- Do NOT echo raw secrets or credentials.
+- Omit empty arrays or keep them []. Focus on high-signal security findings (auth/role/redirect/state/API/sink/crypto/supply-chain logic).`
+
+// providerForTaskBackground resolves the best LLM provider for background
+// analysis on a task: the task's own active profile first, then the global
+// provider. Returns (nil, "", false) when no LLM is configured (e.g. unit tests).
+func (s *Server) providerForTaskBackground(taskID int64) (llm.Provider, string, bool) {
+	if s == nil || s.m == nil {
+		return nil, "", false
+	}
+	if t, ok := s.m.Task(fmt.Sprintf("%d", taskID)); ok && t != nil {
+		state := t.llmStateSnapshot()
+		if state.ActiveID != nil {
+			if prov, cfg, ok := s.providerForProfile(*state.ActiveID); ok && prov != nil {
+				return prov, cfg.Model, true
+			}
+		}
+	}
+	if prov, cfg, ok := s.globalProvider(); ok && prov != nil {
+		return prov, cfg.Model, true
+	}
+	return nil, "", false
+}
+
+// deepAnalyzeJSFile reads a task's protected JS body, unpacks/beautifies its
+// first-party logical modules, redacts any secret tokens, runs structured LLM
+// reverse engineering over up to jsDeepREMaxSlicesPerFile slices, persists the
+// merged dossier into js_analysis_records.metadata["deep_re"], and emits a
+// concise exploration hint for the planner and workers.
+func (s *Server) deepAnalyzeJSFile(ctx context.Context, taskID, expID int64, file pgdb.JSFile, recordID int64, force bool) (*JSDeepREDossier, error) {
+	if s == nil || s.m == nil || s.m.PG() == nil {
+		return nil, fmt.Errorf("deep JS analysis storage is unavailable")
+	}
+	// Check cached dossier unless force=true.
+	if !force && recordID > 0 {
+		if existing := s.loadJSDeepREDossier(ctx, recordID); existing != nil {
+			return existing, nil
+		}
+	}
+	prov, model, ok := s.providerForTaskBackground(taskID)
+	if !ok {
+		return nil, fmt.Errorf("no LLM profile is configured for deep JS reverse engineering")
+	}
+
+	body, err := s.readProtectedJSBody(taskID, file.Path)
+	if err != nil {
+		return nil, err
+	}
+	class := jsanalysis.ClassifyBundle(file.URL, body)
+	if !force && !class.IsDeepReadWorthy() {
+		return nil, fmt.Errorf("skipped %s bundle (%s): %s", class.Kind, class.VendorName, class.Reason)
+	}
+
+	// Unpack source-map / webpack / beautified sections; skip vendor sub-modules.
+	mods := jsanalysis.UnpackModules(body, nil)
+	var firstParty []jsanalysis.LogicalModule
+	for _, m := range mods {
+		if !m.Vendor && strings.TrimSpace(m.Code) != "" {
+			firstParty = append(firstParty, m)
+		}
+	}
+	if len(firstParty) == 0 {
+		beautified := string(jsanalysis.BeautifyJS(body))
+		if strings.TrimSpace(beautified) == "" {
+			return nil, fmt.Errorf("empty JavaScript body")
+		}
+		firstParty = []jsanalysis.LogicalModule{{
+			Name:      "main",
+			Kind:      "beautified_section",
+			StartLine: 1,
+			EndLine:   strings.Count(beautified, "\n") + 1,
+			Bytes:     len(beautified),
+			Code:      beautified,
+		}}
+	}
+
+	// Build bounded slices (pack small modules together up to jsDeepREMaxSliceBytes).
+	type codeSlice struct {
+		label string
+		code  string
+	}
+	var slices []codeSlice
+	var curBuf strings.Builder
+	var curNames []string
+	flush := func() {
+		if curBuf.Len() == 0 {
+			return
+		}
+		slices = append(slices, codeSlice{
+			label: strings.Join(curNames, ", "),
+			code:  curBuf.String(),
+		})
+		curBuf.Reset()
+		curNames = nil
+	}
+	for _, mod := range firstParty {
+		if len(slices) >= jsDeepREMaxSlicesPerFile {
+			break
+		}
+		numbered, _ := jsanalysis.ExtractCodeWindow(mod.Code, 1, 350)
+		redacted, _ := jsanalysis.RedactText(numbered)
+		header := fmt.Sprintf("=== MODULE: %s (%s, lines %d-%d) ===\n", mod.Name, mod.Kind, mod.StartLine, mod.EndLine)
+		entry := header + redacted + "\n"
+		if len(entry) > jsDeepREMaxSliceBytes {
+			entry = entry[:jsDeepREMaxSliceBytes] + "\n...[slice capped]\n"
+		}
+		if curBuf.Len() > 0 && curBuf.Len()+len(entry) > jsDeepREMaxSliceBytes {
+			flush()
+			if len(slices) >= jsDeepREMaxSlicesPerFile {
+				break
+			}
+		}
+		curBuf.WriteString(entry)
+		curNames = append(curNames, mod.Name)
+	}
+	flush()
+	if len(slices) == 0 {
+		return nil, fmt.Errorf("no analyzable first-party JS slices")
+	}
+
+	merged := &JSDeepREDossier{
+		AnalyzedAt:   time.Now().UTC().Format(time.RFC3339),
+		Model:        model,
+		TotalModules: len(firstParty),
+	}
+	var summaries []string
+	for idx, sl := range slices {
+		if ctx.Err() != nil {
+			break
+		}
+		callCtx, cancel := context.WithTimeout(ctx, jsDeepRECallTimeout)
+		userPrompt := fmt.Sprintf("Target JS URL: %s\nSlice %d/%d (%s):\n\n%s",
+			file.URL, idx+1, len(slices), sl.label, sl.code)
+		msg, _, _, callErr := prov.Complete(callCtx, llm.CompletionRequest{
+			System:    []string{jsDeepRESystemPrompt},
+			Messages:  []llm.Message{llm.UserText(userPrompt)},
+			MaxTokens: 2000,
+		})
+		cancel()
+		if callErr != nil {
+			log.Printf("[js-deep-re] task %d file %d slice %d failed: %v", taskID, file.ID, idx+1, callErr)
+			continue
+		}
+		rawText := extractLLMMessageText(msg)
+		parsed, perr := parseDeepREDossierJSON(rawText)
+		if perr != nil {
+			log.Printf("[js-deep-re] task %d file %d slice %d parse failed: %v", taskID, file.ID, idx+1, perr)
+			continue
+		}
+		merged.SlicesAnalyzed++
+		if s := strings.TrimSpace(parsed.Summary); s != "" {
+			summaries = append(summaries, s)
+		}
+		merged.APIContracts = append(merged.APIContracts, parsed.APIContracts...)
+		merged.AuthAndLogicFlaws = append(merged.AuthAndLogicFlaws, parsed.AuthAndLogicFlaws...)
+		merged.ClientSideSinks = append(merged.ClientSideSinks, parsed.ClientSideSinks...)
+		merged.CryptoAndSigning = append(merged.CryptoAndSigning, parsed.CryptoAndSigning...)
+		merged.SupplyChainAndConf = append(merged.SupplyChainAndConf, parsed.SupplyChainAndConf...)
+		merged.TestHypotheses = append(merged.TestHypotheses, parsed.TestHypotheses...)
+	}
+	if merged.SlicesAnalyzed == 0 {
+		return nil, fmt.Errorf("deep JS reverse engineering did not produce a valid dossier")
+	}
+	merged.Summary = strings.Join(summaries, " ")
+	dedupDeepREDossier(merged)
+
+	// Persist dossier into js_analysis_records.metadata["deep_re"].
+	if recordID > 0 {
+		if blob, merr := json.Marshal(merged); merr == nil {
+			_, _ = s.m.PG().ExecContext(ctx, `
+UPDATE js_analysis_records
+SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{deep_re}', $1::jsonb, true),
+    updated_at = NOW()
+WHERE id = $2`, string(blob), recordID)
+		}
+	}
+
+	// Emit a crisp, deduplicated planner/worker hint if the deep RE pass found concrete leads.
+	if expID > 0 {
+		s.emitDeepREHint(ctx, expID, file, merged)
+	}
+	return merged, nil
+}
+
+func (s *Server) loadJSDeepREDossier(ctx context.Context, recordID int64) *JSDeepREDossier {
+	var raw []byte
+	err := s.m.PG().QueryRowContext(ctx, `SELECT metadata->'deep_re' FROM js_analysis_records WHERE id=$1`, recordID).Scan(&raw)
+	if err != nil || len(raw) == 0 || string(raw) == "null" {
+		return nil
+	}
+	var dossier JSDeepREDossier
+	if json.Unmarshal(raw, &dossier) != nil || dossier.SlicesAnalyzed == 0 {
+		return nil
+	}
+	return &dossier
+}
+
+func (s *Server) emitDeepREHint(ctx context.Context, expID int64, file pgdb.JSFile, d *JSDeepREDossier) {
+	if d == nil || (len(d.APIContracts) == 0 && len(d.AuthAndLogicFlaws) == 0 &&
+		len(d.ClientSideSinks) == 0 && len(d.CryptoAndSigning) == 0 &&
+		len(d.SupplyChainAndConf) == 0 && len(d.TestHypotheses) == 0) {
+		return
+	}
+	dedup := fmt.Sprintf("jsdeepre|%s", file.SHA256)
+	var existing int
+	_ = s.m.PG().QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing)
+	if existing > 0 {
+		return
+	}
+	var parts []string
+	if d.Summary != "" {
+		parts = append(parts, d.Summary)
+	}
+	if len(d.APIContracts) > 0 {
+		var routes []string
+		for i, c := range d.APIContracts {
+			if i >= 5 {
+				break
+			}
+			routes = append(routes, strings.TrimSpace(c.Method+" "+c.Path))
+		}
+		parts = append(parts, "APIs: "+strings.Join(routes, ", "))
+	}
+	if len(d.AuthAndLogicFlaws) > 0 {
+		parts = append(parts, fmt.Sprintf("Auth/Logic(%d): %s", len(d.AuthAndLogicFlaws), d.AuthAndLogicFlaws[0].Detail))
+	}
+	if len(d.ClientSideSinks) > 0 {
+		parts = append(parts, fmt.Sprintf("Sinks(%d): %s", len(d.ClientSideSinks), d.ClientSideSinks[0].Detail))
+	}
+	if len(d.CryptoAndSigning) > 0 {
+		parts = append(parts, fmt.Sprintf("Crypto(%d): %s", len(d.CryptoAndSigning), d.CryptoAndSigning[0].Detail))
+	}
+	if len(d.SupplyChainAndConf) > 0 {
+		parts = append(parts, fmt.Sprintf("SupplyChain/Conf(%d): %s", len(d.SupplyChainAndConf), d.SupplyChainAndConf[0].Detail))
+	}
+	if len(d.TestHypotheses) > 0 {
+		parts = append(parts, "Next: "+d.TestHypotheses[0])
+	}
+	text := fmt.Sprintf("Deep JS reverse-engineering dossier for %s (file_id=%d — use js_read / js_deep_analyze for full details): %s",
+		file.URL, file.ID, strings.Join(parts, " | "))
+	if len(text) > 1200 {
+		text = text[:1200] + "..."
+	}
+	_, _ = s.m.PG().Exploration(expID).AddNode("hint", map[string]any{
+		"text": text, "dedup_key": dedup, "js_file_id": file.ID, "js_url": file.URL,
+	}, 0, "active", "discovery", nil)
+}
+
+// autoDeepRETaskJS runs bounded background deep reverse engineering on up to
+// jsDeepREMaxFilesPerCycle newly analyzed first-party bundles for a task.
+func (s *Server) autoDeepRETaskJS(ctx context.Context, taskID, expID int64) int {
+	if s == nil || s.m == nil || s.m.PG() == nil || taskID <= 0 {
+		return 0
+	}
+	if _, _, ok := s.providerForTaskBackground(taskID); !ok {
+		return 0
+	}
+	var alreadyDone int
+	_ = s.m.PG().QueryRowContext(ctx, `
+SELECT COUNT(*) FROM js_files f
+JOIN js_analysis_records r ON r.file_id = f.id
+WHERE f.task_id = $1 AND r.metadata ? 'deep_re'`, taskID).Scan(&alreadyDone)
+	if alreadyDone >= jsDeepREMaxFilesPerTask {
+		return 0
+	}
+	remaining := min(jsDeepREMaxFilesPerCycle, jsDeepREMaxFilesPerTask-alreadyDone)
+
+	rows, err := s.m.PG().QueryContext(ctx, `
+SELECT f.id, r.id
+FROM js_files f
+JOIN js_analysis_records r ON r.file_id = f.id
+WHERE f.task_id = $1
+  AND r.status IN ('analyzed', 'degraded')
+  AND NOT (COALESCE(r.metadata, '{}'::jsonb) ? 'deep_re')
+  AND COALESCE(r.metadata->'classification'->>'kind', 'first_party') IN ('first_party', 'inline_state', 'sourcemap')
+  AND f.bytes >= 80
+ORDER BY
+  (COALESCE((r.counts->>'dataflow_leads')::int, 0) * 4 +
+   COALESCE((r.counts->>'dep_leads')::int, 0) * 3 +
+   COALESCE((r.counts->>'candidates')::int, 0) +
+   COALESCE((r.counts->>'sinks')::int, 0) * 2) DESC,
+  f.id DESC
+LIMIT $2`, taskID, remaining)
+	if err != nil {
+		return 0
+	}
+	type pair struct{ fileID, recordID int64 }
+	var queue []pair
+	for rows.Next() {
+		var p pair
+		if rows.Scan(&p.fileID, &p.recordID) == nil {
+			queue = append(queue, p)
+		}
+	}
+	rows.Close()
+	if len(queue) == 0 {
+		return 0
+	}
+	files, ferr := s.m.PG().JavaScript().Files(&taskID)
+	if ferr != nil {
+		return 0
+	}
+	byID := make(map[int64]pgdb.JSFile, len(files))
+	for _, f := range files {
+		byID[f.ID] = f
+	}
+	done := 0
+	for _, item := range queue {
+		if ctx.Err() != nil {
+			break
+		}
+		f, ok := byID[item.fileID]
+		if !ok {
+			continue
+		}
+		if _, err := s.deepAnalyzeJSFile(ctx, taskID, expID, f, item.recordID, false); err == nil {
+			done++
+		}
+	}
+	return done
+}
+
+func extractLLMMessageText(msg llm.Message) string {
+	var b strings.Builder
+	for _, blk := range msg.Content {
+		if blk.Type == llm.BlockText && blk.Text != "" {
+			b.WriteString(blk.Text)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func parseDeepREDossierJSON(raw string) (*JSDeepREDossier, error) {
+	text := strings.TrimSpace(raw)
+	if idx := strings.IndexByte(text, '{'); idx >= 0 {
+		text = text[idx:]
+	}
+	if idx := strings.LastIndexByte(text, '}'); idx >= 0 {
+		text = text[:idx+1]
+	}
+	var d JSDeepREDossier
+	if err := json.Unmarshal([]byte(text), &d); err != nil {
+		return nil, err
+	}
+	return &d, nil
+}
+
+func dedupDeepREDossier(d *JSDeepREDossier) {
+	if d == nil {
+		return
+	}
+	seenAPI := map[string]bool{}
+	var apis []JSDeepREAPIContract
+	for _, c := range d.APIContracts {
+		k := strings.ToUpper(c.Method) + "|" + c.Path
+		if c.Path == "" || seenAPI[k] {
+			continue
+		}
+		seenAPI[k] = true
+		c.Notes, _ = jsanalysis.RedactText(c.Notes)
+		apis = append(apis, c)
+	}
+	d.APIContracts = apis
+
+	dedupFindings := func(in []JSDeepREFinding) []JSDeepREFinding {
+		seen := map[string]bool{}
+		var out []JSDeepREFinding
+		for _, f := range in {
+			f.Detail, _ = jsanalysis.RedactText(strings.TrimSpace(f.Detail))
+			if f.Detail == "" {
+				continue
+			}
+			k := f.Kind + "|" + f.Detail
+			if seen[k] {
+				continue
+			}
+			seen[k] = true
+			out = append(out, f)
+		}
+		return out
+	}
+	d.AuthAndLogicFlaws = dedupFindings(d.AuthAndLogicFlaws)
+	d.ClientSideSinks = dedupFindings(d.ClientSideSinks)
+	d.CryptoAndSigning = dedupFindings(d.CryptoAndSigning)
+	d.SupplyChainAndConf = dedupFindings(d.SupplyChainAndConf)
+
+	seenHyp := map[string]bool{}
+	var hyps []string
+	for _, h := range d.TestHypotheses {
+		h, _ = jsanalysis.RedactText(strings.TrimSpace(h))
+		if h == "" || seenHyp[h] {
+			continue
+		}
+		seenHyp[h] = true
+		hyps = append(hyps, h)
+	}
+	d.TestHypotheses = hyps
+}
+
+// Keep agent package referenced cleanly for future task-context helpers.
+var _ = agent.RunInfo{}

@@ -29,9 +29,12 @@ var (
 	relativePathPattern = regexp.MustCompile(`^[A-Za-z0-9_.@~-]+(/[A-Za-z0-9_.@~-]+)*$`)
 	httpSchemes         = []string{"http://", "https://", "ws://", "wss://"}
 
-	methodCallPattern   = regexp.MustCompile(`(?:axios|http|request|client|api)\s*\.\s*(get|post|put|patch|delete|head|options)\s*\(\s*$`)
-	methodOptionPattern = regexp.MustCompile(`\bmethod\s*:\s*["']([A-Za-z]+)["']`)
-	paramsOptionPattern = regexp.MustCompile(`\b(?:params|data|body)\s*:\s*(?:JSON\.stringify\s*\(\s*)?\{([^{}]*)\}`)
+	methodCallPattern      = regexp.MustCompile(`(?:[A-Za-z_$][\w$]*)\s*\.\s*(get|post|put|patch|delete|head|options)\s*\(\s*$`)
+	xhrOpenPattern         = regexp.MustCompile(`\.open\s*\(\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']\s*,\s*$`)
+	methodOptionPattern    = regexp.MustCompile(`\b(?:method|type)\s*:\s*["']([A-Za-z]+)["']`)
+	paramsOptionPattern    = regexp.MustCompile(`\b(?:params|data|body)\s*:\s*(?:JSON\.stringify\s*\(\s*)?\{([^{}]*)\}`)
+	baseURLAssignPattern   = regexp.MustCompile(`(?:(?:const|let|var)\s+([A-Za-z_$][\w$]{1,40})\s*=\s*|baseURL\s*:\s*)["'](https?://[^"'\s]{4,200}|/[A-Za-z0-9_./-]{1,120})["']`)
+	templateInterpPattern  = regexp.MustCompile(`\$\{([^}]{1,80})\}`)
 )
 
 var validMethods = map[string]bool{
@@ -376,21 +379,79 @@ type extractionOutput struct {
 	redactedSecrets int
 }
 
+// extractBaseURLBindings recovers local API base-URL constants (e.g.
+// `const API_BASE = "https://api.example.com/v2"` or `baseURL: "/api/v1"`) so
+// template literals like `${API_BASE}/orders/${id}` resolve cleanly.
+func extractBaseURLBindings(body []byte) (map[string]string, string) {
+	bindings := map[string]string{}
+	defaultBase := ""
+	for _, m := range baseURLAssignPattern.FindAllSubmatch(body, 40) {
+		val := strings.TrimRight(string(m[2]), "/")
+		if val == "" {
+			continue
+		}
+		name := string(m[1])
+		if name != "" {
+			bindings[name] = val
+		} else if defaultBase == "" {
+			defaultBase = val
+		}
+	}
+	return bindings, defaultBase
+}
+
+// normalizeTemplateLiteral turns JS template strings like
+// `${API_BASE}/v2/orders/${orderId}/refund` into concrete path/URL templates
+// (`/v2/orders/{orderId}/refund` or `https://api.example/v2/orders/{orderId}/refund`).
+func normalizeTemplateLiteral(raw string, bindings map[string]string) string {
+	if !strings.Contains(raw, "${") {
+		// Decode escaped slashes sometimes embedded in JSON/inline scripts.
+		if strings.Contains(raw, `\/`) {
+			raw = strings.ReplaceAll(raw, `\/`, `/`)
+		}
+		if strings.Contains(raw, `\u002f`) || strings.Contains(raw, `\u002F`) {
+			raw = strings.NewReplacer(`\u002f`, `/`, `\u002F`, `/`).Replace(raw)
+		}
+		return raw
+	}
+	out := templateInterpPattern.ReplaceAllStringFunc(raw, func(expr string) string {
+		inner := strings.TrimSpace(expr[2 : len(expr)-1])
+		if resolved, ok := bindings[inner]; ok {
+			return resolved
+		}
+		// Collapse dynamic variable segments into safe placeholder names.
+		clean := strings.TrimSpace(inner)
+		if idx := strings.LastIndexByte(clean, '.'); idx >= 0 && idx+1 < len(clean) {
+			clean = clean[idx+1:]
+		}
+		clean = strings.TrimFunc(clean, func(r rune) bool {
+			return !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_')
+		})
+		if clean == "" || len(clean) > 24 {
+			clean = "param"
+		}
+		return ":" + clean
+	})
+	return out
+}
+
 // extractCandidates finds endpoint-shaped string literals and recovers the
 // HTTP verb and parameters only where the surrounding call site evidences
 // them. Duplicate (URL, method) pairs merge; candidates appear in order of
 // first appearance.
 func extractCandidates(body []byte, fileURL string, resolver referenceResolver, filter *hostFilter) extractionOutput {
 	var out extractionOutput
+	bindings, _ := extractBaseURLBindings(body)
 	literals := scanStringLiterals(body)
 	byKey := map[string]int{}
 	capped := false
 	for _, literal := range literals {
-		kind := classifyReference(literal.value)
+		val := normalizeTemplateLiteral(literal.value, bindings)
+		kind := classifyReference(val)
 		if kind == "" {
 			continue
 		}
-		resolved, host := resolver.resolve(literal.value, kind)
+		resolved, host := resolver.resolve(val, kind)
 		if !filter.allows(host) {
 			continue
 		}
@@ -429,17 +490,28 @@ func extractCandidates(body []byte, fileURL string, resolver referenceResolver, 
 
 // recoverCallEvidence inspects the bytes around one reference literal. The
 // HTTP verb comes from an explicit method option first, then from a known
-// client helper name immediately before the literal. Parameters come from
-// literal-valued params/data/body object entries. Anything else is recorded
-// as no evidence at all.
+// client helper name or XMLHttpRequest.open immediately before the literal.
+// Parameters come from literal-valued params/data/body object entries.
 func recoverCallEvidence(body []byte, literal stringLiteral) (string, []map[string]any) {
 	preStart := literal.start - evidencePrefix
 	if preStart < 0 {
 		preStart = 0
 	}
+	pre := string(body[preStart:literal.start])
 	method := ""
-	if match := methodCallPattern.FindStringSubmatch(string(body[preStart:literal.start])); match != nil {
+	if match := xhrOpenPattern.FindStringSubmatch(pre); match != nil {
 		method = strings.ToUpper(match[1])
+	} else if match := methodCallPattern.FindStringSubmatch(pre); match != nil {
+		method = strings.ToUpper(match[1])
+	}
+	// Also check method: "POST" appearing immediately BEFORE `url: "/api/..."` in
+	// object-style calls like `axios({ method: "POST", url: "/api/orders" })`.
+	if method == "" {
+		if brace := strings.LastIndexByte(pre, '{'); brace >= 0 {
+			if match := methodOptionPattern.FindStringSubmatch(pre[brace:]); match != nil && validMethods[strings.ToUpper(match[1])] {
+				method = strings.ToUpper(match[1])
+			}
+		}
 	}
 	postEnd := literal.end + evidenceWindow
 	if postEnd > len(body) {

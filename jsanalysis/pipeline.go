@@ -111,6 +111,7 @@ func Analyze(file File, body []byte, opts Options) (result Result, err error) {
 	warnings = append(warnings, scan.warnings...)
 	degraded = degraded || scan.degraded
 
+	classification := ClassifyBundle(file.URL, body)
 	sourceMap := analyzeSourceMap(body, opts, resolver)
 	warnings = append(warnings, sourceMap.warnings...)
 	degraded = degraded || sourceMap.degraded
@@ -156,6 +157,30 @@ func Analyze(file File, body []byte, opts Options) (result Result, err error) {
 		}
 	}
 
+	// Dependency confusion & supply-chain mining (passive, zero network).
+	depLeads := extractDependencyConfusionLeads(body, file.URL, sourceMap)
+
+	// Beautify, unpack logical modules, and run structural dataflow analysis on
+	// first-party / inline-state / source-map bundles (skipping WAF/vendor noise
+	// so line-level leads and module maps stay high-signal).
+	var modules []ModuleSummary
+	var dataflows []DataflowLead
+	beautifiedLines := countLines(body)
+	if classification.IsDeepReadWorthy() && len(body) > 0 && !looksLikeHTML(body[:min(sniffBytes, len(body))]) {
+		unpacked := UnpackModules(body, sourceMap.files)
+		modules = SummarizeModules(unpacked)
+		beautified := BeautifyJS(body)
+		beautifiedLines = countLines(beautified)
+		dataflows = analyzeDataflows(beautified, file.URL)
+		if len(sourceMap.content) > 0 {
+			smFlows := analyzeDataflows(BeautifyJS(sourceMap.content), file.URL+" [sourcemap]")
+			dataflows = append(dataflows, smFlows...)
+			if len(dataflows) > maxDataflowLeads {
+				dataflows = dataflows[:maxDataflowLeads]
+			}
+		}
+	}
+
 	status := db.JSStatusAnalyzed
 	if degraded {
 		status = db.JSStatusDegraded
@@ -167,26 +192,34 @@ func Analyze(file File, body []byte, opts Options) (result Result, err error) {
 	record.SecretFindings = scan.secrets
 	record.Sinks = scan.sinks
 	record.Warnings = warnings
-	record.Metadata = analysisMetadata(chunks.metadata, sourceMap)
+	record.Metadata = analysisMetadata(chunks.metadata, sourceMap, classification, modules, depLeads, dataflows)
 	record.Counts = map[string]any{
 		"bytes":            len(body),
 		"lines":            countLines(body),
+		"beautified_lines": beautifiedLines,
 		"candidates":       len(extraction.candidates),
 		"redacted_secrets": extraction.redactedSecrets,
 		"chunks":           len(chunks.chunks),
 		"secrets":          len(scan.secrets),
 		"sinks":            len(scan.sinks),
+		"dep_leads":        len(depLeads),
+		"dataflow_leads":   len(dataflows),
+		"modules":          len(modules),
 	}
 	record.FinishedAt = &finishedAt
 
 	result = Result{
-		File:           file,
-		Candidates:     extraction.candidates,
-		Chunks:         chunks.chunks,
-		SecretFindings: scan.secrets,
-		Sinks:          scan.sinks,
-		Analysis:       record,
-		Warnings:       warnings,
+		File:            file,
+		Classification:  classification,
+		Candidates:      extraction.candidates,
+		Chunks:          chunks.chunks,
+		SecretFindings:  scan.secrets,
+		Sinks:           scan.sinks,
+		DependencyLeads: depLeads,
+		DataflowLeads:   dataflows,
+		Modules:         modules,
+		Analysis:        record,
+		Warnings:        warnings,
 	}
 	return result, nil
 }
@@ -209,12 +242,30 @@ func candidateMaps(candidates []Candidate) []map[string]any {
 	return out
 }
 
-// analysisMetadata merges chunk provenance and source-map state into the
-// public-safe metadata object persisted with the record.
-func analysisMetadata(chunkMetadata map[string]any, sourceMap sourceMapResult) map[string]any {
+// analysisMetadata merges chunk provenance, source-map state, bundle
+// classification, module inventory, dependency-confusion leads, and structural
+// dataflow leads into the public-safe metadata object persisted with the record.
+func analysisMetadata(
+	chunkMetadata map[string]any,
+	sourceMap sourceMapResult,
+	classification BundleClassification,
+	modules []ModuleSummary,
+	depLeads []DependencyLead,
+	dataflows []DataflowLead,
+) map[string]any {
 	metadata := map[string]any{}
 	for key, value := range chunkMetadata {
 		metadata[key] = value
+	}
+	metadata["classification"] = classification
+	if len(modules) > 0 {
+		metadata["modules"] = modules
+	}
+	if len(depLeads) > 0 {
+		metadata["dependency_confusion"] = depLeads
+	}
+	if len(dataflows) > 0 {
+		metadata["dataflow_leads"] = dataflows
 	}
 	if sourceMap.reference != "" {
 		entry := map[string]any{

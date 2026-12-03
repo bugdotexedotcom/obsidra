@@ -42,14 +42,49 @@ func sensitiveParamName(name string) bool {
 // secretValuePatterns are the unambiguous token shapes: a value matching one of
 // these is redacted even under an innocuous parameter name.
 var secretValuePatterns = []*regexp.Regexp{
-	regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
+	regexp.MustCompile(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`),
 	regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9]{36,255}\b`),
+	regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{22,255}\b`),
 	regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{35}\b`),
 	regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,250}\b`),
 	regexp.MustCompile(`\bSG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{16,}\b`),
-	regexp.MustCompile(`\b[sr]k_live_[0-9a-zA-Z]{16,}\b`),
+	regexp.MustCompile(`\b(?:[sr]k_live_|whsec_)[0-9a-zA-Z]{16,}\b`),
+	regexp.MustCompile(`\bsk-(?:proj|svcacct|live|ant)-[0-9A-Za-z_-]{20,200}\b`),
+	regexp.MustCompile(`\bsbp_[0-9a-fA-F]{32,64}\b`),
+	regexp.MustCompile(`\bglpat-[0-9A-Za-z_-]{20,64}\b`),
+	regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`),
+	regexp.MustCompile(`\bpypi-[A-Za-z0-9_-]{32,200}\b`),
 	regexp.MustCompile(`\beyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\b`),
+	regexp.MustCompile(`-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----[\s\S]{0,900}?-----END [A-Z ]{0,32}PRIVATE KEY-----`),
 	regexp.MustCompile(`-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----`),
+}
+
+var assignedSecretRedactPattern = regexp.MustCompile(`(?i)(\b(?:api[_-]?key|apikey|secret|client_secret|signing_key|private_key|access_token|refresh_token|auth_token|password|passwd)\b\s*[:=]\s*["'])([^"'\s]{16,256})(["'])`)
+
+// RedactText replaces unambiguous secret tokens and high-confidence credential
+// assignments inside JavaScript code snippets before returning them through
+// readback tools (`js_read`, `js_search`) or sending them to an LLM pass.
+func RedactText(text string) (string, int) {
+	if text == "" {
+		return "", 0
+	}
+	redacted := 0
+	out := text
+	for _, pat := range secretValuePatterns {
+		out = pat.ReplaceAllStringFunc(out, func(_ string) string {
+			redacted++
+			return redactedPlaceholder
+		})
+	}
+	out = assignedSecretRedactPattern.ReplaceAllStringFunc(out, func(match string) string {
+		sub := assignedSecretRedactPattern.FindStringSubmatch(match)
+		if len(sub) != 4 || sub[2] == redactedPlaceholder {
+			return match
+		}
+		redacted++
+		return sub[1] + redactedPlaceholder + sub[3]
+	})
+	return out, redacted
 }
 
 // valueLooksSecret reports whether a value matches an unambiguous token shape.
