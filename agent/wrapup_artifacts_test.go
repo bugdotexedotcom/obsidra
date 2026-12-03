@@ -27,16 +27,15 @@ func TestScanStrandedRunDirArtifactsCatchesFlagWrittenBeforeDeadline(t *testing.
 	}
 }
 
-func TestWorkerCompactionWindowCapsRunawayContext(t *testing.T) {
+func TestWorkerCompactionWindowPreservesProfileCacheByDefault(t *testing.T) {
 	t.Setenv("OBSIDRA_WORKER_COMPACT_TOKENS", "")
-	if got := workerCompactionWindow(200000); got != 64000 {
-		t.Fatalf("workerCompactionWindow(200000) = %d, want 64000", got)
-	}
-	if got := workerCompactionWindow(32000); got != 32000 {
-		t.Fatalf("workerCompactionWindow(32000) = %d, want 32000", got)
-	}
-	t.Setenv("OBSIDRA_WORKER_COMPACT_TOKENS", "0")
+	// Default must keep the full profile window so AutoCompact/MicroCompact does not
+	// fire prematurely at ~43K and destroy 90–96% prompt prefix caching.
 	if got := workerCompactionWindow(200000); got != 200000 {
-		t.Fatalf("workerCompactionWindow(200000) with override=0 = %d, want 200000", got)
+		t.Fatalf("workerCompactionWindow(200000) = %d, want 200000", got)
+	}
+	t.Setenv("OBSIDRA_WORKER_COMPACT_TOKENS", "96000")
+	if got := workerCompactionWindow(200000); got != 96000 {
+		t.Fatalf("workerCompactionWindow(200000) with explicit override = %d, want 96000", got)
 	}
 }

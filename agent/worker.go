@@ -704,22 +704,18 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	return reason, tsx.Writes(), err
 }
 
-// workerCompactionWindow applies a tighter soft-compaction ceiling for worker runs
-// (default 64K tokens, override via OBSIDRA_WORKER_COMPACT_TOKENS; <=0 keeps profile
-// window). Measured across live hunts, workers previously snowballed to 105K–307K
-// input tokens per turn before compacting.
+// workerCompactionWindow preserves the profile's full context window by default so
+// prompt prefix caching stays at 90–96% (on DeepSeek Flash, a 120K cached turn costs
+// ~$0.0004 while forcing AutoCompact/MicroCompact at 64K triggers compaction at ~43K,
+// destroys the cached prefix, and inflates task cost 3–4x). An operator may still opt
+// into a lower ceiling via OBSIDRA_WORKER_COMPACT_TOKENS (>0).
 func workerCompactionWindow(profileWindow int) int {
-	capTokens := 64000
 	if raw := strings.TrimSpace(os.Getenv("OBSIDRA_WORKER_COMPACT_TOKENS")); raw != "" {
-		if n, err := strconv.Atoi(raw); err == nil {
-			capTokens = n
+		if n, err := strconv.Atoi(raw); err == nil && n > 0 {
+			if profileWindow <= 0 || profileWindow > n {
+				return n
+			}
 		}
-	}
-	if capTokens <= 0 {
-		return profileWindow
-	}
-	if profileWindow <= 0 || profileWindow > capTokens {
-		return capTokens
 	}
 	return profileWindow
 }
