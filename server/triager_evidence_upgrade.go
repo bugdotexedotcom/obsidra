@@ -46,6 +46,7 @@ func (s *Server) upgradeTriagerOwnerAdversarialCheck() {
 	}
 	const flag = "triager_owner_adversarial_v1"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		s.upgradeTriagerHostileGateV2()
 		return
 	}
 	pg := s.m.pg
@@ -57,6 +58,46 @@ func (s *Server) upgradeTriagerOwnerAdversarialCheck() {
 				return
 			}
 			log.Printf("[triager] appended component-owner adversarial check to the existing triage prompt")
+		}
+	}
+	_ = pg.SetSetting(flag, "true")
+	s.upgradeTriagerHostileGateV2()
+}
+
+const triagerHostileGateV2Addition = `
+
+### Hostile pre-submit gates (mandatory before accepted or duplicate)
+1. **Owned-test-account trap & prerequisite_ledger**: Owning test accounts A and B is a test harness, NEVER an attacker capability. For every IDOR / cross-tenant / victim-targeting finding, verify BOTH (a) broken authorization AND (b) attacker-reachable acquisition of the victim identifier/token/state (sequential/predictable ID or a leak reachable from attacker A or unauth). Copying a victim UUIDv4/token from Account B's own dashboard proves (a) only and is ZERO evidence for (b). Separate production-realistic attacker delivery from harness-only actions (DevTools/CDP/copied-B values). Pass ` + "`prerequisite_ledger`" + ` to ` + "`set_finding_triage`" + `: any ` + "`not_reachable`" + ` or ` + "`blocked`" + ` row blocks ` + "`accepted`" + ` — if untested acquisition paths remain, set ` + "`needs_evidence`" + ` naming the exact missing prerequisite and sources to hunt (CANDIDATE prerequisite-first).
+2. **Mandatory business_intent & Self-only state gate**: Never guess "intended behavior" from intuition — check official product docs, public UI, and sibling endpoint controls, then pass ` + "`business_intent`" + ` (` + "`security_bug`" + ` | ` + "`intended_but_overexposed`" + ` | ` + "`intended_behavior`" + ` | ` + "`unclear`" + `). Reject self-only state bypasses (modifying your own cart, profile, KYC draft, or pending flag) unless a downstream trust consumer grants unauthorized entitlement, financial, or cross-user impact.
+3. **Researcher submission floors (preserve honest technical severity, reject below floor)**:
+   - Pure DoS / account lockout / flooding without independent non-DoS impact -> ` + "`quarantined`" + `.
+   - SSRF -> final proven impact must reach High/Critical (external-only or blind-ping Medium SSRF without internal/IMDS/file/service impact -> ` + "`quarantined`" + ` as below SSRF floor, or ` + "`needs_evidence`" + ` if internal reach is untested).
+   - Login CSRF / attacker-account session-swap -> never label ATO; require proven Medium+ post-swap victim consequence.
+   - Rate-limit / lockout / X-Forwarded-For bypass -> hardening miss (` + "`quarantined`" + `) unless carried to actual compromise OR unthrottled guessing extracts low-entropy redeemable value (gift cards/vouchers/coupons).
+   - Exposed credentials -> require minimal liveness + negative control + safe no-payload authority probes (capability ceilings, namespace/wildcard attach, denied-op controls, owned-object exercise); liveness alone does not prove Medium impact.
+4. **Triager-ready report compression**: Target 500-1,000 words (hard cap 1,500). Open Reproduction with the runnable fastest proof. Strip laboratory metadata (dates, byte counts, hashes, test history) from Summary and Impact.
+5. **Root-cause duplicate convergence**: When marking ` + "`duplicate`" + `, pass ` + "`material_contribution`" + ` (` + "`none`" + ` | ` + "`strengthens_canonical`" + ` | ` + "`distinct_security_boundary`" + `). Use ` + "`strengthens_canonical`" + ` with ` + "`unique_material_facts`" + ` whenever a duplicate proves stronger severity, delivery, or scope so the canonical report gets upgraded.`
+
+// upgradeTriagerHostileGateV2 appends the evidence-backed hostile pre-submit
+// gates (Owned-Test-Account Trap, Business-Intent & Self-Only gate, Researcher
+// submission floors, report compression, and P10 duplicate convergence) once to
+// existing triager prompts.
+func (s *Server) upgradeTriagerHostileGateV2() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "triager_hostile_gate_v2"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	pg := s.m.pg
+	if a, err := pg.GetAgentByKey("triager"); err == nil && a != nil {
+		if cur, err := pg.CurrentPrompt(a.ID); err == nil && !strings.Contains(cur, "Owned-test-account trap") {
+			if _, err := pg.SavePrompt(a.ID, strings.TrimSpace(cur)+triagerHostileGateV2Addition, "add hostile pre-submit gates and P10 duplicate convergence", "system"); err != nil {
+				log.Printf("[triager] appending hostile pre-submit gate v2: %v", err)
+				return
+			}
+			log.Printf("[triager] appended hostile pre-submit gates v2 to triage prompt")
 		}
 	}
 	_ = pg.SetSetting(flag, "true")

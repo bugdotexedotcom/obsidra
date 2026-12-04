@@ -14,10 +14,11 @@ import (
 type IntentTier string
 
 const (
-	TierStandard  IntentTier = "standard"
-	TierScout     IntentTier = "scout"
-	TierChainLead IntentTier = "chain_lead"
-	TierAltVendor IntentTier = "alt_vendor"
+	TierStandard        IntentTier = "standard"
+	TierScout           IntentTier = "scout"
+	TierChainLead       IntentTier = "chain_lead"
+	TierAltVendor       IntentTier = "alt_vendor"
+	TierCandidatePrereq IntentTier = "candidate_prereq"
 )
 
 // NormalizeIntentTier validates a tier string, returning "" when unknown.
@@ -29,6 +30,8 @@ func NormalizeIntentTier(raw string) IntentTier {
 		return TierChainLead
 	case "alt_vendor", "recheck", "second_opinion":
 		return TierAltVendor
+	case "candidate_prereq", "candidate", "prerequisite_first":
+		return TierCandidatePrereq
 	case "standard":
 		return TierStandard
 	default:
@@ -67,6 +70,10 @@ func ResolveIntentTier(intent *db.Node) IntentTier {
 	if strings.Contains(low, "re-check") || strings.Contains(low, "recheck") ||
 		strings.Contains(low, "second opinion") || strings.Contains(low, "alt_vendor") {
 		return TierAltVendor
+	}
+	if strings.Contains(low, "candidate prerequisite") || strings.Contains(low, "prerequisite-first") ||
+		strings.Contains(low, "needs_evidence") {
+		return TierCandidatePrereq
 	}
 	if strings.Contains(low, "multi-hop") || strings.Contains(low, "multi-stage") ||
 		strings.Contains(low, "chain into") || strings.Contains(low, "escalate ") {
@@ -140,6 +147,9 @@ func tierGuidanceBlock(tier IntentTier) string {
 	case TierAltVendor:
 		return "\n\n### Execution tier: ALT-VENDOR SECOND OPINION\n" +
 			"You are running on an alternate model family to independently re-check a prior negative or stalled direction. Do not rubber-stamp the earlier conclusion: verify the exact assumption that failed (edge vs backend 403, missing header/content-type, alternate HTTP method, different role/tenant) with a fresh paired control request."
+	case TierCandidatePrereq:
+		return "\n\n### Execution tier: CANDIDATE PREREQUISITE-FIRST\n" +
+			"You are running a CANDIDATE prerequisite-first pass: a vulnerable primitive is already observed, but one specific attacker prerequisite remains unresolved (e.g. victim UUID/identifier acquisition, delivery vector, or credential liveness). Work ONLY on resolving that exact prerequisite first—do NOT polish reports or brainstorm unrelated escalations while it is unresolved. Never count reading victim identifiers from Account B's own session as attacker acquisition. Systematically test attacker-reachable sources (list/search/autocomplete/sharing/public profiles/JS bundles/GraphQL/error & redirect leaks/predictability). If reachable: bind the acquisition traffic with `bind_finding_traffic` and complete the proof. If all plausible attacker-reachable sources fail: record a clean disproof fact via `record_fact` listing every checked source so the finding can be closed."
 	default:
 		return ""
 	}

@@ -135,6 +135,17 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 			continue // already maximum severity
 		}
 		classifyText(fmt.Sprintf("finding#%d (%s/%s)", f.ID, sev, p.VulnClass), p.VulnClass+" "+p.Summary)
+		if sev == "medium" {
+			add(ChainOpportunity{
+				ID:             fmt.Sprintf("stage-c-scale-%d", f.ID),
+				Pattern:        "stage_c_medium_scale_pass",
+				Score:          83,
+				ExpectedImpact: "High / Critical via Scale, Cross-Tenant Reach, or Zero-Interaction Delivery",
+				Step1:          fmt.Sprintf("finding#%d (medium/%s): %s", f.ID, p.VulnClass, clipChainStr(p.Summary, 140)),
+				Step2:          "Stage C scale & pairwise pass",
+				Action:         "Test whether this confirmed Medium scales into High/Critical: can it be repeated at volume, cross tenant boundaries, reach bulk PII/financial impact, drop victim interaction, or supply a precondition for another confirmed/partial lead?",
+			})
+		}
 	}
 	for _, h := range in.Hints {
 		var p struct {

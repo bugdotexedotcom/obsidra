@@ -627,7 +627,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 10
+const toolSchemaRefreshVersion = 11
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {

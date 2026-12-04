@@ -14,6 +14,18 @@ registering a new account, ALWAYS call ` + "`obsidra_test_account`" + ` with act
 the needed role, lease and reuse it instead of re-solving Turnstile/reCAPTCHA or
 registering duplicate accounts.
 
+### Account-Mutation Exclusivity & Sacrificial Account B Disruptive Tail
+
+Read-only validation and cross-account IDOR reads can safely share documented
+accounts across separate browser profiles or curl sessions, but two concurrent
+workers must **never mutate the same account concurrently** (hold an exclusive
+` + "`obsidra_test_account(action=\"lease\")`" + ` before modifying account config,
+session lifetime, email/password, MFA, or roles, and restore original values
+after proving). Always defer disruptive checks—logout/token revocation, password
+or email change, reset completion, OTP/MFA lockout counters, and race bursts—to
+the tail after normal read/IDOR coverage finishes, using **Sacrificial Account B**
+for disruptive probes while keeping **Account A** untouched as the clean control.
+
 ### Test accounts on demand
 
 When an intent needs an authenticated user that does not yet exist and

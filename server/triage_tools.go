@@ -67,18 +67,26 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			"finding_id":            map[string]any{"type": "integer", "description": "standalone finding record id"},
 			"status":                map[string]any{"type": "string", "enum": []string{"accepted", "quarantined", "needs_evidence", "needs_review", "duplicate"}},
 			"reason":                strParam("why this verdict"),
-			"missing_evidence":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "concrete missing proof items for needs_evidence"},
+			"missing_evidence":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "concrete missing proof items for needs_evidence (also routes CANDIDATE prerequisite-first hunts)"},
 			"duplicate_of":          map[string]any{"type": "integer", "description": "canonical finding id for duplicate"},
+			"material_contribution": map[string]any{"type": "string", "enum": []string{"none", "strengthens_canonical", "distinct_security_boundary"}, "description": "duplicate only: whether this report adds unique proven severity/delivery/scope facts that strengthen the canonical finding"},
+			"unique_material_facts": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "required when material_contribution=strengthens_canonical: exact proven improvements to fold into the canonical report"},
+			"prerequisite_ledger":   map[string]any{"type": "array", "description": "optional attacker prerequisite reachability ledger (status: reachable|not_reachable|blocked); any not_reachable/blocked row blocks accepted", "items": map[string]any{"type": "object"}},
+			"business_intent":       map[string]any{"type": "string", "enum": []string{"security_bug", "intended_but_overexposed", "intended_behavior", "unclear"}, "description": "optional business-intent verdict after checking docs/UI; intended_behavior or unclear blocks accepted"},
 			"escalation_hypothesis": strParam("accepted only: one concrete higher-impact chain hypothesis for the planner; required for critical findings to be escalation candidates"),
 		}, "finding_id", "status", "reason"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				FindingID            int64    `json:"finding_id"`
-				Status               string   `json:"status"`
-				Reason               string   `json:"reason"`
-				MissingEvidence      []string `json:"missing_evidence"`
-				DuplicateOf          int64    `json:"duplicate_of"`
-				EscalationHypothesis string   `json:"escalation_hypothesis"`
+				FindingID            int64                   `json:"finding_id"`
+				Status               string                  `json:"status"`
+				Reason               string                  `json:"reason"`
+				MissingEvidence      []string                `json:"missing_evidence"`
+				DuplicateOf          int64                   `json:"duplicate_of"`
+				MaterialContribution string                  `json:"material_contribution"`
+				UniqueMaterialFacts  []string                `json:"unique_material_facts"`
+				PrerequisiteLedger   []PrerequisiteLedgerRow `json:"prerequisite_ledger"`
+				BusinessIntent       string                  `json:"business_intent"`
+				EscalationHypothesis string                  `json:"escalation_hypothesis"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid input"), nil
@@ -94,6 +102,9 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			var status string
 			switch a.Status {
 			case "accepted":
+				if err := validateAcceptPreconditions(a.PrerequisiteLedger, a.BusinessIntent); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
 				if strings.TrimSpace(f.Report) == "" {
 					return actool.Errorf("accepted requires a non-empty report; call update_finding_report first"), nil
 				}
@@ -115,6 +126,9 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			case "needs_review":
 				status = db.FindingNeedsReview
 			case "duplicate":
+				if err := validateDuplicateConvergence(a.MaterialContribution, a.UniqueMaterialFacts); err != nil {
+					return actool.Errorf(err.Error()), nil
+				}
 				if a.DuplicateOf <= 0 || a.DuplicateOf == f.ID {
 					return actool.Errorf("duplicate requires duplicate_of (canonical finding id)"), nil
 				}
@@ -127,6 +141,23 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 				}
 				status = db.FindingDuplicate
 				reason += fmt.Sprintf("\n\nDuplicate of finding %d.", a.DuplicateOf)
+				if strings.EqualFold(strings.TrimSpace(a.MaterialContribution), "strengthens_canonical") {
+					var facts []string
+					for _, mf := range a.UniqueMaterialFacts {
+						if trimmed := strings.TrimSpace(mf); trimmed != "" {
+							facts = append(facts, trimmed)
+						}
+					}
+					reason += " Material contribution (STRENGTHENS_CANONICAL): " + strings.Join(facts, "; ")
+					_ = s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
+						FindingID:    canonical.ID,
+						Status:       db.EscalationCandidateStatus,
+						Hypothesis:   fmt.Sprintf("Fold unique material facts from duplicate finding #%d into canonical report: %s", f.ID, strings.Join(facts, "; ")),
+						FromSeverity: canonical.Severity,
+						Model:        "triager",
+						Result:       "canonical upgrade queued from duplicate convergence",
+					})
+				}
 			default:
 				return actool.Errorf("unknown status: " + a.Status), nil
 			}
@@ -190,7 +221,7 @@ func buildNeedsEvidenceHint(f *db.DBFinding, reason string, missing []string) st
 		}
 		fmt.Fprintf(&b, " Reason: %s.", r)
 	}
-	fmt.Fprintf(&b, " Dispatch a focused worker to gather this exact proof/control, bind it with bind_finding_traffic(finding_id=%d), and re-verify instead of leaving it stranded.", f.ID)
+	fmt.Fprintf(&b, " Dispatch a focused CANDIDATE prerequisite-first worker (tier=\"candidate_prereq\") to resolve this exact prerequisite/control first before any report polishing, bind it with bind_finding_traffic(finding_id=%d), or record a clean disproof listing every source checked.", f.ID)
 	out := b.String()
 	if len(out) > 1400 {
 		out = out[:1400] + "..."

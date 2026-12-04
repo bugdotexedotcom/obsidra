@@ -447,15 +447,19 @@ func renderIntentTask(intent *db.Node) string {
 func renderClassMethodologyContract(class string) string {
 	switch db.NormalizeIntentClass(class) {
 	case "idor", "auth-bypass":
-		return "[Methodology contract (" + class + ")]: (1) Capture an authorized Owner/Admin baseline request first; (2) Capture a Negative Control request (nonexistent object ID or unauthenticated call) to rule out soft-404s and public echoes; (3) Replay the request across a second principal (peer, cross-tenant, or lower role via obsidra_test_account); (4) Bind both the distinct baseline and proof traffic exchanges when calling report_finding, or record structured leads with propose_hypothesis."
+		return "[Methodology contract (" + class + ")]: (1) Bidirectional A<->B matrix: capture authorized owner baselines (A->A and B->B) plus a Negative Control (nonexistent ID or unauthenticated call); (2) Replay BOTH directions (A->B and B->A via obsidra_test_account) to catch asymmetric role/tenant checks; (3) Owned-test-account trap: owning Account A and B proves broken authz ONLY—also prove how an external attacker controlling ONLY Account A (or unauth) obtains the victim identifier (sequential/predictable ID or an attacker-reachable leak; reading B's opaque UUID from B's dashboard is ZERO proof of delivery); (4) Bind distinct baseline, proof, and identifier-acquisition exchanges when calling report_finding."
 	case "ssrf", "xxe":
-		return "[Methodology contract (" + class + ")]: For blind/out-of-band sinks, mint a task token with oob_create before sending payloads, poll callbacks with oob_hits, and quote the callback token + remote_addr in report_finding; for in-band responses, prove internal resource content distinct from a negative control."
+		return "[Methodology contract (" + class + ")]: For blind/out-of-band sinks, mint a task token with oob_create before sending payloads, poll callbacks with oob_hits, and quote the callback token + remote_addr in report_finding; for in-band responses, prove internal resource/IMDS/file content distinct from a negative control (external-only ping without internal impact is below researcher SSRF floor)."
 	case "sqli":
 		return "[Methodology contract (sqli)]: Compare a paired true/false boolean control or multi-sample timing differential (baseline t=0 vs injected delay t=N without 5xx errors), or demonstrate extracted data; record clean negatives with structured host=... method=... template=... status=... in record_fact."
 	case "race-condition":
-		return "[Methodology contract (race-condition)]: Identify a state-changing single-use invariant (coupon, balance transfer, invite slot), send a synchronized parallel burst, and prove >=2 state mutations succeeded beyond the invariant limit."
+		return "[Methodology contract (race-condition)]: Identify a state-changing single-use invariant (coupon, balance transfer, invite slot), run against sacrificial Account B (keep Account A clean as control), start with a bounded 2-request synchronized burst (max 5 requests) on a reversible owned action, and prove >=2 state mutations succeeded beyond the invariant limit."
+	case "secret-exposure":
+		return "[Methodology contract (secret-exposure)]: Never file a secret-looking string on regex alone. First prove minimal liveness with a negative control (wrong/revoked secret), then prove real authority using safe no-payload probes (capability ceilings, namespace/wildcard attach, denied-op controls, token TTL/introspection, and owned-object exercise) without bulk reads of other tenants' data."
+	case "business-logic":
+		return "[Methodology contract (business-logic)]: Prove a concrete downstream trust consumer, not merely a self-only state change on your own cart/profile/draft/pending flag. Demonstrate unauthorized entitlement, financial impact, compliance/approval bypass, or cross-user effect against a paired normal-flow baseline."
 	case "open-redirect", "csrf", "cors":
-		return "[Methodology contract (" + class + ")]: Verify the decisive response header (Location, Access-Control-Allow-Origin + Access-Control-Allow-Credentials, or state-changing cookie acceptance) in captured traffic and quote the exact header/body line."
+		return "[Methodology contract (" + class + ")]: Verify the decisive response header (Location, Access-Control-Allow-Origin + Access-Control-Allow-Credentials, or state-changing cookie acceptance) in captured traffic and quote the exact header/body line; for login CSRF / session-swap prove concrete post-swap victim impact rather than claiming ATO."
 	default:
 		return "[Methodology contract (" + class + ")]: Establish a baseline request and a negative control before claiming an anomaly; bind proof traffic or record a structured lead with propose_hypothesis."
 	}

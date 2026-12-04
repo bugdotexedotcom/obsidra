@@ -69,3 +69,40 @@ func TestBuildIntentPayloadPersistsCanonicalCoordinatesAndTier(t *testing.T) {
 		t.Fatalf("canonical intent payload fields = %+v, want hypothesis_id=5 route_id=17 input_id=42 tier=scout", p)
 	}
 }
+
+func TestCandidatePrereqTierInferenceAndGuidance(t *testing.T) {
+	rawExplicit, _ := json.Marshal(map[string]any{"summary": "hunt victim UUID", "tier": "candidate_prereq"})
+	if got := ResolveIntentTier(&db.Node{Payload: rawExplicit}); got != TierCandidatePrereq {
+		t.Fatalf("explicit candidate_prereq = %q, want %q", got, TierCandidatePrereq)
+	}
+	rawInferred, _ := json.Marshal(map[string]any{"summary": "CANDIDATE prerequisite-first hunt for victim order UUID on /api/orders"})
+	if got := ResolveIntentTier(&db.Node{Payload: rawInferred}); got != TierCandidatePrereq {
+		t.Fatalf("inferred candidate_prereq = %q, want %q", got, TierCandidatePrereq)
+	}
+	g := tierGuidanceBlock(TierCandidatePrereq)
+	for _, want := range []string{"CANDIDATE prerequisite-first", "Account B", "disproof"} {
+		if !strings.Contains(g, want) {
+			t.Errorf("candidate_prereq guidance missing %q:\n%s", want, g)
+		}
+	}
+}
+
+func TestMethodologyContractsIncludeBidirectionalABAndSacrificialTail(t *testing.T) {
+	idorContract := renderClassMethodologyContract("idor")
+	for _, want := range []string{"Bidirectional", "B->A", "Owned-test-account trap"} {
+		if !strings.Contains(idorContract, want) {
+			t.Errorf("idor methodology contract missing %q:\n%s", want, idorContract)
+		}
+	}
+	if !strings.Contains(accountWorkerGuidance, "Sacrificial Account B") || !strings.Contains(accountWorkerGuidance, "never mutate the same account concurrently") {
+		t.Errorf("accountWorkerGuidance missing sacrificial-B tail or mutation exclusivity:\n%s", accountWorkerGuidance)
+	}
+	credContract := renderClassMethodologyContract("secret-exposure")
+	if !strings.Contains(credContract, "no-payload") {
+		t.Errorf("secret-exposure contract missing safe no-payload authority probe:\n%s", credContract)
+	}
+	blContract := renderClassMethodologyContract("business-logic")
+	if !strings.Contains(blContract, "downstream trust consumer") {
+		t.Errorf("business-logic contract missing downstream trust consumer gate:\n%s", blContract)
+	}
+}

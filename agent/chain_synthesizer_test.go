@@ -88,3 +88,24 @@ func TestSynthesizeChainOpportunitiesPairsPrimitivesWithConsumers(t *testing.T) 
 		}
 	}
 }
+
+func TestSynthesizeChainOpportunitiesEmitsStageCScalePassForMediumFindings(t *testing.T) {
+	raw, _ := json.Marshal(map[string]any{
+		"severity":  "medium",
+		"vulnclass": "business-logic",
+		"summary":   "Coupon endpoint applies $5 discount twice on /v1/checkout",
+	})
+	opps := SynthesizeChainOpportunities(ChainSynthesisInput{
+		Findings: []*db.Node{{ID: 501, Kind: db.KindFinding, Payload: raw}},
+	}, 8)
+	found := false
+	for _, o := range opps {
+		if o.Pattern == "stage_c_medium_scale_pass" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected stage_c_medium_scale_pass for confirmed medium finding, got %+v", opps)
+	}
+}
