@@ -597,14 +597,16 @@ func (s *Server) autoEnrollH1Gateway(ctx context.Context, gw H1Gateway, emailOve
 		if line == "READY_FOR_PIN" {
 			ready = true
 			// Poll IMAP for Cloudflare's 6-digit PIN right now while Playwright waits.
-			// Leave To empty because HackerOne forwards @wearehackerone.com -> Gmail
-			// while keeping From: noreply@notify.cloudflare.com.
+			// HackerOne's mail-forwarder@wearehackerone.com rewrites From, while the
+			// subject always carries "<team>.cloudflareaccess.com" — matching on the
+			// team domain works for both forwarded and direct emails AND isolates
+			// parallel enrollments of different teams cleanly.
 			mb := account.NewIMAP(cfg, nil)
 			msg, pollErr := mb.Poll(runCtx, account.Account{}, account.MatchRule{
-				FromDomain:   "notify.cloudflare.com",
-				Since:        startedAt.Add(-30 * time.Second),
-				Timeout:      70 * time.Second,
-				PollInterval: 2500 * time.Millisecond,
+				SubjectContains: gw.TeamName + ".cloudflareaccess.com",
+				Since:           startedAt.Add(-30 * time.Second),
+				Timeout:         70 * time.Second,
+				PollInterval:    2500 * time.Millisecond,
 			})
 			if pollErr != nil {
 				_ = stdinPipe.Close()
