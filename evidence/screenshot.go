@@ -351,6 +351,11 @@ func RenderEvidenceHTML(in ScreenshotInput, opts ScreenshotOptions) (string, int
 
 	displayURL := formatCaidoDisplayURL(in.URL)
 	sni := strings.TrimSpace(in.SNI)
+	if sni == "" {
+		if u, err := url.Parse(strings.TrimSpace(in.URL)); err == nil && strings.EqualFold(u.Scheme, "https") && u.Hostname() != "" {
+			sni = u.Hostname()
+		}
+	}
 
 	var b strings.Builder
 	b.WriteString("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n")
@@ -360,13 +365,13 @@ func RenderEvidenceHTML(in ScreenshotInput, opts ScreenshotOptions) (string, int
 	b.WriteString("\n</style></head><body>\n")
 	b.WriteString(fmt.Sprintf(`<div id="capture-root" class="caido-root" style="width:%dpx;">`, opts.Width))
 
-	// Exact Caido UrlHeader.vue
+	// Exact Caido UrlHeader.vue (URL pill + amber SNI pill on the same row)
 	b.WriteString(`<div class="url-header">`)
 	b.WriteString(`<div class="url-group"><span class="url-label">URL</span><code class="url-code">`)
 	b.WriteString(html.EscapeString(displayURL))
 	b.WriteString(`</code></div>`)
 	if sni != "" {
-		b.WriteString(`<div class="url-group"><span class="url-label">SNI</span><code class="sni-code">`)
+		b.WriteString(`<div class="sni-group"><span class="url-label">SNI</span><code class="sni-code">`)
 		b.WriteString(html.EscapeString(sni))
 		b.WriteString(`</code></div>`)
 	}
@@ -599,7 +604,6 @@ type textSpan struct {
 
 var (
 	reXMLTag      = regexp.MustCompile(`(</?)([A-Za-z_][A-Za-z0-9_.:-]*)([^>]*?)(/?>)`)
-	reJSONLine    = regexp.MustCompile(`^(\s*)("(?:\\.|[^"\\])*")(\s*:\s*)(.*)$`)
 	reSensitiveKV = regexp.MustCompile(sensitiveHeaderValueRegex)
 )
 
@@ -894,11 +898,12 @@ func syntaxHighlightSlice(line string, start, end int, isFirstLine, isBody, isRe
 	}
 	if !isBody && !isFirstLine {
 		if colon := strings.IndexByte(line, ':'); colon > 0 {
-			if end <= colon {
+			keyEnd := colon + 1 // include ':' in warm gold just like Caido
+			if end <= keyEnd {
 				return `<span class="tok-hkey">` + html.EscapeString(seg) + `</span>`
 			}
-			if start < colon && end > colon {
-				return `<span class="tok-hkey">` + html.EscapeString(line[start:colon]) + `</span>` + html.EscapeString(line[colon:end])
+			if start < keyEnd && end > keyEnd {
+				return `<span class="tok-hkey">` + html.EscapeString(line[start:keyEnd]) + `</span>` + html.EscapeString(line[keyEnd:end])
 			}
 			return html.EscapeString(seg)
 		}
@@ -909,6 +914,9 @@ func syntaxHighlightSlice(line string, start, end int, isFirstLine, isBody, isRe
 	if isBody && isXMLBody {
 		return syntaxHighlightXML(seg)
 	}
+	if isBody && isJSONBody {
+		return syntaxHighlightJSONInline(seg)
+	}
 	return html.EscapeString(seg)
 }
 
@@ -918,7 +926,7 @@ func syntaxHighlightLine(line string, isFirstLine, isBody, isReq, isJSONBody, is
 	}
 	if !isBody {
 		if colon := strings.IndexByte(line, ':'); colon > 0 {
-			return `<span class="tok-hkey">` + html.EscapeString(line[:colon]) + `</span>` + html.EscapeString(line[colon:])
+			return `<span class="tok-hkey">` + html.EscapeString(line[:colon+1]) + `</span>` + html.EscapeString(line[colon+1:])
 		}
 		return html.EscapeString(line)
 	}
@@ -926,14 +934,14 @@ func syntaxHighlightLine(line string, isFirstLine, isBody, isReq, isJSONBody, is
 		return syntaxHighlightXML(line)
 	}
 	if isJSONBody {
-		return syntaxHighlightJSONLine(line)
+		return syntaxHighlightJSONInline(line)
 	}
 	return html.EscapeString(line)
 }
 
 func syntaxHighlightFirstLine(line string, isReq bool) string {
 	if isReq {
-		// e.g. GET /flag.txt HTTP/1.1 -> violet method, white path, mint HTTP/1.1
+		// e.g. POST /v1/rwsca/challenge HTTP/1.1 -> lavender method, white path, teal HTTP/1.1
 		sp1 := strings.IndexByte(line, ' ')
 		if sp1 <= 0 {
 			return `<span class="tok-method">` + html.EscapeString(line) + `</span>`
@@ -949,9 +957,9 @@ func syntaxHighlightFirstLine(line string, isReq bool) string {
 		}
 		return `<span class="tok-method">` + html.EscapeString(method) + `</span> ` + html.EscapeString(rest)
 	}
-	// Response status line: HTTP/1.1 400 Bad Request -> mint HTTP/1.1, white 400, violet reason
+	// Response status line: HTTP/1.1 200 OK (or HTTP 302) -> teal proto, white status code, lavender reason
 	parts := strings.SplitN(line, " ", 3)
-	if len(parts) >= 2 && strings.HasPrefix(strings.ToUpper(parts[0]), "HTTP/") {
+	if len(parts) >= 2 && (strings.HasPrefix(strings.ToUpper(parts[0]), "HTTP/") || strings.EqualFold(parts[0], "HTTP")) {
 		out := `<span class="tok-proto">` + html.EscapeString(parts[0]) + `</span> ` + html.EscapeString(parts[1])
 		if len(parts) == 3 {
 			out += ` <span class="tok-method">` + html.EscapeString(parts[2]) + `</span>`
@@ -981,29 +989,26 @@ func syntaxHighlightXML(s string) string {
 	return out.String()
 }
 
-func syntaxHighlightJSONLine(line string) string {
-	m := reJSONLine.FindStringSubmatch(line)
-	if len(m) != 5 {
-		return html.EscapeString(line)
+var reJSONKeyColon = regexp.MustCompile(`("(?:\\.|[^"\\])*")(\s*:)`)
+
+// syntaxHighlightJSONInline highlights JSON keys in Caido's warm gold even on
+// compact single-line JSON payloads (e.g. {"rwsca_auth_challenge":"eyJ..."}).
+func syntaxHighlightJSONInline(s string) string {
+	var out strings.Builder
+	last := 0
+	for _, m := range reJSONKeyColon.FindAllStringSubmatchIndex(s, -1) {
+		if m[0] > last {
+			out.WriteString(html.EscapeString(s[last:m[0]]))
+		}
+		keyTok := html.EscapeString(s[m[2]:m[3]])
+		colonTok := html.EscapeString(s[m[4]:m[5]])
+		out.WriteString(`<span class="tok-hkey">` + keyTok + `</span>` + colonTok)
+		last = m[1]
 	}
-	indent, keyTok, colon, valTok := m[1], m[2], m[3], m[4]
-	valCls := ""
-	tv := strings.TrimSuffix(strings.TrimSpace(valTok), ",")
-	switch {
-	case strings.HasPrefix(tv, `"`):
-		valCls = "tok-str"
-	case tv == "true" || tv == "false" || tv == "null":
-		valCls = "tok-method"
-	case len(tv) > 0 && ((tv[0] >= '0' && tv[0] <= '9') || tv[0] == '-'):
-		valCls = "tok-num"
+	if last < len(s) {
+		out.WriteString(html.EscapeString(s[last:]))
 	}
-	res := html.EscapeString(indent) + `<span class="tok-hkey">` + html.EscapeString(keyTok) + `</span>` + html.EscapeString(colon)
-	if valCls != "" {
-		res += `<span class="` + valCls + `">` + html.EscapeString(valTok) + `</span>`
-	} else {
-		res += html.EscapeString(valTok)
-	}
-	return res
+	return out.String()
 }
 
 func filterHighlightsFor(rules []HighlightRule, target string) []HighlightRule {
@@ -1063,63 +1068,64 @@ func formatCommaInt(n int64) string {
 	return string(out)
 }
 
-// caidoScreenshotCSS faithfully reproduces Caido's dark surface palette
-// (#25272d header/footer, #1c1e24 CodeMirror editor, #3f434e borders,
-// #32353d URL pill, line-number gutter, and Caido's HTTP syntax tokens).
+// caidoScreenshotCSS matches Caido's exact sampled RGB palette:
+// #30333b URL bar, #474c56 URL/SNI pills, #2f323a header+editor+gutter surface,
+// #5f6161 outer/URL borders, #23262e inner header groove, and Caido HTTP tokens.
 const caidoScreenshotCSS = `
 * { box-sizing: border-box; }
 html, body {
   margin: 0;
   padding: 0;
   background: #ff00ff; /* sentinel cropped after capture */
-  color: #f1f5f9;
+  color: #ebedf2;
   font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 .caido-root {
   display: flex;
   flex-direction: column;
-  background: #1c1e24;
-  border: 1px solid #3f434e;
+  background: #2f323a;
+  border: 1px solid #5f6161;
   overflow: hidden;
 }
 .url-header {
   display: flex;
   flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 12px;
+  align-items: center;
+  gap: 14px;
   padding: 8px 14px;
-  background: #25272d;
-  border-bottom: 1px solid #3f434e;
+  background: #30333b;
+  border-bottom: 1px solid #5d6261;
 }
-.url-group {
+.url-group, .sni-group {
   display: flex;
   min-width: 0;
-  align-items: flex-start;
+  align-items: center;
   gap: 8px;
-  flex: 1;
 }
+.url-group { flex: 0 1 auto; max-width: 100%; }
+.sni-group { flex: 0 1 auto; }
 .url-label {
   flex-shrink: 0;
-  padding: 5px 0;
   font-size: 11px;
   font-weight: 500;
   letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: #9ca3af;
+  color: #9ca1ad;
 }
 .url-code, .sni-code {
   display: inline-block;
   padding: 4px 10px;
   border-radius: 4px;
-  background: #32353d;
-  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 13px;
+  background: #474c56;
+  font-family: "Liberation Mono", "DejaVu Sans Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  font-weight: 500;
   line-height: 1.4;
-  word-break: break-all;
+  overflow-wrap: anywhere;
 }
-.url-code { color: #f1f5f9; }
-.sni-code { color: #fbbf24; }
+.url-code { color: #f1f3f7; }
+.sni-code { color: #f5b041; }
 .panes.horizontal {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1129,29 +1135,32 @@ html, body {
   flex-direction: column;
 }
 .pane {
+  display: flex;
+  flex-direction: column;
   min-width: 0;
-  background: #1c1e24;
+  background: #2f323a;
 }
-.panes.horizontal .pane-req {
-  border-right: 1px solid #3f434e;
+.panes.horizontal .pane-req .cm-editor {
+  border-right: 1px solid #23262e;
 }
 .panes.vertical .pane-req {
-  border-bottom: 1px solid #3f434e;
+  border-bottom: 2px solid #23262e;
 }
 .pane-title {
-  padding: 8px 14px;
+  padding: 12px 14px 10px;
   font-size: 13px;
   font-weight: 500;
-  color: #e5e7eb;
-  background: #25272d;
-  border-bottom: 1px solid #343741;
+  color: #e6e8ee;
+  background: #2f323a;
+  border-bottom: 2px solid #23262e;
 }
 .cm-editor {
-  padding: 8px 0;
-  background: #1c1e24;
-  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 13px;
-  line-height: 1.5;
+  flex: 1;
+  padding: 10px 0 18px;
+  background: #2f323a;
+  font-family: "Liberation Mono", "DejaVu Sans Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.54;
 }
 .cm-lines {
   display: flex;
@@ -1160,34 +1169,33 @@ html, body {
 .cm-row {
   display: flex;
   align-items: flex-start;
-  min-height: 19.5px;
+  min-height: 19px;
 }
 .cm-gutter {
-  flex: 0 0 38px;
+  flex: 0 0 36px;
   padding: 0 10px 0 6px;
   text-align: right;
-  color: #6b7280;
+  color: #828794;
   user-select: none;
   font-size: 12px;
-  line-height: 19.5px;
+  line-height: 19px;
 }
 .cm-line {
   flex: 1;
   min-width: 0;
-  padding: 0 14px 0 4px;
-  color: #f1f5f9;
+  padding: 0 14px 0 6px;
+  color: #e0e3ea;
   white-space: pre-wrap;
   word-break: break-all;
-  overflow-wrap: anywhere;
 }
 /* Exact Caido CodeMirror HTTP syntax palette */
-.tok-method { color: #c084fc; }
-.tok-proto  { color: #4ade80; }
-.tok-hkey   { color: #eab308; }
-.tok-tag    { color: #60a5fa; }
-.tok-punct  { color: #94a3b8; }
-.tok-str    { color: #86efac; }
-.tok-num    { color: #fbbf24; }
+.tok-method { color: #cc86ec; white-space: nowrap; word-break: keep-all; }
+.tok-proto  { color: #56c289; white-space: nowrap; word-break: keep-all; }
+.tok-hkey   { color: #e5b546; }
+.tok-tag    { color: #67a8f9; }
+.tok-punct  { color: #9ca3af; }
+.tok-str    { color: #e0e3ea; }
+.tok-num    { color: #e5b546; }
 /* Exact Caido decorations.ts styles */
 .sm-red-blur {
   display: inline-block;
@@ -1216,11 +1224,11 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 5px 12px;
-  background: #25272d;
-  border-top: 1px solid #3f434e;
+  padding: 6px 12px;
+  background: #30333b;
+  border-top: 1px solid #23262e;
   font-size: 11.5px;
-  color: #9ca3af;
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  color: #9ca1ad;
+  font-family: "Liberation Mono", "DejaVu Sans Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 `

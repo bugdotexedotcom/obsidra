@@ -104,10 +104,10 @@ export function EvidenceScreenshotDialog({
   target: EvidenceScreenshotTarget | null;
   onClose: () => void;
 }) {
-  const [headersText, setHeadersText] = React.useState(CAIDO_DEFAULT_HIDDEN_HEADERS);
+  const [headersText, setHeadersText] = React.useState("");
   const [layout, setLayout] = React.useState<"side_by_side" | "stacked">("side_by_side");
   const [widthPreset, setWidthPreset] = React.useState<"full" | "a4" | "letter" | "wide">("full");
-  const [redactAuth, setRedactAuth] = React.useState(true);
+  const [redactAuth, setRedactAuth] = React.useState(false);
   const [redactMode, setRedactMode] = React.useState<"blur" | "opaque" | "replace">("blur");
   const [showTimestamp, setShowTimestamp] = React.useState(false);
   const [showResponseInfo, setShowResponseInfo] = React.useState(true);
@@ -257,10 +257,10 @@ export function EvidenceScreenshotDialog({
   }
 
   function resetDefaults() {
-    setHeadersText(CAIDO_DEFAULT_HIDDEN_HEADERS);
+    setHeadersText("");
     setLayout("side_by_side");
     setWidthPreset("full");
-    setRedactAuth(true);
+    setRedactAuth(false);
     setRedactMode("blur");
     setShowTimestamp(false);
     setShowResponseInfo(true);
@@ -319,9 +319,18 @@ export function EvidenceScreenshotDialog({
 
             {/* Headers to Hide */}
             <div className="flex flex-col gap-1">
-              <Label htmlFor="sm-headers" className="text-xs font-medium text-slate-200">
-                Headers to Hide
-              </Label>
+              <div className="flex items-center justify-between">
+                <Label htmlFor="sm-headers" className="text-xs font-medium text-slate-200">
+                  Headers to Hide
+                </Label>
+                <button
+                  type="button"
+                  className="text-[11px] text-amber-400 hover:underline"
+                  onClick={() => setHeadersText((prev) => (prev.trim() ? "" : CAIDO_DEFAULT_HIDDEN_HEADERS))}
+                >
+                  {headersText.trim() ? "Show all" : "Hide noisy"}
+                </button>
+              </div>
               <span className="text-[11px] text-slate-400">One header per line (prefix ! to force-show)</span>
               <Textarea
                 id="sm-headers"
