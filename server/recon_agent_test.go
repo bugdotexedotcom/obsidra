@@ -38,6 +38,12 @@ func TestShouldAutoDispatchReconWideScopeVsSingleHost(t *testing.T) {
 	if !ok || len(roots) != 3 {
 		t.Fatalf("program-wide (>=3 hosts) scope should trigger recon_hunter: ok=%v roots=%v", ok, roots)
 	}
+	// Single-host HackerOne description that also cites hackerone.com & apps.apple.com -> MUST NOT count platform links as 3 targets!
+	if roots, ok := shouldAutoDispatchRecon(
+		"Program URL: https://hackerone.com/acme_app App Store: https://apps.apple.com/app/id123 Target: https://app.acme.test",
+		"Find IDOR on app.acme.test", nil, nil); ok || len(roots) != 0 {
+		t.Fatalf("single-domain H1 description with platform/store links must NOT trigger recon_hunter: ok=%v roots=%v", ok, roots)
+	}
 	// Explicit request_deep_recon instruction -> defer to caller, no duplicate auto-dispatch
 	if _, ok := shouldAutoDispatchRecon("*.example.com - call request_deep_recon yourself", "", nil, nil); ok {
 		t.Fatalf("explicit request_deep_recon description should not auto-dispatch")

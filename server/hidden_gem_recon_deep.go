@@ -19,10 +19,23 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"obsidra/agent"
 	"obsidra/netguard"
 )
+
+func sanitizeUntrustedShortText(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	if hits := agent.DetectPromptInjection(s); len(hits) > 0 {
+		return fmt.Sprintf("[redacted-prompt-injection-text:%s]", strings.Join(hits, ","))
+	}
+	return s
+}
 
 var (
 	htmlLinkTagRe     = regexp.MustCompile(`(?is)<link\b[^>]*>`)
@@ -83,7 +96,7 @@ func discoverFaviconURLFromHTML(pageURL, htmlBody string) string {
 	return fallback
 }
 
-func fetchFaviconHashes(ctx context.Context, client *http.Client, pageURL string) (iconURL string, mmh3Hash *int32, md5Hex string) {
+func fetchFaviconHashes(ctx context.Context, client *http.Client, pageURL, userAgent string) (iconURL string, mmh3Hash *int32, md5Hex string) {
 	pageURL = strings.TrimSpace(pageURL)
 	if pageURL == "" || netguard.Policy(pageURL) != nil {
 		return "", nil, ""
@@ -91,6 +104,9 @@ func fetchFaviconHashes(ctx context.Context, client *http.Client, pageURL string
 	// First inspect HTML for <link rel="icon"> so modern SPAs with hashed icon paths work.
 	candidateURL := ""
 	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil); err == nil {
+		if userAgent != "" {
+			req.Header.Set("User-Agent", userAgent)
+		}
 		if resp, rerr := client.Do(req); rerr == nil {
 			htmlRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
 			_ = resp.Body.Close()
@@ -118,6 +134,9 @@ func fetchFaviconHashes(ctx context.Context, client *http.Client, pageURL string
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uStr, nil)
 		if err != nil {
 			continue
+		}
+		if userAgent != "" {
+			req.Header.Set("User-Agent", userAgent)
 		}
 		resp, err := client.Do(req)
 		if err != nil {
@@ -356,6 +375,8 @@ func (s *Server) reconActionDorkRecon(ctx context.Context, taskID int64, rootDom
 				}
 				seenURL[h.URL] = true
 				h.Category = q.Category
+				h.Title = sanitizeUntrustedShortText(h.Title)
+				h.Snippet = sanitizeUntrustedShortText(h.Snippet)
 				u, uerr := url.Parse(h.URL)
 				if uerr == nil && u.Hostname() != "" {
 					host := strings.ToLower(u.Hostname())
@@ -643,12 +664,14 @@ func (s *Server) reconActionEstatePivot(ctx context.Context, taskID int64, rootD
 	}
 
 	httpClient := s.buildWorkbenchHTTPClient(taskID, nil, true, 12*time.Second)
+	ua := s.taskUserAgent(taskID)
 	directClient := &http.Client{Timeout: 12 * time.Second}
 
 	// 1. Single passive GET -> CSP domains + GTM/GA4/UA IDs
 	var cspDomains, gtmIDs, ga4IDs, uaIDs, awIDs []string
 	if netguard.Policy(targetURL) == nil {
 		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil); err == nil {
+			req.Header.Set("User-Agent", ua)
 			if resp, rerr := httpClient.Do(req); rerr == nil {
 				htmlRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
 				_ = resp.Body.Close()
@@ -817,24 +840,31 @@ func (s *Server) reconActionOriginCheck(ctx context.Context, taskID int64, domai
 	if err := netguard.Policy(baseURL); err != nil {
 		return nil, err
 	}
-	client := &http.Client{
-		Timeout: 10 * time.Second,
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	// Route baseline & origin probes through the task's proxy (per-task WARP Gateway
+	// or capture proxy) so Gateway-only targets never leak raw VPS egress, while
+	// allowing custom SNI on raw-IP TLS handshakes.
+	client := s.buildWorkbenchHTTPClient(taskID, nil, false, 10*time.Second)
+	ua := s.taskUserAgent(taskID)
+	if tr, ok := client.Transport.(*http.Transport); ok {
+		cloned := tr.Clone()
+		if cloned.TLSClientConfig == nil {
+			cloned.TLSClientConfig = &tls.Config{}
+		}
+		cloned.TLSClientConfig.InsecureSkipVerify = true
+		client.Transport = cloned
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL, nil)
 	if err != nil {
 		return nil, err
 	}
+	req.Header.Set("User-Agent", ua)
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("baseline fetch %s: %w", baseURL, err)
 	}
 	baseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
 	_ = resp.Body.Close()
-	baseTitle := extractHTMLTitle(string(baseBody))
+	baseTitle := sanitizeUntrustedShortText(extractHTMLTitle(string(baseBody)))
 	isCDN, cdnVendor := detectCDNFromHeadersOrCNAME(resp.Header, nil)
 
 	var confirmed []map[string]any
@@ -849,18 +879,22 @@ func (s *Server) reconActionOriginCheck(ctx context.Context, taskID int64, domai
 		}
 		checked++
 		ipURL := "https://" + ip.String() + "/"
-		ipClient := &http.Client{
-			Timeout: 8 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig: &tls.Config{ServerName: domain, InsecureSkipVerify: true},
-			},
-			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		ipClient := s.buildWorkbenchHTTPClient(taskID, nil, false, 8*time.Second)
+		if tr, ok := ipClient.Transport.(*http.Transport); ok {
+			cloned := tr.Clone()
+			if cloned.TLSClientConfig == nil {
+				cloned.TLSClientConfig = &tls.Config{}
+			}
+			cloned.TLSClientConfig.ServerName = domain
+			cloned.TLSClientConfig.InsecureSkipVerify = true
+			ipClient.Transport = cloned
 		}
 		creq, cerr := http.NewRequestWithContext(ctx, http.MethodGet, ipURL, nil)
 		if cerr != nil {
 			continue
 		}
 		creq.Host = domain
+		creq.Header.Set("User-Agent", ua)
 		cresp, derr := ipClient.Do(creq)
 		if derr != nil {
 			continue
@@ -868,7 +902,7 @@ func (s *Server) reconActionOriginCheck(ctx context.Context, taskID int64, domai
 		cBody, _ := io.ReadAll(io.LimitReader(cresp.Body, 128<<10))
 		_ = cresp.Body.Close()
 		cCDN, _ := detectCDNFromHeadersOrCNAME(cresp.Header, nil)
-		cTitle := extractHTMLTitle(string(cBody))
+		cTitle := sanitizeUntrustedShortText(extractHTMLTitle(string(cBody)))
 		matched, reason := compareOriginResponse(resp.StatusCode, baseTitle, len(baseBody), cresp.StatusCode, cTitle, len(cBody))
 		if matched && !cCDN {
 			confirmed = append(confirmed, map[string]any{
@@ -1070,7 +1104,13 @@ ORDER BY a.id DESC LIMIT 40`, taskID)
 	}
 
 	client := s.buildWorkbenchHTTPClient(taskID, nil, false, 8*time.Second)
-	var snaps []assetRankInput
+	ua := s.taskUserAgent(taskID)
+	var (
+		snapsMu sync.Mutex
+		snaps   []assetRankInput
+		wg      sync.WaitGroup
+		sem     = make(chan struct{}, 6)
+	)
 	for _, uStr := range targets {
 		if ctx.Err() != nil {
 			break
@@ -1085,39 +1125,53 @@ ORDER BY a.id DESC LIMIT 40`, taskID)
 				continue
 			}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uStr, nil)
-		if err != nil {
-			continue
-		}
-		resp, err := client.Do(req)
-		if err != nil {
-			continue
-		}
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
-		_ = resp.Body.Close()
-		isCDN, cdnVendor := detectCDNFromHeadersOrCNAME(resp.Header, nil)
-		port := 443
-		if u.Scheme == "http" {
-			port = 80
-		}
-		if ps := u.Port(); ps != "" {
-			if p, perr := strconv.Atoi(ps); perr == nil {
-				port = p
+		wg.Add(1)
+		go func(targetURL, targetHost string, parsed *url.URL) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
 			}
-		}
-		snaps = append(snaps, assetRankInput{
-			URL:        uStr,
-			Host:       host,
-			Port:       port,
-			Status:     resp.StatusCode,
-			Title:      extractHTMLTitle(string(body)),
-			Server:     resp.Header.Get("Server"),
-			BodyBytes:  len(body),
-			CDNFronted: isCDN,
-			CDNVendor:  cdnVendor,
-			Source:     "asset",
-		})
+			req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+			if rerr != nil {
+				return
+			}
+			req.Header.Set("User-Agent", ua)
+			resp, derr := client.Do(req)
+			if derr != nil {
+				return
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+			_ = resp.Body.Close()
+			isCDN, cdnVendor := detectCDNFromHeadersOrCNAME(resp.Header, nil)
+			port := 443
+			if parsed.Scheme == "http" {
+				port = 80
+			}
+			if ps := parsed.Port(); ps != "" {
+				if p, perr := strconv.Atoi(ps); perr == nil {
+					port = p
+				}
+			}
+			snapsMu.Lock()
+			snaps = append(snaps, assetRankInput{
+				URL:        targetURL,
+				Host:       targetHost,
+				Port:       port,
+				Status:     resp.StatusCode,
+				Title:      sanitizeUntrustedShortText(extractHTMLTitle(string(body))),
+				Server:     resp.Header.Get("Server"),
+				BodyBytes:  len(body),
+				CDNFronted: isCDN,
+				CDNVendor:  cdnVendor,
+				Source:     "asset",
+			})
+			snapsMu.Unlock()
+		}(uStr, host, u)
 	}
+	wg.Wait()
 	ranked, collapsed := rankAssetSnapshots(snaps)
 	var topOdd []rankedAssetItem
 	for _, r := range ranked {

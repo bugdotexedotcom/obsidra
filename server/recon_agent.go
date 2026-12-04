@@ -119,13 +119,31 @@ func (s *Server) toolRequestDeepRecon() actool.CoreTool {
 		})
 }
 
+func isNonTargetReconReferenceHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "" || isProgramPlatformHost(h) {
+		return true
+	}
+	for _, ref := range []string{
+		"github.com", "gitlab.com", "apps.apple.com", "itunes.apple.com",
+		"play.google.com", "twitter.com", "x.com", "linkedin.com", "youtube.com",
+		"youtu.be", "medium.com", "wikipedia.org",
+	} {
+		if h == ref || strings.HasSuffix(h, "."+ref) {
+			return true
+		}
+	}
+	return false
+}
+
 // shouldAutoDispatchRecon determines whether a task is genuinely a wildcard or
 // program-wide multi-domain engagement that warrants an automatic parallel
 // recon_hunter lane.
 //
 // Strictly FALSE for single-domain / non-wildcard targets (even when seed()
-// creates a root_domain row in task_scope for https://example.com) and for
-// company-linked tasks that declare only 1–2 non-wildcard hosts.
+// creates a root_domain row in task_scope for https://example.com), for
+// single-domain HackerOne descriptions that also link to hackerone.com/apple.com,
+// and for company-linked tasks that declare only 1–2 non-wildcard hosts.
 func shouldAutoDispatchRecon(description, goal string, scopeRows []db.TaskScope, companyDomains []string) (rootDomains []string, ok bool) {
 	text := description + "\n" + goal
 	if strings.Contains(strings.ToLower(text), requestDeepReconToolName) {
@@ -134,7 +152,7 @@ func shouldAutoDispatchRecon(description, goal string, scopeRows []db.TaskScope,
 	seen := map[string]bool{}
 	addRoot := func(raw string) {
 		d := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "*."))
-		if d == "" || strings.ContainsAny(d, " /\\*:") || !strings.Contains(d, ".") {
+		if d == "" || strings.ContainsAny(d, " /\\*:") || !strings.Contains(d, ".") || isNonTargetReconReferenceHost(d) {
 			return
 		}
 		if !seen[d] {
@@ -145,6 +163,9 @@ func shouldAutoDispatchRecon(description, goal string, scopeRows []db.TaskScope,
 	hasWildcard := false
 	for _, cd := range companyDomains {
 		trimmed := strings.TrimSpace(cd)
+		if isNonTargetReconReferenceHost(strings.TrimPrefix(trimmed, "*.")) {
+			continue
+		}
 		if strings.HasPrefix(trimmed, "*.") {
 			hasWildcard = true
 		}
@@ -152,6 +173,9 @@ func shouldAutoDispatchRecon(description, goal string, scopeRows []db.TaskScope,
 	}
 	targets := db.ParseTaskTargets(text)
 	for _, tg := range targets {
+		if isNonTargetReconReferenceHost(tg.Host) {
+			continue
+		}
 		if tg.Wildcard {
 			hasWildcard = true
 			addRoot(tg.Host)
@@ -161,13 +185,13 @@ func shouldAutoDispatchRecon(description, goal string, scopeRows []db.TaskScope,
 	distinctDeclared := map[string]bool{}
 	for _, cd := range companyDomains {
 		d := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cd), "*."))
-		if d != "" && strings.Contains(d, ".") {
+		if d != "" && strings.Contains(d, ".") && !isNonTargetReconReferenceHost(d) {
 			distinctDeclared[d] = true
 		}
 	}
 	for _, tg := range targets {
 		d := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(tg.Host), "*."))
-		if d != "" && strings.Contains(d, ".") {
+		if d != "" && strings.Contains(d, ".") && !isNonTargetReconReferenceHost(d) {
 			distinctDeclared[d] = true
 		}
 	}

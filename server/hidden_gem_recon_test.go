@@ -52,21 +52,21 @@ func TestVhostBaselineCalibrationFiltersDefaultAndCatchesHiddenAdminVhost(t *tes
 	defer srv.Close()
 
 	client := srv.Client()
-	b1, _, err := probeVhostOne(context.Background(), client, srv.URL, "random-canary-1.example.test")
+	b1, _, err := probeVhostOne(context.Background(), client, srv.URL, "random-canary-1.example.test", "TestUA (bugdotexe)")
 	if err != nil {
 		t.Fatal(err)
 	}
-	b2, _, err := probeVhostOne(context.Background(), client, srv.URL, "random-canary-2.example.test")
+	b2, _, err := probeVhostOne(context.Background(), client, srv.URL, "random-canary-2.example.test", "TestUA (bugdotexe)")
 	if err != nil {
 		t.Fatal(err)
 	}
 	baselines := []vhostProbeFingerprint{b1, b2}
 
-	fpNoise, _, _ := probeVhostOne(context.Background(), client, srv.URL, "nope.example.test")
+	fpNoise, _, _ := probeVhostOne(context.Background(), client, srv.URL, "nope.example.test", "TestUA (bugdotexe)")
 	if vhostDiffersFromBaseline(fpNoise, baselines) {
 		t.Fatalf("default 404 vhost should match baseline")
 	}
-	fpAdmin, _, _ := probeVhostOne(context.Background(), client, srv.URL, "admin.example.test")
+	fpAdmin, _, _ := probeVhostOne(context.Background(), client, srv.URL, "admin.example.test", "TestUA (bugdotexe)")
 	if !vhostDiffersFromBaseline(fpAdmin, baselines) {
 		t.Fatalf("hidden admin.example.test vhost should differ from baseline")
 	}

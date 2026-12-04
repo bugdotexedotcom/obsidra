@@ -1322,7 +1322,7 @@ func (s *Server) reconActionIntelPivot(ctx context.Context, taskID int64, domain
 	if pageForIcon == "" && domain != "" {
 		pageForIcon = "https://" + domain + "/"
 	}
-	faviconURL, faviconHash, faviconMD5 := fetchFaviconHashes(ctx, client, pageForIcon)
+	faviconURL, faviconHash, faviconMD5 := fetchFaviconHashes(ctx, client, pageForIcon, s.taskUserAgent(taskID))
 
 	// 2. Passive multi-provider pivots using Obsidra's already-configured 7 recon API keys!
 	providerHits := map[string]any{}
@@ -1417,13 +1417,16 @@ type vhostProbeFingerprint struct {
 	SHA256 string
 }
 
-func probeVhostOne(ctx context.Context, client *http.Client, targetURL, hostHeader string) (vhostProbeFingerprint, string, error) {
+func probeVhostOne(ctx context.Context, client *http.Client, targetURL, hostHeader, userAgent string) (vhostProbeFingerprint, string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return vhostProbeFingerprint{}, "", err
 	}
 	req.Host = hostHeader
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36")
+	if strings.TrimSpace(userAgent) == "" {
+		userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36"
+	}
+	req.Header.Set("User-Agent", userAgent)
 	resp, err := client.Do(req)
 	if err != nil {
 		return vhostProbeFingerprint{}, "", err
@@ -1472,11 +1475,12 @@ func (s *Server) reconActionVhostAndCNAME(ctx context.Context, taskID int64, tar
 		prefixes = defaultVhostPrefixes
 	}
 	client := s.buildWorkbenchHTTPClient(taskID, nil, false, 10*time.Second)
+	ua := s.taskUserAgent(taskID)
 
 	// Calibrate default vhost baseline using 2 random nonexistent Host headers.
 	var baselines []vhostProbeFingerprint
 	for i := 0; i < 2; i++ {
-		if fp, _, err := probeVhostOne(ctx, client, targetURL, randomCanaryLabel()+"."+rootDomain); err == nil {
+		if fp, _, err := probeVhostOne(ctx, client, targetURL, randomCanaryLabel()+"."+rootDomain, ua); err == nil {
 			baselines = append(baselines, fp)
 		}
 	}
@@ -1496,7 +1500,7 @@ func (s *Server) reconActionVhostAndCNAME(ctx context.Context, taskID int64, tar
 				continue
 			}
 		}
-		fp, loc, err := probeVhostOne(ctx, client, targetURL, candHost)
+		fp, loc, err := probeVhostOne(ctx, client, targetURL, candHost, ua)
 		if err != nil {
 			continue
 		}
@@ -1537,10 +1541,11 @@ func (s *Server) reconActionSpecsAndHistory(ctx context.Context, taskID int64, b
 		}
 	}
 	client := s.buildWorkbenchHTTPClient(taskID, nil, false, 10*time.Second)
+	ua := s.taskUserAgent(taskID)
 
 	// Calibrate soft-404 baseline on a random nonexistent path.
 	var soft404 []vhostProbeFingerprint
-	if fp, _, berr := probeVhostOne(ctx, client, baseURL+"/"+randomCanaryLabel(), u.Host); berr == nil {
+	if fp, _, berr := probeVhostOne(ctx, client, baseURL+"/"+randomCanaryLabel(), u.Host, ua); berr == nil {
 		soft404 = append(soft404, fp)
 	}
 
@@ -1559,6 +1564,7 @@ func (s *Server) reconActionSpecsAndHistory(ctx context.Context, taskID int64, b
 		if rerr != nil {
 			continue
 		}
+		req.Header.Set("User-Agent", ua)
 		resp, derr := client.Do(req)
 		if derr != nil {
 			continue
