@@ -159,13 +159,26 @@ var nonInteractiveEnv = []string{
 // (mcp/stdio.go relies on exec's last-wins dedup and is fine as it is.)
 //
 // The result is never nil — the defaults always apply.
-func withEnv(extra []string) []string {
-	extraKeys := make(map[string]bool, len(extra))
-	for _, kv := range extra {
-		if k := envKey(kv); k != "" {
-			extraKeys[k] = true
+func withEnv(extra []string, sandboxes ...*ExecSandbox) []string {
+	var sb *ExecSandbox
+	for _, cand := range sandboxes {
+		if cand != nil {
+			sb = cand
+			break
 		}
 	}
+	if sb == nil {
+		sb = SandboxFromEnv(extra)
+	}
+	extraKeys := make(map[string]bool, len(extra))
+	filtered := make([]string, 0, len(extra))
+	for _, kv := range extra {
+		if k := envKey(kv); k != "" && !isSandboxMarker(k) {
+			extraKeys[k] = true
+			filtered = append(filtered, kv)
+		}
+	}
+	extra = filtered
 	drop := make(map[string]bool, len(extraKeys)+len(nonInteractiveEnv))
 	for k := range extraKeys {
 		drop[k] = true
@@ -176,7 +189,7 @@ func withEnv(extra []string) []string {
 		}
 	}
 	base := allowlistedEnv(stripSensitiveEnv(os.Environ()))
-	out := make([]string, 0, len(base)+len(nonInteractiveEnv)+len(extra))
+	out := make([]string, 0, len(base)+len(nonInteractiveEnv)+len(extra)+32)
 	for _, kv := range base {
 		if k := envKey(kv); k != "" && drop[k] {
 			continue
@@ -189,9 +202,12 @@ func withEnv(extra []string) []string {
 		}
 		out = append(out, kv)
 	}
-	return append(out, extra...)
+	out = append(out, extra...)
+	if sb != nil {
+		out = sb.Env(out)
+	}
+	return out
 }
-
 
 // executorEnvNames is the allowlist of variables an agent shell inherits.
 //
@@ -407,6 +423,9 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	cmd.Stdout = f
 	cmd.Stderr = f
 	setDetached(cmd)
+	if sb := SandboxFromEnv(spec.Env); sb != nil {
+		sb.apply(cmd)
+	}
 
 	if err := cmd.Start(); err != nil {
 		_ = f.Close()

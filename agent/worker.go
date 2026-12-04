@@ -342,7 +342,7 @@ func ensureRunDir(base string, taskID, intentID int64) string {
 	if intentID > 0 {
 		dir = filepath.Join(dir, "i"+strconv.FormatInt(intentID, 10))
 	}
-	_ = os.MkdirAll(dir, 0o755)
+	PrepareTaskRunDir(base, taskID, dir)
 	return dir
 }
 
@@ -617,7 +617,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
 		WebSearchProxy:        w.webSearch.Proxy,
 		// Bash subcommands' HTTP goes through the recording proxy and trusts its CA by default (no -x/-k needed in tools).
-		BashEnv:    withUASuffix(proxyEnv(w.proxyAddr, w.proxyCACert), w.uaSuffix),
+		BashEnv:    withTaskSandbox(w.workDir, taskID, runDir, withUASuffix(proxyEnv(w.proxyAddr, w.proxyCACert), w.uaSuffix)),
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// Wall-clock budget, judged at turn boundaries, not interrupting mid-step; 0 = unlimited. With a task-level deadline it is clamped to min(its own budget,

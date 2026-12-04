@@ -158,11 +158,16 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 
 	shell, flags := shellCmd()
 	cmd := exec.CommandContext(cctx, shell, append(flags, command)...)
+	var sb *ExecSandbox
 	if tc != nil {
 		cmd.Dir = tc.WorkingDir
 		cmd.Env = withEnv(tc.Env)
+		sb = SandboxFromEnv(tc.Env)
 	} else {
 		cmd.Env = withEnv(nil)
+	}
+	if sb != nil {
+		sb.apply(cmd)
 	}
 	var buf bytes.Buffer
 	cmd.Stdout = &buf

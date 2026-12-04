@@ -32,15 +32,19 @@ import (
 //
 // No key carries a secret: the session bearers are minted per launch.
 const (
-	envBrowserEngines   = "OBSIDRA_BROWSER_ENGINES"
-	envObscuraImage     = "OBSIDRA_OBSCURA_IMAGE"
-	envObscuraEndpoint  = "OBSIDRA_OBSCURA_ENDPOINT"
-	envPlaywrightBinary = "OBSIDRA_PLAYWRIGHT_MCP"
-	envBrowserNetwork   = "OBSIDRA_BROWSER_NETWORK"
-	envBrowserProfiles  = "OBSIDRA_BROWSER_PROFILES"
-	envBrowserLeaseTTL  = "OBSIDRA_BROWSER_LEASE_TTL"
-	envBrowserProxy     = "OBSIDRA_BROWSER_PROXY"
-	envBrowserCA        = "OBSIDRA_BROWSER_CA"
+	envBrowserEngines        = "OBSIDRA_BROWSER_ENGINES"
+	envObscuraImage          = "OBSIDRA_OBSCURA_IMAGE"
+	envObscuraEndpoint       = "OBSIDRA_OBSCURA_ENDPOINT"
+	envPlaywrightBinary      = "OBSIDRA_PLAYWRIGHT_MCP"
+	envBrowserNetwork        = "OBSIDRA_BROWSER_NETWORK"
+	envBrowserProfiles       = "OBSIDRA_BROWSER_PROFILES"
+	envBrowserLeaseTTL       = "OBSIDRA_BROWSER_LEASE_TTL"
+	envBrowserProxy          = "OBSIDRA_BROWSER_PROXY"
+	envBrowserCA             = "OBSIDRA_BROWSER_CA"
+	envBrowserProfilesVolume = "OBSIDRA_BROWSER_PROFILE_VOLUME"
+	envBrowserProfileSubdir  = "OBSIDRA_BROWSER_PROFILE_SUBDIR"
+	envBrowserCAVolume       = "OBSIDRA_BROWSER_CA_VOLUME"
+	envBrowserCASubPath      = "OBSIDRA_BROWSER_CA_SUBPATH"
 
 	// defaultBrowserLeaseTTL bounds a lease unless the deployment says
 	// otherwise; a lease that is never closed still expires and is reaped.
@@ -59,11 +63,15 @@ type browserEngineConfig struct {
 	// inside the engine container 127.0.0.1 is not the Obsidra server, so the
 	// deployment names the service address (e.g. http://obsidra:8788).
 	captureProxy string
-	// caCertPath is the HOST path of the capture CA (the Docker daemon resolves
-	// bind mounts on the host, not inside the server container).
-	caCertPath string
-	leaseTTL   time.Duration
-	docker     bool
+	// caCertPath is the capture CA path. With caVolume it is the server-side path
+	// inside the named data volume; without it, a host path for a bind mount.
+	caCertPath     string
+	profilesVolume string
+	profileSubdir  string
+	caVolume       string
+	caSubPath      string
+	leaseTTL       time.Duration
+	docker         bool
 }
 
 // configured reports whether any engine is configured.
@@ -74,14 +82,18 @@ func (c browserEngineConfig) configured() bool { return len(c.engines) > 0 }
 // later as a confusing launch error.
 func browserEngineConfigFromEnv(dataDir string) (browserEngineConfig, error) {
 	cfg := browserEngineConfig{
-		obscuraImage:  strings.TrimSpace(os.Getenv(envObscuraImage)),
-		obscuraURL:    strings.TrimSpace(os.Getenv(envObscuraEndpoint)),
-		playwrightBin: strings.TrimSpace(os.Getenv(envPlaywrightBinary)),
-		network:       strings.TrimSpace(os.Getenv(envBrowserNetwork)),
-		profilesRoot:  strings.TrimSpace(os.Getenv(envBrowserProfiles)),
-		leaseTTL:      defaultBrowserLeaseTTL,
-		captureProxy:  strings.TrimSpace(os.Getenv(envBrowserProxy)),
-		caCertPath:    strings.TrimSpace(os.Getenv(envBrowserCA)),
+		obscuraImage:   strings.TrimSpace(os.Getenv(envObscuraImage)),
+		obscuraURL:     strings.TrimSpace(os.Getenv(envObscuraEndpoint)),
+		playwrightBin:  strings.TrimSpace(os.Getenv(envPlaywrightBinary)),
+		network:        strings.TrimSpace(os.Getenv(envBrowserNetwork)),
+		profilesRoot:   strings.TrimSpace(os.Getenv(envBrowserProfiles)),
+		leaseTTL:       defaultBrowserLeaseTTL,
+		captureProxy:   strings.TrimSpace(os.Getenv(envBrowserProxy)),
+		caCertPath:     strings.TrimSpace(os.Getenv(envBrowserCA)),
+		profilesVolume: strings.TrimSpace(os.Getenv(envBrowserProfilesVolume)),
+		profileSubdir:  strings.TrimSpace(os.Getenv(envBrowserProfileSubdir)),
+		caVolume:       strings.TrimSpace(os.Getenv(envBrowserCAVolume)),
+		caSubPath:      strings.TrimSpace(os.Getenv(envBrowserCASubPath)),
 	}
 	for _, name := range strings.Split(os.Getenv(envBrowserEngines), ",") {
 		if name = strings.TrimSpace(name); name != "" {
@@ -161,12 +173,16 @@ func (m *Manager) registerConfiguredEngines(cfg browserEngineConfig) error {
 func (m *Manager) browserLauncherFor(cfg browserEngineConfig) browser.Launcher {
 	if cfg.docker {
 		return browser.NewDockerCLILauncher(browser.DockerLaunchConfig{
-			Network:      cfg.network,
-			ProfilesRoot: cfg.profilesRoot,
-			Memory:       "2g",
-			CPUs:         "2",
-			PidsLimit:    512,
-			CACertPath:   cfg.caCertPath,
+			Network:             cfg.network,
+			ProfilesRoot:        cfg.profilesRoot,
+			ProfilesVolume:      cfg.profilesVolume,
+			ProfileVolumeSubdir: cfg.profileSubdir,
+			Memory:              "2g",
+			CPUs:                "2",
+			PidsLimit:           512,
+			CACertPath:          cfg.caCertPath,
+			CAVolume:            cfg.caVolume,
+			CASubPath:           cfg.caSubPath,
 		})
 	}
 	return browser.NewLocalProcessLauncher()

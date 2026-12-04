@@ -552,8 +552,8 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeepSeekSearchAPIKey:  p.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
 		WebSearchProxy:        p.webSearch.Proxy,
-		BashEnv:               withUASuffix(proxyEnv(p.proxyAddr, p.proxyCACert), p.uaSuffix), // Bash subcommands use the proxy and trust the CA by default
-		WorkingDir:            taskDir,                                                        // this task's working directory <workDir>/tasks/<taskID>
+		BashEnv:               withTaskSandbox(p.workDir, taskID, taskDir, withUASuffix(proxyEnv(p.proxyAddr, p.proxyCACert), p.uaSuffix)), // Bash subcommands use the proxy and trust the CA by default
+		WorkingDir:            taskDir,                                                                                                     // this task's working directory <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:           maxDur,     // 0 = unlimited; with a deadline = time remaining to the deadline

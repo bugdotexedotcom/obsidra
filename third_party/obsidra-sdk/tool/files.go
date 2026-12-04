@@ -43,7 +43,10 @@ func runRead(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if err := json.Unmarshal(input, &in); err != nil {
 		return Result{}, err
 	}
-	path := resolvePath(tc, in.FilePath)
+	path, err := resolvePathE(tc, in.FilePath)
+	if err != nil {
+		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
+	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
@@ -168,7 +171,10 @@ func runWrite(_ context.Context, input json.RawMessage, tc *ToolContext) (Result
 	if err := json.Unmarshal(input, &in); err != nil {
 		return Result{}, err
 	}
-	path := resolvePath(tc, in.FilePath)
+	path, err := resolvePathE(tc, in.FilePath)
+	if err != nil {
+		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
+	}
 	existed := false
 	if info, err := os.Stat(path); err == nil {
 		if info.IsDir() {
@@ -177,11 +183,11 @@ func runWrite(_ context.Context, input json.RawMessage, tc *ToolContext) (Result
 		existed = true
 	}
 	if dir := filepath.Dir(path); dir != "" {
-		if err := os.MkdirAll(dir, 0o755); err != nil {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return Errorf(fmt.Sprintf("Error creating directory: %v", err)), nil
 		}
 	}
-	if err := os.WriteFile(path, []byte(in.Content), 0o644); err != nil {
+	if err := os.WriteFile(path, []byte(in.Content), 0o600); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
 	}
 	verb := "Created"
@@ -224,7 +230,10 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if in.OldString == in.NewString {
 		return Errorf("Error: old_string and new_string are identical"), nil
 	}
-	path := resolvePath(tc, in.FilePath)
+	path, err := resolvePathE(tc, in.FilePath)
+	if err != nil {
+		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil

@@ -37,7 +37,11 @@ func runLS(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, e
 	}
 	dir := tc.WorkingDir
 	if in.Path != "" {
-		dir = resolvePath(tc, in.Path)
+		resolved, err := resolvePathE(tc, in.Path)
+		if err != nil {
+			return Errorf(fmt.Sprintf("Error listing %s: %v", in.Path, err)), nil
+		}
+		dir = resolved
 	}
 	if dir == "" {
 		dir = "."

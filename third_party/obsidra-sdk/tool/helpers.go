@@ -109,6 +109,25 @@ func resolvePath(tc *ToolContext, p string) string {
 	return filepath.Join(tc.WorkingDir, p)
 }
 
+// resolvePathE is resolvePath plus the run's hard file-tool boundary. When the
+// tool context carries an ExecSandbox root (all production agent runs), an
+// absolute path, a .. escape, or a symlink out of the run directory is refused.
+// Host tooling with no sandbox keeps the historical behaviour.
+func resolvePathE(tc *ToolContext, p string) (string, error) {
+	path := resolvePath(tc, p)
+	if tc == nil {
+		return path, nil
+	}
+	sb := SandboxFromEnv(tc.Env)
+	if sb == nil || sb.RootDir == "" {
+		return path, nil
+	}
+	if err := sb.RootedPath(path); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
 // truncate trims s to max bytes, keeping head and tail. Both cuts are aligned to
 // rune boundaries (see cutHead/cutTail): slicing bytes blindly can split a
 // multi-byte character, and the mojibake then travels into the model's context

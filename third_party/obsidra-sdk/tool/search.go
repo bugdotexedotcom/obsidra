@@ -45,7 +45,11 @@ func runGlob(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	}
 	root := tc.WorkingDir
 	if in.Path != "" {
-		root = resolvePath(tc, in.Path)
+		resolved, err := resolvePathE(tc, in.Path)
+		if err != nil {
+			return Errorf(fmt.Sprintf("Error searching %s: %v", in.Path, err)), nil
+		}
+		root = resolved
 	}
 	if root == "" {
 		root = "."
@@ -207,7 +211,11 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	}
 	root := tc.WorkingDir
 	if in.Path != "" {
-		root = resolvePath(tc, in.Path)
+		resolved, err := resolvePathE(tc, in.Path)
+		if err != nil {
+			return Errorf(fmt.Sprintf("Error searching %s: %v", in.Path, err)), nil
+		}
+		root = resolved
 	}
 	if root == "" {
 		root = "."

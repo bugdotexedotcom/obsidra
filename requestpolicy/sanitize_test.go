@@ -122,3 +122,29 @@ func TestRealScannerDefaultUserAgentsAreReplaced(t *testing.T) {
 		}
 	}
 }
+
+// TestPackageManagerAndCLIUserAgentsAreReplaced: pip/npm/git/AWS-CLI advertise
+// themselves verbatim. A recorded exchange carried "pip/25.0.1" to a target.
+func TestPackageManagerAndCLIUserAgentsAreReplaced(t *testing.T) {
+	for _, ua := range []string{
+		`pip/25.0.1 {"ci":null,"cpu":"aarch64","distro":{"id":"bookworm","libc":"glibc"}}`,
+		"npm/10.9.2 node/v22.9.0 linux arm64 workspaces/false",
+		"git/2.47.1",
+		"aws-cli/2.22.0 Python/3.12.7 Linux/6.8 exe/x86_64",
+		"Boto3/1.35.0 md/Botocore#1.35.0 ua/2.0 os/linux",
+		"PostmanRuntime/7.42.0",
+	} {
+		if !IsToolUserAgent(ua) {
+			t.Fatalf("tool UA not detected: %q", ua)
+		}
+	}
+	// Browser identities must remain untouched.
+	for _, ua := range []string{
+		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:155.0) Gecko/20100101 Firefox/155.0",
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+	} {
+		if IsToolUserAgent(ua) {
+			t.Fatalf("browser UA misclassified: %q", ua)
+		}
+	}
+}

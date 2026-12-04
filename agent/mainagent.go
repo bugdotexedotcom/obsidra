@@ -184,8 +184,8 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		DeepSeekSearchAPIKey:  m.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   m.webSearch.DeepSeekModel,
 		WebSearchProxy:        m.webSearch.Proxy,
-		BashEnv:               withUASuffix(proxyEnv(m.proxyAddr, m.proxyCACert), m.uaSuffix), // Bash subcommands use the proxy and trust the CA by default
-		WorkingDir:            mainDir,                                                        // this task's working directory <workDir>/tasks/<taskID>
+		BashEnv:               withTaskSandbox(m.workDir, taskID, mainDir, withUASuffix(proxyEnv(m.proxyAddr, m.proxyCACert), m.uaSuffix)), // Bash subcommands use the proxy and trust the CA by default
+		WorkingDir:            mainDir,                                                                                                     // this task's working directory <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(mainDir),
 		MaxTurns:              m.maxTurns,                             // 0 = unlimited (configurable in agent management)
 		Compaction:            compactionConfig(m.compactionWindow()), // long chats stay within the window

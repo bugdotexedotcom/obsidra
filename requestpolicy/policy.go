@@ -63,6 +63,14 @@ var scannerUserAgentMarkers = []string{
 	"undici", "okhttp", "apache-httpclient", "go-http-client", "python-requests",
 	"python-urllib", "python-httpx", "aiohttp", "reqwest", "colly", "scrapy",
 	"libwww-perl", "lwp-trivial", "mechanize",
+	// Package managers and CLIs advertise themselves verbatim: a recorded exchange
+	// carried "pip/25.0.1" to a target. These never appear in a browser identity, so
+	// matching them cannot misclassify real traffic.
+	"pip/", "npm/", "yarn/", "pnpm/", "cargo/", "gem/", "composer/", "git/",
+	"aws-cli/", "aws-sdk-", "boto3/", "botocore/",
+	"google-api-go-client/", "google-api-python-client/", "azure-sdk-",
+	"grpc-go/", "grpc-java/", "grpc-python/", "postmanruntime/", "insomnia/",
+	"guzzlehttp/", "guzzle/", "powershell/", "windowspowershell/",
 	// Platform self-identification.
 	"obsidra", "egressgw", "ws-probe", "rl-probe", "rl-burst",
 }

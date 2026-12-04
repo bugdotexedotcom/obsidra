@@ -57,8 +57,15 @@ services:
       OBSIDRA_OBSCURA_IMAGE: ${OBSIDRA_OBSCURA_IMAGE:-h4ckf0r0day/obscura@sha256:e70c2abc925f2194c9338762075432c69328032cae220d77393f1495e90c601a}
       OBSIDRA_BROWSER_NETWORK: ${OBSIDRA_BROWSER_NETWORK:-obsidra_default}
       OBSIDRA_BROWSER_PROXY: ${OBSIDRA_BROWSER_PROXY:-http://obsidra:8788}
-      OBSIDRA_BROWSER_PROFILES: ${OBSIDRA_BROWSER_PROFILES:-${PWD}/data/browser-profiles}
-      OBSIDRA_BROWSER_CA: ${OBSIDRA_BROWSER_CA:-${PWD}/data/traffic/_ca/mitmproxy-ca-cert.pem}
+      # Profiles and the capture CA live in the private named data volume. The
+      # launcher mounts per-lease subdirectories into engine containers via
+      # volume-subpath, so a browser can never see another lease's profile.
+      OBSIDRA_BROWSER_PROFILES: ${OBSIDRA_BROWSER_PROFILES:-/app/data/browser-profiles}
+      OBSIDRA_BROWSER_PROFILE_VOLUME: ${OBSIDRA_BROWSER_PROFILE_VOLUME:-obsidra-data}
+      OBSIDRA_BROWSER_PROFILE_SUBDIR: ${OBSIDRA_BROWSER_PROFILE_SUBDIR:-browser-profiles}
+      OBSIDRA_BROWSER_CA: ${OBSIDRA_BROWSER_CA:-/app/data/traffic/_ca/mitmproxy-ca-cert.pem}
+      OBSIDRA_BROWSER_CA_VOLUME: ${OBSIDRA_BROWSER_CA_VOLUME:-obsidra-data}
+      OBSIDRA_BROWSER_CA_SUBPATH: ${OBSIDRA_BROWSER_CA_SUBPATH:-traffic/_ca/mitmproxy-ca-cert.pem}
       # At-rest encryption for stored secrets (provider keys, the SMTP/IMAP password,
       # platform tokens). The key file lives in the mounted data dir so the container can
       # read it and it stays out of the repository; without it those secrets are plaintext.
@@ -89,18 +96,25 @@ services:
       # - "53:53/udp"
       # - "53:53/tcp"
     volumes:
-      # Bind the data directory (jwt.key, SQLite, etc.) to data/ in the project root
-      # so you can inspect/back it up directly on the host, and it survives container rebuilds.
-      - ./data:/app/data
-      # Mount the project root's skills into the container (overriding the image's built-in /app/skills);
-      # editing a skill needs no image rebuild, because the container reads this host copy.
-      - ./skills:/app/skills
-      # Obscura launches one browser container per lease through the host Docker daemon.
+      # Sensitive state lives in Docker named volumes, not macOS bind mounts.
+      # OrbStack/Docker Desktop bind mounts do not enforce container uid/gid
+      # ownership, so a per-task uid could read every other task's files (and
+      # the mounted vault) through them. Named volumes are real Linux
+      # filesystems: the per-task uid sandbox is enforced by the kernel.
+      - obsidra-data:/app/data
+      - obsidra-home:/root/.obsidra
+      # Skills are content, not secrets: keep them editable on the host but
+      # mount read-only so a target cannot poison later tasks.
+      - ./skills:/app/skills:ro
+      # Obscura launches one browser container per lease through the host Docker
+      # daemon. Agent commands run as per-task uids with no supplementary groups
+      # and cannot open this root:root 0660 socket.
       - /var/run/docker.sock:/var/run/docker.sock
-      # Persist the test-account vault and mail provider config across container recreation:
-      # ~/.obsidra on the host (compose interpolates ${HOME} from the shell) is /root/.obsidra in the container.
-      - ${HOME}/.obsidra:/root/.obsidra
     restart: unless-stopped
 
 volumes:
   pgdata:
+  obsidra-data:
+    name: obsidra-data
+  obsidra-home:
+    name: obsidra-home

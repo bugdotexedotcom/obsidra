@@ -302,18 +302,31 @@ type DockerLaunchConfig struct {
 	// the server can dial the engine by container name and the engine can
 	// reach the capture proxy by service name.
 	Network string
-	// ProfilesRoot is the host directory holding per-lease profile dirs. When
-	// set, each engine gets <ProfilesRoot>/<leaseID> mounted at /profile and
-	// the Obscura launch plan uses it as its storage dir. Created 0700.
+	// ProfilesRoot is the directory holding per-lease profile dirs. When
+	// ProfilesVolume is empty it is a host directory bind-mounted at /profile.
+	// When ProfilesVolume is set it is the server-side path of that named volume
+	// (used to create the per-lease subdirectory before launch).
 	ProfilesRoot string
+	// ProfilesVolume names a Docker volume whose per-lease subdirectory is
+	// mounted at /profile via volume-subpath. This is required for real uid
+	// isolation: a macOS bind mount does not enforce container uids, while a
+	// Docker named volume does.
+	ProfilesVolume string
+	// ProfileVolumeSubdir is the parent directory inside ProfilesVolume that
+	// holds per-lease dirs (default "browser-profiles").
+	ProfileVolumeSubdir string
 	// Resource limits; empty/zero entries are omitted.
 	Memory    string
 	CPUs      string
 	PidsLimit int
-	// CACertPath is the host path of the capture proxy CA. When set it is
-	// mounted read-only into the engine and SSL_CERT_FILE points at it, so the
-	// MITM certificate verifies instead of failing as UnknownIssuer.
+	// CACertPath is the path of the capture proxy CA. With no CAVolume it is a
+	// host path bind-mounted read-only. With CAVolume it is the server-side path
+	// of the file inside that named volume.
 	CACertPath string
+	// CAVolume + CASubPath mount the CA from a named volume via volume-subpath
+	// instead of a host bind, so the data volume can stay private.
+	CAVolume  string
+	CASubPath string
 	// CommandTimeout bounds one docker CLI call (inspect, rm, run). A hung
 	// docker must never wedge shutdown or the poll loop.
 	CommandTimeout time.Duration
@@ -431,11 +444,26 @@ func (l *dockerLauncher) Start(ctx context.Context, spec LaunchSpec) (LiveProces
 		}
 	}
 	if l.cfg.ProfilesRoot != "" {
-		hostProfile := filepath.Join(l.cfg.ProfilesRoot, strconv.FormatInt(spec.LeaseID, 10))
+		leaseID := strconv.FormatInt(spec.LeaseID, 10)
+		hostProfile := filepath.Join(l.cfg.ProfilesRoot, leaseID)
 		if err := os.MkdirAll(hostProfile, 0o700); err != nil {
 			return nil, fmt.Errorf("%w: create profile dir: %v", ErrLaunchFailed, err)
 		}
-		args = append(args, "-v", hostProfile+":"+containerProfileDir)
+		if l.cfg.ProfilesVolume != "" {
+			// The Obscura image runs as uid/gid 65532.
+			_ = os.Chown(hostProfile, 65532, 65532)
+			_ = os.Chmod(hostProfile, 0o700)
+			subdir := l.cfg.ProfileVolumeSubdir
+			if subdir == "" {
+				subdir = "browser-profiles"
+			}
+			subpath := filepath.ToSlash(filepath.Join(subdir, leaseID))
+			args = append(args, "--mount", fmt.Sprintf(
+				"type=volume,source=%s,target=%s,volume-subpath=%s",
+				l.cfg.ProfilesVolume, containerProfileDir, subpath))
+		} else {
+			args = append(args, "-v", hostProfile+":"+containerProfileDir)
+		}
 	}
 	if l.cfg.Memory != "" {
 		args = append(args, "--memory", l.cfg.Memory)
@@ -446,7 +474,15 @@ func (l *dockerLauncher) Start(ctx context.Context, spec LaunchSpec) (LiveProces
 	if l.cfg.PidsLimit > 0 {
 		args = append(args, "--pids-limit", strconv.Itoa(l.cfg.PidsLimit))
 	}
-	if l.cfg.CACertPath != "" {
+	if l.cfg.CAVolume != "" {
+		sub := l.cfg.CASubPath
+		if sub == "" {
+			sub = "traffic/_ca/mitmproxy-ca-cert.pem"
+		}
+		args = append(args, "--mount", fmt.Sprintf(
+			"type=volume,source=%s,target=%s,volume-subpath=%s,readonly",
+			l.cfg.CAVolume, containerCACertPath, filepath.ToSlash(sub)))
+	} else if l.cfg.CACertPath != "" {
 		args = append(args, "-v", l.cfg.CACertPath+":"+containerCACertPath+":ro")
 	}
 	// A restart reuses the lease's container name, and the previous container is
@@ -455,7 +491,7 @@ func (l *dockerLauncher) Start(ctx context.Context, spec LaunchSpec) (LiveProces
 	// fails with "name already in use" and every restart looks like a launch error.
 	_, _ = l.runBounded("rm", "-f", name)
 	env := spec.Env
-	if l.cfg.CACertPath != "" {
+	if l.cfg.CACertPath != "" || l.cfg.CAVolume != "" {
 		env = append(env, "SSL_CERT_FILE="+containerCACertPath)
 	}
 	envPath, err := envFile(env)

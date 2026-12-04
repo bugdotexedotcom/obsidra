@@ -1,0 +1,177 @@
+package tool
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+)
+
+// ExecSandbox is the OS-level confinement for one agent run's subprocesses.
+//
+// ArtexPot and GHSA-9fqx-7xv3-gj58 both end the same way: a model that read hostile
+// target content chooses to run it, and the child process inherits everything the
+// server can reach. Prompt fences and approval rules cannot be that boundary —
+// they are advice to the model. This is the boundary: a per-task uid/gid with no
+// supplementary groups, a per-task HOME/TMP, and (for file tools) a root the
+// process cannot escape.
+//
+// The zero value means "no sandbox" and is what non-root development runs get.
+type ExecSandbox struct {
+	UID     int
+	GID     int
+	HomeDir string
+	TempDir string
+	RootDir string
+}
+
+const (
+	sbxUID  = "__OBSIDRA_SBX_UID"
+	sbxGID  = "__OBSIDRA_SBX_GID"
+	sbxHome = "__OBSIDRA_SBX_HOME"
+	sbxTmp  = "__OBSIDRA_SBX_TMP"
+	sbxRoot = "__OBSIDRA_SBX_ROOT"
+)
+
+// SandboxEnv returns the internal marker variables that carry a sandbox through
+// ToolContext.Env / BashEnv. withEnv strips them before the child sees them.
+func SandboxEnv(uid, gid int, homeDir, tempDir, rootDir string) []string {
+	if uid <= 0 || gid < 0 {
+		return nil
+	}
+	return []string{
+		fmt.Sprintf("%s=%d", sbxUID, uid),
+		fmt.Sprintf("%s=%d", sbxGID, gid),
+		fmt.Sprintf("%s=%s", sbxHome, homeDir),
+		fmt.Sprintf("%s=%s", sbxTmp, tempDir),
+		fmt.Sprintf("%s=%s", sbxRoot, rootDir),
+	}
+}
+
+func sandboxEnvValue(env []string, key string) string {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], prefix) {
+			return strings.TrimPrefix(env[i], prefix)
+		}
+	}
+	return ""
+}
+
+func atoiPositive(s string) int {
+	n := 0
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return 0
+		}
+		n = n*10 + int(r-'0')
+		if n > 1<<30 {
+			return 0
+		}
+	}
+	return n
+}
+
+// SandboxFromEnv parses the internal markers. It returns nil when no sandbox was
+// attached (host tooling that runs outside an agent task, or a non-root dev run).
+func SandboxFromEnv(env []string) *ExecSandbox {
+	uid := atoiPositive(sandboxEnvValue(env, sbxUID))
+	if uid <= 0 {
+		return nil
+	}
+	gid := atoiPositive(sandboxEnvValue(env, sbxGID))
+	if gid <= 0 {
+		gid = uid
+	}
+	return &ExecSandbox{
+		UID:     uid,
+		GID:     gid,
+		HomeDir: sandboxEnvValue(env, sbxHome),
+		TempDir: sandboxEnvValue(env, sbxTmp),
+		RootDir: sandboxEnvValue(env, sbxRoot),
+	}
+}
+
+func isSandboxMarker(key string) bool {
+	switch key {
+	case sbxUID, sbxGID, sbxHome, sbxTmp, sbxRoot:
+		return true
+	}
+	return false
+}
+
+// Env applies the sandbox's per-task HOME/TMP and hardening variables to a child
+// environment, replacing any inherited values.
+func (s *ExecSandbox) Env(env []string) []string {
+	if s == nil {
+		return env
+	}
+	set := func(key, value string) {
+		prefix := key + "="
+		out := env[:0]
+		for _, kv := range env {
+			if !strings.HasPrefix(kv, prefix) {
+				out = append(out, kv)
+			}
+		}
+		env = append(out, prefix+value)
+	}
+	if s.HomeDir != "" {
+		set("HOME", s.HomeDir)
+		set("XDG_CONFIG_HOME", s.HomeDir+"/.config")
+		set("XDG_CACHE_HOME", s.HomeDir+"/.cache")
+	}
+	if s.TempDir != "" {
+		set("TMPDIR", s.TempDir)
+		set("TMP", s.TempDir)
+		set("TEMP", s.TempDir)
+	}
+	// Do not leak the host account identity into the sandbox.
+	set("USER", "user")
+	set("LOGNAME", "user")
+	// Startup-file and interpreter hardening. These are hygiene, not the boundary:
+	// the uid/gid is the boundary. They stop accidental cross-task persistence and
+	// the most common "file executes on read" tricks from running at all.
+	set("ENV", "/dev/null")
+	set("BASH_ENV", "/dev/null")
+	set("PYTHONNOUSERSITE", "1")
+	set("PYTHONSAFEPATH", "1")
+	set("PYTHONDONTWRITEBYTECODE", "1")
+	set("PIP_DISABLE_PIP_VERSION_CHECK", "1")
+	set("PIP_CONFIG_FILE", "/dev/null")
+	set("WGETRC", "/dev/null")
+	set("NPM_CONFIG_GLOBALCONFIG", "/dev/null")
+	set("NPM_CONFIG_USERCONFIG", "/dev/null")
+	// Git: no system/global config, no terminal prompt, no hooks, no fsmonitor.
+	set("GIT_CONFIG_NOSYSTEM", "1")
+	set("GIT_CONFIG_GLOBAL", "/dev/null")
+	set("GIT_TERMINAL_PROMPT", "0")
+	set("GIT_ASKPASS", "/bin/true")
+	set("GIT_CONFIG_COUNT", "3")
+	set("GIT_CONFIG_KEY_0", "core.hooksPath")
+	set("GIT_CONFIG_VALUE_0", "/dev/null")
+	set("GIT_CONFIG_KEY_1", "core.fsmonitor")
+	set("GIT_CONFIG_VALUE_1", "false")
+	set("GIT_CONFIG_KEY_2", "credential.helper")
+	set("GIT_CONFIG_VALUE_2", "/bin/true")
+	return env
+}
+
+func (s *ExecSandbox) apply(cmd *exec.Cmd) {
+	if s == nil || s.UID <= 0 || os.Geteuid() != 0 {
+		return
+	}
+	applySandboxCredential(cmd, uint32(s.UID), uint32(s.GID))
+}
+
+// RootedPath enforces the file-tool root: absolute paths and .. escapes outside
+// the run's working directory are refused, including through symlinks.
+func (s *ExecSandbox) RootedPath(path string) error {
+	if s == nil || s.RootDir == "" {
+		return nil
+	}
+	if pathWithin(s.RootDir, path) {
+		return nil
+	}
+	return fmt.Errorf("path %q is outside this run's working directory", path)
+}
