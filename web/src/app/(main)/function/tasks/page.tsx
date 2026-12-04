@@ -132,6 +132,7 @@ import { statusMeta } from "@/lib/status";
 import { appendFilledDescription } from "@/lib/task-fill";
 import type {
   AssetInterceptRuleInput,
+  H1Gateway,
   ChatAttachment,
   Company,
   DeleteTaskOptions,
@@ -3469,6 +3470,8 @@ function CreateTaskSheet({
   const [egressProxiesText, setEgressProxiesText] = React.useState(""); // one proxy URL per line; empty = instance-wide pool
   const [jumpHost, setJumpHost] = React.useState(""); // proxy URL or "ssh user@host"
   const [jumpPassword, setJumpPassword] = React.useState(""); // SSH password (sealed)
+  const [gatewayId, setGatewayId] = React.useState("auto"); // per-task HackerOne Gateway ("auto" | "none" | gateway slug)
+  const [gateways, setGateways] = React.useState<H1Gateway[]>([]);
   const [seedFirstIntent, setSeedFirstIntent] = React.useState(false); // Send a seed intent on create so the worker starts without the first planner round; off by default
   const [coverageEnabled, setCoverageEnabled] = React.useState(true); // Asset coverage; on by default. Off = no coverage calc/display, no scope accumulation, scope tools hidden
   const [accountIdentity, setAccountIdentity] = React.useState<"default" | "researcher_alias">("default"); // Per-task test-account identity; the alias is opt-in only when the program asks for it
@@ -3491,6 +3494,10 @@ function CreateTaskSheet({
       .companies()
       .then(setCompanies)
       .catch(() => setCompanies([]));
+    api.gateways
+      .list(false)
+      .then((res) => setGateways(res.gateways ?? []))
+      .catch(() => setGateways([]));
   }, []);
 
   // pickFiles uploads the chosen files into this draft's staging dir and appends their
@@ -3636,6 +3643,7 @@ function CreateTaskSheet({
         egressProxies,
         jumpHost: jumpHost.trim(),
         jumpPassword: jumpPassword,
+        gatewayId: jumpHost.trim() ? "none" : gatewayId,
         seedFirstIntent,
         planHeartbeatSeconds: heartbeatSec,
         coverageEnabled,
@@ -3657,6 +3665,7 @@ function CreateTaskSheet({
       setTimeoutMin("");
       setNoResultMin("");
       setEgressProxiesText("");
+      setGatewayId("auto");
       setHeartbeatMin("10");
       setSeedFirstIntent(false);
       setCoverageEnabled(true);
@@ -3983,6 +3992,32 @@ function CreateTaskSheet({
                     instead of burning budget until the timeout. Minimum one minute.
                   </p>
                 </div>
+                {gateways.length > 0 ? (
+                  <div className="grid gap-2">
+                    <Label htmlFor="task-h1-gateway">HackerOne Gateway (per-task WARP)</Label>
+                    <Select value={gatewayId} onValueChange={setGatewayId} disabled={jumpHost.trim() !== ""}>
+                      <SelectTrigger id="task-h1-gateway">
+                        <SelectValue placeholder="Auto-detect from target" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectGroup>
+                          <SelectItem value="auto">Auto-detect from target domains</SelectItem>
+                          <SelectItem value="none">None (direct / no Gateway)</SelectItem>
+                          {gateways.map((gw) => (
+                            <SelectItem key={gw.id} value={gw.id}>
+                              {gw.name} {gw.status === "online" ? "(Online)" : `(${gw.status})`}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                    <p className="text-muted-foreground text-xs">
+                      Each Gateway runs in its own isolated WARP container — multiple tasks can hunt different HackerOne
+                      Gateway programs concurrently. If a manual jump host is entered below, it takes precedence.
+                    </p>
+                  </div>
+                ) : null}
+
                 <div className="grid gap-2">
                   <Label htmlFor="jump-host">Jump host (private programs, optional)</Label>
                   <Input
