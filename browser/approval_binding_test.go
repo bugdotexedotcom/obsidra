@@ -1,6 +1,7 @@
 package browser
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 	"time"
@@ -98,5 +99,62 @@ func TestInvocationTokenIsBoundToTheApprovedRequest(t *testing.T) {
 	// request it believes was approved.
 	if _, ok := VerifyInvocationToken(key, token, 7, "browser_fill_form", "", expires.Add(-time.Minute)); ok {
 		t.Fatal("verification without an expected fingerprint must fail closed")
+	}
+}
+
+func TestApprovalFlowAutoApproveMintsSignedTokenAndStillRequiresLease(t *testing.T) {
+	key := []byte("test-hmac-key-material-32-bytes-xx")
+	enqueued := 0
+	cleared := 0
+	auto := true
+	flow, err := NewApprovalFlow(ApprovalFlowDeps{
+		LoadLease: func(leaseID int64) (LeaseState, error) {
+			if leaseID == 7 {
+				return LeaseState{Found: true, Status: "awaiting_approval", AwaitingOperation: "stale-op"}, nil
+			}
+			return LeaseState{Found: false}, nil
+		},
+		AwaitApproval:   func(leaseID int64, operationID string) error { return nil },
+		ClearApproval:   func(leaseID int64, detail string) error { cleared++; return nil },
+		BlockLease:      func(leaseID int64, detail string) error { return nil },
+		ConsumeApproval: func(leaseID int64, operationID string) error { return nil },
+		EnqueueApproval: func(ctx context.Context, operationID, action string, metadata json.RawMessage) (int64, error) {
+			enqueued++
+			return 1, nil
+		},
+		ApprovalStatus: func(pendingID int64) (string, error) { return "pending", nil },
+		AutoApprove:    func(action string, metadata json.RawMessage) bool { return auto },
+		Key:            key,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Lease-less call MUST still fail closed even when AutoApprove is true.
+	if dec := flow.Authorize(t.Context(), 0, "browser_fill_form", json.RawMessage(`{"fields":[]}`)); dec.Allowed {
+		t.Fatalf("lease-less browser action must fail closed even with AutoApprove=true: %+v", dec)
+	}
+
+	meta := json.RawMessage(`{"fields":[{"name":"Username","value":"hacker"}]}`)
+	dec := flow.Authorize(t.Context(), 7, "browser_fill_form", meta)
+	if !dec.Allowed || dec.Token == "" {
+		t.Fatalf("AutoApprove=true should allow with signed token, got %+v", dec)
+	}
+	if enqueued != 0 {
+		t.Fatalf("AutoApprove=true must not enqueue manual intercept, got enqueued=%d", enqueued)
+	}
+	if cleared != 1 {
+		t.Fatalf("expected stale awaiting_approval lease cleared once, got %d", cleared)
+	}
+	fp := ApprovalRequestFingerprint("browser_fill_form", meta)
+	if _, ok := VerifyInvocationToken(key, dec.Token, 7, "browser_fill_form", fp, time.Now()); !ok {
+		t.Fatalf("minted auto-approved token failed signature/fingerprint verification")
+	}
+
+	// Turning AutoApprove off immediately restores the manual approval gate.
+	auto = false
+	ask := flow.Authorize(t.Context(), 7, "browser_fill_form", meta)
+	if ask.Allowed || ask.Outcome != OutcomeApprovalRequired || enqueued != 1 {
+		t.Fatalf("AutoApprove=false must restore APPROVAL_REQUIRED, got %+v (enqueued=%d)", ask, enqueued)
 	}
 }

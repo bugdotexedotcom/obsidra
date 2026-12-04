@@ -3725,6 +3725,7 @@ func (s *Server) settingsPayload() map[string]any {
 		"agent_traffic_binding": s.m.pg.GetBool(settingAgentTrafficBinding, false),
 		"llm_record":            s.m.LLMRecordEnabled(),
 		"account_auto_approve":  s.m.pg.GetBool(settingAccountAutoApprove, false),
+		"browser_auto_approve":  s.m.pg.GetBool(settingBrowserAutoApprove, false),
 		"web_search_enabled":    on,
 		"web_search_backend":    backend,
 		"brave_key_set":         strings.TrimSpace(braveKey) != "",
@@ -3831,6 +3832,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// (register/import/verify/email_check only; delete and credential reveal always ask).
 		// Read per call, so switching it applies to calls already in flight.
 		AccountAutoApprove *bool `json:"account_auto_approve"`
+		// BrowserAutoApprove drops the per-call human approval prompt for sensitive
+		// Playwright actions (browser_fill_form, browser_evaluate, browser_type, etc.)
+		// on a held task lease. Read per call, so toggling applies immediately.
+		BrowserAutoApprove *bool `json:"browser_auto_approve"`
 		// Web search. WebSearchEnabled/Backend toggle the tool + backend; BraveKey/TavilyKey
 		// are optional — omit (null) to leave a stored key untouched, send "" to clear.
 		WebSearchEnabled *bool   `json:"web_search_enabled"`
@@ -3989,6 +3994,13 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	if req.AccountAutoApprove != nil {
 		// The account gate reads this setting on every call, so switching takes effect immediately.
 		if err := s.m.pg.SetBool(settingAccountAutoApprove, *req.AccountAutoApprove); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.BrowserAutoApprove != nil {
+		// The browser approval flow reads this setting on every call, so switching takes effect immediately.
+		if err := s.m.pg.SetBool(settingBrowserAutoApprove, *req.BrowserAutoApprove); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}

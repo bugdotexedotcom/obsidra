@@ -29,6 +29,11 @@ import (
 const (
 	browserSettingFlowHosts        = "browser_flow_hosts"
 	browserSettingCollaboratorHost = "browser_collaborator_host"
+	// settingBrowserAutoApprove lets the operator pre-authorize sensitive browser
+	// actions (browser_fill_form, browser_type, browser_evaluate, storage edits)
+	// on an already-held, scope-checked task lease so unattended hunts do not
+	// stall waiting for manual Intercept clicks. Off by default.
+	settingBrowserAutoApprove = "browser_auto_approve"
 )
 
 // parseBrowserHostList parses the settings value for the flow-host list:
@@ -227,6 +232,9 @@ func browserApprovalFlowDeps(pg *pgdb.DB, key []byte) browser.ApprovalFlowDeps {
 				return "", errors.New("browser approval record is missing")
 			}
 			return detail.Status, nil
+		},
+		AutoApprove: func(action string, metadata json.RawMessage) bool {
+			return pg != nil && pg.GetBool(settingBrowserAutoApprove, false)
 		},
 		Key: key,
 	}

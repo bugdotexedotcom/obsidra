@@ -460,6 +460,12 @@ type ApprovalFlowDeps struct {
 	// ApprovalStatus reads the human decision for one enqueued approval:
 	// "pending", "allowed" or "denied".
 	ApprovalStatus func(pendingID int64) (string, error)
+	// AutoApprove, when non-nil and returning true, pre-authorizes a sensitive
+	// browser action on an already-validated held lease without blocking on a
+	// human intercept click (parallels account_auto_approve / vision_auto_approve).
+	// Lease ownership and navigation scope gates remain enforced; a genuine signed
+	// invocation token is still minted for the exact request fingerprint.
+	AutoApprove func(action string, metadata json.RawMessage) bool
 	// Now is the flow clock.
 	Now func() time.Time
 	// ApprovalWindow is how long an approval may stay pending before the
@@ -553,6 +559,29 @@ func (f *ApprovalFlow) Authorize(ctx context.Context, leaseID int64, action stri
 		return ActionDenied("browser action has no lease; sensitive browser actions are only available through a held lease")
 	}
 	fingerprint := ApprovalRequestFingerprint(action, metadata)
+
+	if f.deps.AutoApprove != nil && f.deps.AutoApprove(action, metadata) {
+		state, err := f.deps.LoadLease(leaseID)
+		if err != nil || !state.Found {
+			return ActionDenied("browser lease is unavailable")
+		}
+		if live := f.livePending(leaseID); live != nil {
+			f.forget(live)
+		}
+		if state.Status == "awaiting_approval" || state.AwaitingOperation != "" {
+			_ = f.deps.ClearApproval(leaseID, "pre-authorized by browser_auto_approve")
+		}
+		operationID, err := newApprovalOperationID()
+		if err != nil {
+			return ActionDenied("browser approval operation could not be minted")
+		}
+		token, err := MintInvocationToken(f.deps.Key, leaseID, operationID, action, fingerprint, f.deps.Now().Add(f.deps.TokenTTL))
+		if err != nil {
+			return ActionDenied("browser approval token could not be minted")
+		}
+		return ActionAllowedWithToken(token)
+	}
+
 	if live := f.livePending(leaseID); live != nil {
 		if live.action != action {
 			return ActionDenied("another browser approval is pending for this lease; wait for it to be decided first")
