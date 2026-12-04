@@ -727,6 +727,8 @@ function ProfileSheet({
             <Input
               id="p-session-header"
               className="font-mono"
+              autoComplete="off"
+              name="llm-session-header"
               placeholder="e.g. x-session-id (empty = do not send)"
               value={sessionHeaderKey}
               onChange={(e) => setSessionHeaderKey(e.target.value)}
@@ -741,9 +743,13 @@ function ProfileSheet({
 
           <div className="grid gap-2">
             <Label htmlFor="p-api-key">API Key</Label>
+            {/* Without this hint Chrome treats the sheet as a login form (it contains a password
+                input) and fills the saved console credential into the key field; saving then
+                overwrites the provider key with the browser password. */}
             <Input
               id="p-api-key"
               type="password"
+              autoComplete="new-password"
               placeholder={keyHint ? `Set (${keyHint}); leave empty to keep it` : "sk-..."}
               value={apiKey}
               onChange={(e) => setApiKey(e.target.value)}
