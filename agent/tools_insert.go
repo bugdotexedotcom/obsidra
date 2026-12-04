@@ -472,9 +472,9 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.mapSurface(),
 		// probe_gateway: record whether a gateway/dependency surface is gated or absent.
 		t.probeGateway(),
-		// canonical surface, hypothesis & capability ledgers: workers record reusable
-		// primitives/tokens/gates directly so sibling workers & the planner can chain them.
-		t.canonicalSurfaceMatrix(), t.proposeHypothesis(), t.recordCapability(),
+		// canonical surface, hypothesis, capability & chain-checkpoint ledgers: workers
+		// record reusable primitives/tokens/gates and mid-chain handovers directly.
+		t.canonicalSurfaceMatrix(), t.proposeHypothesis(), t.recordCapability(), t.recordChainCheckpoint(),
 		t.knowledgeLookup(),
 	}
 	if !t.coverageDisabled {

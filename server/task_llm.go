@@ -16,6 +16,7 @@ import (
 	"obsidra-sdk/transcript"
 	"obsidra/agent"
 	"obsidra/db"
+	"obsidra/llmpool"
 	"obsidra/llmrec"
 )
 
@@ -107,7 +108,42 @@ type taskLLMStreamHooks struct {
 // missing or fails to build does it fall back to the task chain, and when that chain is empty, to the global config.
 // The returned profile id is non-zero only on the task-chain path -- streamTaskLLM uses that to decide whether a quota error
 // should advance the task's failover state (the binding/global path does not touch task-chain state and keeps the existing semantics).
+// selectPreferredTaskProfile picks the best non-exhausted profile in a task's
+// multi-profile chain for a context preference (fast for scouts/subprobes,
+// alt_vendor for cross-vendor second opinions), falling back to activeID.
+func selectPreferredTaskProfile(activeID int64, chain []int64, exhausted map[int64]bool, modelOf func(int64) string, pref llmpool.Preference) int64 {
+	if pref == llmpool.PreferenceDefault || len(chain) <= 1 || modelOf == nil {
+		return activeID
+	}
+	switch pref {
+	case llmpool.PreferenceFast:
+		for _, id := range chain {
+			if exhausted[id] {
+				continue
+			}
+			if llmpool.IsFastModel(modelOf(id)) {
+				return id
+			}
+		}
+	case llmpool.PreferenceAltVendor:
+		activeFam := llmpool.ModelFamily(modelOf(activeID))
+		for _, id := range chain {
+			if id == activeID || exhausted[id] {
+				continue
+			}
+			if m := modelOf(id); m != "" && llmpool.ModelFamily(m) != activeFam {
+				return id
+			}
+		}
+	}
+	return activeID
+}
+
 func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
+	return r.currentForContext(context.Background())
+}
+
+func (r *taskLLMRuntime) currentForContext(ctx context.Context) (taskLLMSelection, error) {
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return taskLLMSelection{}, err
@@ -130,7 +166,30 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 		if pt.ActiveLLMProfileID == nil {
 			return sel, &taskLLMError{taskID: r.taskID, chainExhausted: true, cause: errors.New("all selected profiles are quota exhausted")}
 		}
-		sel.profileID = *pt.ActiveLLMProfileID
+		pickedID := *pt.ActiveLLMProfileID
+		if pref := llmpool.PreferenceFrom(ctx); pref != llmpool.PreferenceDefault && len(pt.LLMProfileIDs) > 1 {
+			exhausted := map[int64]bool{}
+			for _, id := range pt.LLMProfileIDs {
+				if id == pickedID {
+					break // profiles earlier in the ordered chain were already exhausted
+				}
+				exhausted[id] = true
+			}
+			if r.s.llmHealth != nil {
+				for _, id := range pt.LLMProfileIDs {
+					if r.s.llmHealth.IsOpen(id) {
+						exhausted[id] = true
+					}
+				}
+			}
+			pickedID = selectPreferredTaskProfile(pickedID, pt.LLMProfileIDs, exhausted, func(id int64) string {
+				if _, cfg, ok := r.s.providerForProfile(id); ok {
+					return cfg.Model
+				}
+				return ""
+			}, pref)
+		}
+		sel.profileID = pickedID
 		prov, cfg, ok := r.s.providerForProfile(sel.profileID)
 		if !ok {
 			return sel, fmt.Errorf("LLM profile #%d is missing or invalid", sel.profileID)
@@ -199,9 +258,9 @@ func parseTaskID(id string) (int64, error) {
 // streamHooks builds the failover/exhaustion callbacks shared by Stream and
 // Complete: how to read the current profile selection, how to mark it quota
 // exhausted, and how to emit a failover transition.
-func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
+func (r *taskLLMRuntime) streamHooks(ctx context.Context) taskLLMStreamHooks {
 	return taskLLMStreamHooks{
-		current: r.current,
+		current: func() (taskLLMSelection, error) { return r.currentForContext(ctx) },
 		exhaust: func(selection taskLLMSelection, cause error) (db.TaskLLMTransition, error) {
 			taskNum, _ := parseTaskID(r.taskID)
 			transition, err := r.s.m.pg.MarkTaskLLMProfileQuotaExhaustedAtRevision(taskNum, selection.profileID, selection.revision, cause.Error())
@@ -221,7 +280,7 @@ func (r *taskLLMRuntime) streamHooks() taskLLMStreamHooks {
 
 func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
-	return streamTaskLLM(ctx, r.taskID, req, r.streamHooks())
+	return streamTaskLLM(ctx, r.taskID, req, r.streamHooks(ctx))
 }
 
 // Complete is the non-streaming counterpart of Stream. A non-streaming call is
@@ -231,7 +290,7 @@ func (r *taskLLMRuntime) Stream(ctx context.Context, req llm.CompletionRequest) 
 // streaming path needs is unnecessary here).
 func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	ctx = llmrec.WithTaskID(ctx, r.taskID)
-	return completeTaskLLM(ctx, r.taskID, req, r.streamHooks())
+	return completeTaskLLM(ctx, r.taskID, req, r.streamHooks(ctx))
 }
 
 func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) (llm.Message, string, llm.Usage, error) {

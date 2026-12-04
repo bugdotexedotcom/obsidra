@@ -213,3 +213,166 @@ func (t *ToolSet) capabilityOverview() (held, required, closed []map[string]any)
 	}
 	return held, required, closed
 }
+
+// ExtractedCapability is a high-signal exploitation primitive deterministically
+// derived from an observed positive fact or confirmed finding. Auto-extraction
+// ensures the capability ledger and chain_synthesizer receive real typed inputs
+// even when models never call record_capability directly.
+type ExtractedCapability struct {
+	Holder string
+	Verb   string
+	Object string
+}
+
+var negativeCapabilityMarkers = []string{
+	"not vulnerable", "no vulnerability", "not exploitable", "clean negative",
+	"no ssrf", "no idor", "no xss", "no sqli", "no open redirect", "no cors",
+	"no bypass", "cannot bypass", "ownership enforced", "access denied",
+	"403 forbidden", "401 unauthorized", "blocked by waf", "payload filtered",
+	"failed to ", "unable to ", "properly enforced", "rejected with 40",
+}
+
+// ExtractHeldCapabilitiesFromText parses an observed positive fact or confirmed
+// finding into zero or more typed held capabilities. Inferred facts and negative
+// observations always return nil so dead ends never pollute the chain ledger.
+func ExtractHeldCapabilitiesFromText(summary, detail, vulnClass, confidence string, isFinding bool) []ExtractedCapability {
+	if !isFinding && strings.ToLower(strings.TrimSpace(confidence)) != "observed" {
+		return nil
+	}
+	sumLow := strings.ToLower(strings.TrimSpace(summary))
+	if sumLow == "" {
+		return nil
+	}
+	if !isFinding {
+		for _, neg := range negativeCapabilityMarkers {
+			if strings.Contains(sumLow, neg) {
+				return nil
+			}
+		}
+	}
+
+	fullText := summary + "\n" + detail
+	low := strings.ToLower(fullText)
+	vc := db.NormalizeIntentClass(strings.TrimSpace(vulnClass))
+
+	obj := "target"
+	if hosts := extractDiscoveryClaimHosts(fullText); len(hosts) > 0 {
+		obj = hosts[0]
+	}
+
+	var out []ExtractedCapability
+	seen := map[string]bool{}
+	add := func(holder, verb, object string) {
+		key := holder + "|" + verb + "|" + object
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, ExtractedCapability{Holder: holder, Verb: verb, Object: object})
+	}
+
+	// 1. WAF / edge / parser differential bypass
+	if strings.Contains(low, "waf bypass") || strings.Contains(low, "bypassed waf") ||
+		strings.Contains(low, "bypassed edge") || strings.Contains(low, "..;/") ||
+		strings.Contains(low, "path normalization") || strings.Contains(low, "403 bypass") ||
+		vc == "request-smuggling" {
+		add("attacker", "bypass_edge_or_waf", obj)
+	}
+
+	// 2. Acquired privileged role / bearer JWT / API key / session credential
+	hasToken := strings.Contains(low, "bearer ") || strings.Contains(low, "jwt") ||
+		strings.Contains(low, "api key") || strings.Contains(low, "session token") ||
+		strings.Contains(low, "access token") || strings.Contains(low, "admin session") ||
+		strings.Contains(low, "valid credential")
+	if hasToken && (isFinding || strings.Contains(low, "extracted") || strings.Contains(low, "obtained") ||
+		strings.Contains(low, "leaked") || strings.Contains(low, "returned 200") ||
+		strings.Contains(low, "authenticated") || strings.Contains(low, "valid ")) {
+		holder := "authenticated_token"
+		if strings.Contains(low, "admin") || strings.Contains(low, "staff") || strings.Contains(low, "superadmin") {
+			holder = "admin_session"
+		}
+		add(holder, "authenticate", obj)
+	}
+
+	// 3. Client-side primitives (open redirect, CORS, postMessage, XSS)
+	if vc == "open-redirect" || strings.Contains(sumLow, "open redirect") || strings.Contains(sumLow, "open-redirect") {
+		add("attacker", "open_redirect", obj)
+	}
+	if vc == "cors" || (strings.Contains(sumLow, "cors") && (strings.Contains(low, "allow-credentials") || strings.Contains(low, "reflect"))) {
+		add("attacker", "cors_read", obj)
+	}
+	if strings.Contains(low, "postmessage") && (isFinding || strings.Contains(low, "wildcard") || strings.Contains(low, "no origin check")) {
+		add("attacker", "postmessage_control", obj)
+	}
+	if vc == "xss" || strings.Contains(sumLow, "stored xss") || strings.Contains(sumLow, "dom xss") || strings.Contains(sumLow, "reflected xss") || strings.Contains(sumLow, "self-xss") {
+		add("attacker", "client_exec", obj)
+	}
+
+	// 4. Server-side / authorization primitives (SSRF, IDOR/BOLA, mass assignment, file read)
+	if vc == "ssrf" || strings.Contains(sumLow, "ssrf") {
+		add("attacker", "ssrf_fetch", obj)
+	}
+	if vc == "idor" || strings.Contains(sumLow, "cross-tenant") || strings.Contains(sumLow, "idor") || strings.Contains(sumLow, "bola") {
+		add("attacker", "cross_tenant_access", obj)
+	}
+	if vc == "mass-assignment" || strings.Contains(sumLow, "mass assignment") || strings.Contains(sumLow, "privilege escalation") {
+		add("attacker", "role_mutation", obj)
+	}
+	if vc == "path-traversal" || strings.Contains(sumLow, "arbitrary file read") || strings.Contains(sumLow, "path traversal") || strings.Contains(sumLow, "lfi") {
+		add("attacker", "file_read", obj)
+	}
+
+	return out
+}
+
+// autoRecordCapabilities persists deduplicated verified held capabilities derived
+// from a newly recorded observed fact or confirmed finding, and reopens matching
+// escalation candidates automatically. Best-effort: never fails the primary write.
+func (t *ToolSet) autoRecordCapabilities(provingNodeID int64, summary, detail, vulnClass, confidence string, isFinding bool, anchors []int64, trafficRefs []string) int {
+	if t.ts == nil || provingNodeID <= 0 {
+		return 0
+	}
+	caps := ExtractHeldCapabilitiesFromText(summary, detail, vulnClass, confidence, isFinding)
+	if len(caps) == 0 {
+		return 0
+	}
+	held, _, _ := t.capabilityOverview()
+	existing := map[string]bool{}
+	for _, h := range held {
+		key := fmt.Sprintf("%v|%v|%v", h["holder"], h["verb"], h["object"])
+		existing[key] = true
+	}
+	added := 0
+	for _, c := range caps {
+		key := c.Holder + "|" + c.Verb + "|" + c.Object
+		if existing[key] {
+			continue
+		}
+		existing[key] = true
+		p := map[string]any{
+			"subtype":     db.FactSubtypeCapability,
+			"status":      "held",
+			"holder":      c.Holder,
+			"verb":        c.Verb,
+			"object":      c.Object,
+			"evidence":    clipChainStr(summary, 240),
+			"confidence":  "observed",
+			"verified":    true,
+			"proving_ids": []int64{provingNodeID},
+			"summary":     compactCapabilitySummary("held", c.Holder, c.Verb, c.Object, true),
+		}
+		if len(trafficRefs) > 0 {
+			p["traffic_refs"] = trafficRefs
+		}
+		id, err := t.ts.AddNode(db.KindFact, p, 0, "confirmed", "system", anchors)
+		if err != nil {
+			continue
+		}
+		_ = t.ts.Link(provingNodeID, db.RelDerivedFrom, id)
+		added++
+		if t.ts.DB() != nil && t.taskID > 0 {
+			_, _ = t.ts.DB().ReopenEscalationsForNewCapability(t.taskID, fmt.Sprintf("%s %s %s", c.Holder, c.Verb, c.Object), 3)
+		}
+	}
+	return added
+}

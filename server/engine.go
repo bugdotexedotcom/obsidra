@@ -691,14 +691,39 @@ func isThinkingOnlyTurn(messages []llm.Message) bool {
 	return false
 }
 
+const (
+	defaultStallProbeThreshold = 25
+	defaultStallElapsed        = 10 * time.Minute
+)
+
 // writeGate reports whether a run did work but persisted nothing, and how many times it
-// has already been nudged about it. It is nil-safe: a nil gate disables the check (tests
-// and callers that do not wire the counters keep the old behaviour).
+// has already been nudged about it. It also tracks zero-write probe streaks so a
+// stalling worker gets one automatic mid-run course correction instead of burning
+// 50+ turns in a dead loop. Nil-safe: a nil gate disables both checks.
 type writeGate struct {
-	probed *atomic.Bool // any non-write tool call happened
-	wrote  *atomic.Bool // any tool that persists to the graph happened
-	nudges *atomic.Int64
-	limit  int
+	probed         *atomic.Bool // any non-write tool call happened
+	wrote          *atomic.Bool // any tool that persists to the graph happened
+	nudges         *atomic.Int64
+	limit          int
+	probeCount     *atomic.Int64
+	stallNudged    *atomic.Bool
+	stallThreshold int64
+	startedAt      time.Time
+	stallAfter     time.Duration
+}
+
+func newWriteGate(nudgeLimit int, stallProbes int64, stallAfter time.Duration) *writeGate {
+	return &writeGate{
+		probed:         new(atomic.Bool),
+		wrote:          new(atomic.Bool),
+		nudges:         new(atomic.Int64),
+		limit:          nudgeLimit,
+		probeCount:     new(atomic.Int64),
+		stallNudged:    new(atomic.Bool),
+		stallThreshold: stallProbes,
+		startedAt:      time.Now(),
+		stallAfter:     stallAfter,
+	}
 }
 
 // writeTools are the tools whose whole purpose is to persist a result. Anything else the
@@ -706,8 +731,8 @@ type writeGate struct {
 // without putting a fact, asset or finding in the graph.
 var writeTools = map[string]bool{
 	"report_finding": true, "record_fact": true, "upsert_asset": true, "insert_assets": true,
-	"record_capability": true, "propose_hypothesis": true, "upsert_hypothesis": true,
-	"record_coverage": true, "update_finding_escalation": true, "record_learning": true,
+	"record_capability": true, "propose_hypothesis": true, "upsert_hypothesis": true, "record_chain_checkpoint": true,
+	"record_coverage": true, "update_finding_escalation": true, "record_learning": true, "admit_learning": true,
 	"add_hint": true, "add_task_hint": true, "set_goals": true,
 	"prove_goal": true, "goal_met": true, "add_task_scope": true,
 	"bind_finding_traffic": true, "update_finding_report": true,
@@ -717,6 +742,14 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 	if msg, ok := h.drain(); ok {
 		return true, "[planner live correction] " + msg +
 			"\n(This is the planner's immediate instruction for this intent; the tool call was not executed, so adjust your next step accordingly. If it conflicts with what you were about to do, this wins.)", nil
+	}
+	if !writeTools[name] && h.gate != nil && h.gate.wrote != nil && !h.gate.wrote.Load() &&
+		h.gate.probeCount != nil && h.gate.stallNudged != nil {
+		hitProbes := h.gate.stallThreshold > 0 && h.gate.probeCount.Load() >= h.gate.stallThreshold
+		hitTime := h.gate.stallAfter > 0 && !h.gate.startedAt.IsZero() && time.Since(h.gate.startedAt) >= h.gate.stallAfter
+		if (hitProbes || hitTime) && h.gate.stallNudged.CompareAndSwap(false, true) {
+			return true, "[auto stall check] You have executed many probes without persisting a fact, capability, hypothesis, or finding. Stop repeating similar probes: immediately bank any confirmed observation or Rung-1 lead via record_fact / record_capability / propose_hypothesis (or record_chain_checkpoint if blocked mid-chain), then either pivot to a genuinely different angle (HTTP method, content-type, auth role, or JS/API surface) or wrap up cleanly with a factual negative conclusion.", nil
+		}
 	}
 	if h.inner != nil {
 		return h.inner.PreToolUse(ctx, name, input)
@@ -730,6 +763,9 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result 
 			h.gate.wrote.Store(true)
 		} else {
 			h.gate.probed.Store(true)
+			if h.gate.probeCount != nil {
+				h.gate.probeCount.Add(1)
+			}
 		}
 	}
 	if h.inner != nil {
@@ -1219,7 +1255,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		drain:  func() (string, bool) { return e.drainSteer(iid) },
 		nudges: &atomic.Int64{},
 		limit:  e.emptyTurnNudgeLimit(),
-		gate:   &writeGate{probed: new(atomic.Bool), wrote: new(atomic.Bool), nudges: new(atomic.Int64), limit: defaultProbedNoWriteNudges},
+		gate:   newWriteGate(defaultProbedNoWriteNudges, defaultStallProbeThreshold, defaultStallElapsed),
 		label:  label,
 	}
 	wTaskID, _ := strconv.ParseInt(t.ID, 10, 64)

@@ -19,6 +19,7 @@ import (
 	"obsidra-sdk/transcript"
 	"obsidra/db"
 	"obsidra/intercept"
+	"obsidra/llmpool"
 	"obsidra/netguard"
 	"obsidra/uapool"
 )
@@ -166,7 +167,7 @@ func (w *Worker) SetRunTimeout(run time.Duration) {
 // settleWrapUpPrompt is injected by the SDK settlement phase when a worker hits its
 // turn/time budget: stop probing, write back what was found, then end with a
 // plain-text one-liner (which becomes this run's displayed result).
-const settleWrapUpPrompt = "You are about to be terminated because the budget ran out. Do not run any more commands/probes. Do this in order: (1) write back, one by one, what you identified above but have not yet persisted - new assets with insert_assets, exploration conclusions/facts with record_fact, confirmed vulnerabilities with report_finding; (2) **lastly, in a single plain-text sentence**, summarize what you did and the key conclusions you reached (that sentence is displayed as the result of this run, so be sure to output it)."
+const settleWrapUpPrompt = "You are about to be terminated because the budget ran out. Do not run any more commands/probes. Do this in order: (1) write back, one by one, what you identified above but have not yet persisted - new assets with insert_assets, exploration conclusions/facts with record_fact, confirmed vulnerabilities with report_finding; if you are mid-chain on a multi-stage exploit, also call record_chain_checkpoint with proven_rungs, traffic_ids, live_state, next_hop, and ruled_out so a continuation worker resumes directly at the next hop; (2) **lastly, in a single plain-text sentence**, summarize what you did and the key conclusions you reached (that sentence is displayed as the result of this run, so be sure to output it)."
 
 // SetLessonsBlock attaches the code-owned RSI lesson block to the worker system prompt.
 func (w *Worker) SetLessonsBlock(block string) { w.lessonsBlock = block }
@@ -524,6 +525,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetOOB(w.oob)                      // oob_create/oob_hits, only when a collaborator is wired
 	tsx.SetHuntMemory(w.huntMemory)        // hunt_memory recall, only when memory is wired
 	tsx.SetTargetLearningStore(w.learningStore, w.exchangeVerifier)
+	// This intent's dedicated working directory <workDir>/tasks/<taskID>/i<intentID>, created by the engine beforehand.
+	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
+	tier := ResolveIntentTier(intent)
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
@@ -531,6 +535,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The worker deliberately does not get MultiEdit/Glob/Grep: use Edit for precise file edits and Bash (grep/find) for searches,
 	// narrowing the tool surface and cutting low-value calls. The other SDK default tools (Read/Write/Edit/LS/Bash/Sleep) stay as usual.
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
+	if tier == TierChainLead {
+		base = append(base, NewSubprobeTool(w.buildSubprobeRunner(taskID, runDir, hooks, base)))
+	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	// The guide names a skill and write-backs stay blocked until the Skill tool loads
 	// it; that requires the per-run flag the Skill wrapper marks.
@@ -538,8 +545,6 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tools, def, cleanup := AugmentTools(ctx, "worker", base)
 	defer cleanup()
 
-	// This intent's dedicated working directory <workDir>/tasks/<taskID>/i<intentID>, created by the engine beforehand.
-	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
 	// Harness steps×context diet: enforce single-page tool outputs with byte-exact
 	// spill-to-disk pointers and collapse consecutive unchanged poll responses.
 	tools = WrapSinglePageOutputBudget(tools, filepath.Join(runDir, ".tool-spill"), DefaultSinglePageToolBytes)
@@ -547,11 +552,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
 	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
+	tierTimeout, tierCompactionWin, poolPref := TierBudget(tier, w.runTimeout, w.compactionWindow())
+	ctx = llmpool.WithPreference(ctx, poolPref)
 	// The task-level deadline (injected through ctx) clamps this run's wall-clock budget
 	// and decides the wrap-up prompt (see taskclock.go). Computed before the prompt is
 	// assembled so the budget block can state the effective number.
 	tc := taskClockFrom(ctx)
-	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, w.runTimeout)
+	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, tierTimeout)
 	// workerSystemForTask (not workerSystem) so the task's test-account identity reaches the
 	// worker prompt: the alias opt-in is a task-level decision the worker cannot otherwise see.
 	sysBody := workerSystemForTask(taskID, w.proxyAddr, w.proxyCACert, w.workDir, runDir)
@@ -564,12 +571,17 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if w.wantConstraints() {
 		sysBody += constraintBlock(ts) // operation constraints (if any) injected into the system prompt; the worker complies strictly while executing
 	}
-	// Intent block → auto-routed offensive skill digest → intent-anchored asset block → startup instruction.
+	// Intent block → auto-routed offensive skill digest → tier contract → intent-anchored asset block → startup instruction.
 	sysBody += renderIntentTask(intent)
 	sysBody += routeWorkerSkillsBlock(intent)
+	sysBody += tierGuidanceBlock(tier)
+	if cpBlock := renderContinuationCheckpointBlock(ts, intent); cpBlock != "" {
+		sysBody += cpBlock
+	}
 	// State the wall-clock budget up front: without it the worker only discovers the
 	// limit when Bash disappears in the wrap-up phase.
 	sysBody += workerBudgetBlock(maxDur)
+	var usableAssets []*db.Asset
 	if as != nil {
 		if ids := intentAssetIDs(intent); len(ids) > 0 {
 			if assets, err := as.GetByIDs(ids); err == nil && len(assets) > 0 {
@@ -586,6 +598,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 					}
 					return allowed, scopeErr
 				})
+				usableAssets = usable
 				if len(usable) > 0 {
 					if b, err := json.Marshal(usable); err == nil {
 						sysBody += "\n\nTarget assets corresponding to this intent's asset_ids:\n" + string(b)
@@ -602,6 +615,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				}
 			}
 		}
+	}
+	var closedHyps []db.Hypothesis
+	if ts != nil && ts.DB() != nil && taskID > 0 {
+		closedHyps, _ = ts.DB().ClosedHypothesesForTask(ctx, taskID)
+	}
+	if recallBlock := BuildWorkerPreLaunchRecallBlock(ctx, taskID, intent, usableAssets, w.huntMemory, w.learningStore, closedHyps); recallBlock != "" {
+		sysBody += recallBlock
 	}
 	sysBody += "\n\nStart executing this intent above: do only it, produce only facts, assets, finding, then stop when done."
 	system, boundary := deferredSystem(sysBody, def)
@@ -649,7 +669,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
 		// full output preserved on disk. Truncation limit uses the SDK default (30000 characters).
 		ToolOutputDir: cmdOutDir(runDir),
-		Compaction:    compactionConfig(workerCompactionWindow(w.compactionWindow())), // cap worker context growth (~64K default) to cut steps×context re-reads
+		Compaction:    compactionConfig(tierCompactionWin), // tier-aware worker compaction window (32K scout / 64K standard / 128K chain_lead)
 		Todos:         actool.NewTodoStore(),                                          // session-level scratch todos (TodoWrite), for planning only, dropped on exit
 		NonStreaming:  w.nonStreaming(),                                               // when this profile picks non-streaming, go through Provider.Complete
 		MaxTokens:     w.maxTokens(),                                                  // 0 = send no limit, the server default decides
@@ -716,9 +736,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// enters the wrap-up phase on the live ctx, so a run whose tool overran the budget
 	// still settles (no external hard-timeout backstop needed). ctx itself carries only
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
-	_, reason, err := captureRunSession(ctx, s, input, emitWrap)
+	roundText, reason, err := captureRunSession(ctx, s, input, emitWrap)
 	if reason == harness.ReasonTimeout || reason == harness.ReasonMaxTurns {
 		harvestStrandedRunDirArtifacts(ts, intent.ID, runDir)
+		harvestFallbackChainCheckpoint(ts, intent.ID, roundText, tsx.Writes())
 	}
 	return reason, tsx.Writes(), err
 }

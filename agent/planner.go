@@ -55,15 +55,26 @@ type Planner struct {
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
 	// session, but the shared store lets it record a serial exploit chain once and
 	// dispatch it step-by-step over rounds instead of front-loading it in parallel.
-	todoMu sync.Mutex
-	todos  map[int64]*actool.TodoStore
+	todoMu      sync.Mutex
+	todos       map[int64]*actool.TodoStore
+	roundCounts map[int64]int
 }
 
 // SetLessonsBlock attaches the code-owned RSI lesson block to the planner system prompt.
 func (p *Planner) SetLessonsBlock(block string) { p.lessonsBlock = block }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
-	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
+	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}, roundCounts: map[int64]int{}}
+}
+
+func (p *Planner) nextRound(expID int64) int {
+	p.todoMu.Lock()
+	defer p.todoMu.Unlock()
+	if p.roundCounts == nil {
+		p.roundCounts = map[int64]int{}
+	}
+	p.roundCounts[expID]++
+	return p.roundCounts[expID]
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
@@ -494,6 +505,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		overview = tsx.graphOverviewData()
 	}
 	situational := renderTriggers(ts, triggers) + renderGraphOverview(overview) + renderPlannerHandoff(handoff)
+	if blindspot := BuildPlannerBlindspotAudit(overview, p.nextRound(expID)); blindspot != "" {
+		situational += blindspot
+	}
 	// Task-level deadline / endgame mode (injected through ctx, see taskclock.go). In the endgame round, the task-timeout
 	// planner wrap-up prompt is concatenated into this round's user input as [this round's operating instruction] (along with situational), so it only makes the final
 	// goal judgment and produces no new intents.

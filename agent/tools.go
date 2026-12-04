@@ -1008,6 +1008,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				"note":  "Top-EV 2-step chain opportunities synthesized from held capabilities, non-critical findings, JS hints, capability gates, and observed routes. Dispatch targeted chaining intents for the highest ev_score pairs.",
 			}
 		}
+		if transfers := SynthesizeTransferOpportunities(heldCaps, vulnNodes, synthRoutes, 8); len(transfers) > 0 {
+			out["transfer_opportunities"] = map[string]any{
+				"total": len(transfers),
+				"items": transfers,
+				"note":  "Confirmed primitives/footholds ready for sibling-host variant transfer or 4-minute authenticated foothold delta-scout re-enumeration. Verify sibling stack match before replaying.",
+			}
+		}
 	}
 	return out
 }
@@ -1503,9 +1510,11 @@ type intentItem struct {
 	Likelihood           float64 `json:"likelihood"`
 	CostUnits            float64 `json:"cost_units"`
 	Grounded             bool    `json:"grounded"`
-	EscalationFindingID  int64   `json:"escalation_finding_id"`
-	EscalationHypothesis string  `json:"escalation_hypothesis"`
-	ExpectedImpact       string  `json:"expected_impact"`
+	EscalationFindingID      int64  `json:"escalation_finding_id"`
+	EscalationHypothesis     string `json:"escalation_hypothesis"`
+	ExpectedImpact           string `json:"expected_impact"`
+	Tier                     string `json:"tier"`
+	ContinuationCheckpointID int64  `json:"continuation_checkpoint_id"`
 	// Hypothesis linkage: a closed hypothesis blocks variants of itself unless both
 	// new_evidence and reopen_reason are supplied, which reopens it. Variants are
 	// matched by shared coordinates (hypotheses.id, canonical route or input), not text.
@@ -1644,6 +1653,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if it.ExpectedImpact != "" {
 		payload["expected_impact"] = it.ExpectedImpact
 	}
+	for k, v := range buildCanonicalIntentPayloadFields(it) {
+		payload[k] = v
+	}
 	if it.Likelihood > 0 {
 		payload["likelihood"] = it.Likelihood
 	}
@@ -1698,6 +1710,8 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"escalation_finding_id": map[string]any{"type": "integer", "description": "escalation intent only: standalone finding id from escalation_candidates"},
 			"escalation_hypothesis": str("escalation intent only: the concrete chain hypothesis to prove"),
 			"expected_impact":       str("escalation intent only: expected impact after the chain, e.g. account takeover / mass data / RCE"),
+			"tier":                  map[string]any{"type": "string", "enum": []string{"scout", "standard", "chain_lead", "alt_vendor"}, "description": "optional execution tier: scout (4m fast read-only host/foothold profiling), standard (default), chain_lead (35m extended context + sub-probe offload for multi-stage chains), alt_vendor (alternate model family for doubtful-negative re-checks)"},
+			"continuation_checkpoint_id": map[string]any{"type": "integer", "description": "optional node id of a prior ChainCheckpoint fact so a continuation worker resumes directly at the next hop"},
 			"hypothesis_id":         idp("optional: the hypotheses.id (from upsert_hypothesis/propose_hypothesis) this direction is a variant of. A direction whose hypothesis is CLOSED (refuted/blocked) is refused unless both new_evidence and reopen_reason are given (which reopens it)."),
 			"route_id":              intp("optional canonical_routes.id this intent exercises; combined with vuln_class it ties the intent to the hypothesis guard and the tested-classes backlog."),
 			"input_id":              intp("optional canonical_inputs.id this intent exercises; same guard/backlog linkage as route_id."),
@@ -2085,6 +2099,15 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		} else if t.notify != nil {
 			t.notify()
 		}
+		if !blocked && recorded != nil && recorded.NodeID > 0 {
+			var trefIDs []string
+			for _, b := range recorded.Traffic.Bindings {
+				if b.SnapshotID != "" {
+					trefIDs = append(trefIDs, b.SnapshotID)
+				}
+			}
+			t.autoRecordCapabilities(recorded.NodeID, a.Summary, a.Evidence, a.VulnClass, "observed", true, input.AssetIDs, trefIDs)
+		}
 		t.writes.Findings++
 		// Keep the first line's node-ID contract for existing reporter triggers.
 		for i := range recorded.Traffic.Bindings {
@@ -2180,6 +2203,7 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 			_ = t.ts.DB().RecordObservation(context.Background(), obs)
 		}
 	}
+	t.autoRecordCapabilities(id, it.Summary, it.Detail, "", it.Confidence, false, anchors, nil)
 	t.writes.Facts++
 	return id, nil
 }

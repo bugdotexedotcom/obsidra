@@ -9,9 +9,9 @@ import (
 
 func TestFilterAuthorizedIntentAssetsFailsClosedOnScopeError(t *testing.T) {
 	assets := []*db.Asset{
-		{ID: 1, Type: "domain", Domain: "in-scope.example.com"},
-		{ID: 2, Type: "domain", Domain: "db-error.example.com"},
-		{ID: 3, Type: "domain", Domain: "out-of-scope.example.com"},
+		{ID: 1, Type: "subdomain", Domain: "in-scope.example.com"},
+		{ID: 2, Type: "subdomain", Domain: "db-error.example.com"},
+		{ID: 3, Type: "subdomain", Domain: "out-of-scope.example.com"},
 	}
 	usable := filterAuthorizedIntentAssets(assets, func(host string) (bool, error) {
 		switch host {

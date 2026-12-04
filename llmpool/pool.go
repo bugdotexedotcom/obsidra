@@ -70,6 +70,79 @@ func (p *Pool) Members() []*Member { return p.members }
 // Head returns the first member of the chain.
 func (p *Pool) Head() *Member { return p.members[0] }
 
+// Preference lets a caller steer failover ordering via context without changing
+// the llm.Provider interface: fast/cheap scouts can prefer flash/mini/haiku
+// models, and doubtful-negative re-checks can prefer an alternate vendor family.
+type Preference string
+
+const (
+	PreferenceDefault   Preference = ""
+	PreferenceFast      Preference = "fast"
+	PreferenceAltVendor Preference = "alt_vendor"
+)
+
+type prefCtxKey struct{}
+
+// WithPreference returns a derived context carrying the pool selection preference.
+func WithPreference(ctx context.Context, pref Preference) context.Context {
+	if pref == PreferenceDefault {
+		return ctx
+	}
+	return context.WithValue(ctx, prefCtxKey{}, pref)
+}
+
+// PreferenceFrom reads the pool selection preference from ctx (default when unset).
+func PreferenceFrom(ctx context.Context) Preference {
+	if ctx == nil {
+		return PreferenceDefault
+	}
+	if p, ok := ctx.Value(prefCtxKey{}).(Preference); ok {
+		return p
+	}
+	return PreferenceDefault
+}
+
+// ModelFamily returns a coarse vendor/family identifier so alt_vendor routing
+// picks a genuinely different model lineage rather than another key on the same family.
+func ModelFamily(model string) string {
+	m := strings.ToLower(strings.TrimSpace(model))
+	switch {
+	case strings.Contains(m, "claude") || strings.Contains(m, "anthropic"):
+		return "claude"
+	case strings.Contains(m, "gpt") || strings.Contains(m, "o1") || strings.Contains(m, "o3") || strings.Contains(m, "o4") || strings.Contains(m, "codex"):
+		return "openai"
+	case strings.Contains(m, "gemini"):
+		return "gemini"
+	case strings.Contains(m, "deepseek"):
+		return "deepseek"
+	case strings.Contains(m, "glm") || strings.Contains(m, "chatglm") || strings.Contains(m, "bigmodel"):
+		return "glm"
+	case strings.Contains(m, "kimi") || strings.Contains(m, "moonshot"):
+		return "kimi"
+	case strings.Contains(m, "qwen"):
+		return "qwen"
+	case strings.Contains(m, "llama"):
+		return "llama"
+	default:
+		if i := strings.IndexAny(m, "-/: "); i > 0 {
+			return m[:i]
+		}
+		return m
+	}
+}
+
+// IsFastModel reports whether a model identifier corresponds to a fast/light tier
+// suitable for bounded scouts and sub-probes.
+func IsFastModel(model string) bool {
+	m := strings.ToLower(strings.TrimSpace(model))
+	for _, kw := range []string{"flash", "mini", "haiku", "lite", "nano", "fast", "small"} {
+		if strings.Contains(m, kw) {
+			return true
+		}
+	}
+	return false
+}
+
 // Stream implements llm.Provider with failover.
 //
 // The one hard rule: a member may only be abandoned BEFORE it has yielded any
@@ -80,7 +153,7 @@ func (p *Pool) Head() *Member { return p.members[0] }
 // credit, 401 bad key, 429, 5xx) all surface during request establishment,
 // before the body is read, so they always land in the safe window.
 func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
-	order := p.order(req)
+	order := p.orderForContext(ctx, req)
 	return func(yield func(llm.StreamEvent, error) bool) {
 		var lastErr error
 		for i, m := range order {
@@ -128,7 +201,7 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 // tried without risk of duplicated output. Mirrors Stream's health-tripping and
 // chain-exhaustion behavior.
 func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-	order := p.order(req)
+	order := p.orderForContext(ctx, req)
 	var lastErr error
 	for i, m := range order {
 		msg, sr, usage, err := m.Prov.Complete(ctx, req)
@@ -181,6 +254,42 @@ func (p *Pool) order(req llm.CompletionRequest) []*Member {
 		return p.members[:1] // last resort: probe the head rather than stall
 	}
 	return rotateGroups(open, p.rr.Add(1)-1)
+}
+
+func (p *Pool) orderForContext(ctx context.Context, req llm.CompletionRequest) []*Member {
+	ordered := p.order(req)
+	if len(ordered) <= 1 {
+		return ordered
+	}
+	pref := PreferenceFrom(ctx)
+	switch pref {
+	case PreferenceFast:
+		var fast, rest []*Member
+		for _, m := range ordered {
+			if IsFastModel(m.Model) {
+				fast = append(fast, m)
+			} else {
+				rest = append(rest, m)
+			}
+		}
+		if len(fast) > 0 {
+			return append(fast, rest...)
+		}
+	case PreferenceAltVendor:
+		headFam := ModelFamily(ordered[0].Model)
+		var other, same []*Member
+		for _, m := range ordered {
+			if ModelFamily(m.Model) != headFam {
+				other = append(other, m)
+			} else {
+				same = append(same, m)
+			}
+		}
+		if len(other) > 0 {
+			return append(other, same...)
+		}
+	}
+	return ordered
 }
 
 // rotateGroups rotates each run of equal-ranked members by n, so profiles sharing

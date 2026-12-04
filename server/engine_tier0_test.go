@@ -22,6 +22,34 @@ func TestSettlementCoverageMarksDoneOnlyAndRespectsInputID(t *testing.T) {
 	}
 }
 
+func TestSelectPreferredTaskProfileHonorsFastAndAltVendorOnTaskChains(t *testing.T) {
+	chain := []int64{10, 11, 12, 13}
+	models := map[int64]string{
+		10: "glm-5.3",
+		11: "glm-5.3-pro",
+		12: "deepseek-flash",
+		13: "claude-sonnet-4-6",
+	}
+	modelOf := func(id int64) string { return models[id] }
+	exhausted := map[int64]bool{}
+
+	if got := selectPreferredTaskProfile(10, chain, exhausted, modelOf, "fast"); got != 12 {
+		t.Fatalf("fast pref on task chain = %d, want 12 (deepseek-flash)", got)
+	}
+	if got := selectPreferredTaskProfile(10, chain, exhausted, modelOf, "alt_vendor"); got != 12 {
+		t.Fatalf("alt_vendor pref on task chain = %d, want 12 (different family from glm)", got)
+	}
+	// When fast/deepseek profile #12 is exhausted, alt_vendor falls forward to #13 (claude).
+	exhausted[12] = true
+	if got := selectPreferredTaskProfile(10, chain, exhausted, modelOf, "alt_vendor"); got != 13 {
+		t.Fatalf("alt_vendor with #12 exhausted = %d, want 13 (claude-sonnet)", got)
+	}
+	// Default preference keeps active profile #10.
+	if got := selectPreferredTaskProfile(10, chain, exhausted, modelOf, ""); got != 10 {
+		t.Fatalf("default pref = %d, want active 10", got)
+	}
+}
+
 func TestWriteToolsIncludesAllRealWorkerPersistenceTools(t *testing.T) {
 	required := []string{
 		"record_fact",

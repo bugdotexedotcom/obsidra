@@ -265,3 +265,53 @@ func TestBrowserActionAuthorizerResolvesActiveTaskLease(t *testing.T) {
 		t.Fatalf("foreign explicit lease = %+v, want another-task denial", foreign)
 	}
 }
+
+func TestBrowserActionAuthorizerLivePGAutoResolvesTaskLease(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config (%v) — skipping", err)
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+
+	key := []byte("live-pg-auto-lease-hmac-key-0077")
+	flow, err := browser.NewApprovalFlow(browserApprovalFlowDeps(d, key))
+	if err != nil {
+		t.Fatalf("NewApprovalFlow: %v", err)
+	}
+	authorize := browserActionAuthorizer(d, flow)
+
+	task, err := d.CreateTask("live-pg-auto-lease", "live pg auto lease", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+
+	// Before opening a lease, even a task-scoped call without lease_id must fail closed.
+	taskCtx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: task.ID, IntentID: 123})
+	if dec := authorize(taskCtx, "browser_evaluate", json.RawMessage(`{"function":"1+1"}`)); dec.Allowed || dec.Outcome != browser.OutcomeDenied {
+		t.Fatalf("task without lease = %+v, want fail-closed denial", dec)
+	}
+
+	lease, err := d.BrowserLeases().Acquire(db.BrowserLease{
+		TaskID: task.ID, Engine: "playwright-mcp",
+		ProfilePath: fmt.Sprintf("/tmp/browser-policy-auto-%d", task.ID),
+		Owner:       "policy-auto", ProxyPolicy: "none", UAPolicy: "default",
+		ArtifactRoot: t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM intercept_pending WHERE tool_name='browser_evaluate' AND task_id=$1`, fmt.Sprintf("%d", task.ID))
+	})
+
+	// With an active lease in Postgres, Playwright MCP args without lease_id must bind automatically.
+	dec := authorize(taskCtx, "browser_evaluate", json.RawMessage(`{"function":"document.domain"}`))
+	if dec.Outcome != browser.OutcomeApprovalRequired || dec.OperationID == "" {
+		t.Fatalf("task with active lease #%d = %+v, want APPROVAL_REQUIRED", lease.ID, dec)
+	}
+}
