@@ -474,6 +474,9 @@ func (g *Guard) gate(ctx context.Context, ev hook.Event) hook.Result {
 	if res, blocked := g.blockProtectedPath(ctx, ev, cmd); blocked {
 		return res
 	}
+	if res, blocked := g.blockPlatformSelfProbe(ev, cmd); blocked {
+		return res
+	}
 	if res, blocked := g.enforceScope(ctx, ev, cmd); blocked {
 		return res
 	}
@@ -504,6 +507,33 @@ func (g *Guard) blockProtectedPath(ctx context.Context, ev hook.Event, cmd strin
 	if hit, blocked := g.pathGuard.Blocked(in.FilePath, workDir); blocked {
 		return g.block(ev.ToolName, systemBlockMessage(
 			"the path resolves to a platform control-plane secret ("+hit+"), not target data"), cmd), true
+	}
+	return hook.Result{}, false
+}
+
+var (
+	platformInternalEndpointRe = regexp.MustCompile(`(?i)\b(?:host\.docker\.internal:8799|(?:127\.0\.0\.1|localhost|obsidra):8787|postgres:5432)\b`)
+	platformProcEnvironRe      = regexp.MustCompile(`(?i)/proc/(?:\d+|\$\([^)]+\)|\$[a-z_][a-z0-9_]*|\*)/environ\b`)
+	rogueADBStartRe            = regexp.MustCompile(`(?i)\b(?:unset\s+ADB_SERVER_SOCKET|adb\s+[^;\n|&]*\bstart-server)\b`)
+)
+
+// blockPlatformSelfProbe prevents workers from wasting turns or leaking control-plane
+// secrets by probing Obsidra's own host device_agent (:8799), backend API (:8787),
+// container /proc/*/environ, or spawning rogue ADB servers.
+func (g *Guard) blockPlatformSelfProbe(ev hook.Event, cmd string) (hook.Result, bool) {
+	if strings.TrimSpace(cmd) == "" {
+		return hook.Result{}, false
+	}
+	switch {
+	case platformInternalEndpointRe.MatchString(cmd):
+		return g.block(ev.ToolName, systemBlockMessage(
+			"probing internal Obsidra control-plane services (host.docker.internal:8799, :8787, postgres:5432) is forbidden; use dedicated platform tools (android_stealth_browse, mobile_ensure_device, mobile_doctor) instead"), cmd), true
+	case platformProcEnvironRe.MatchString(cmd):
+		return g.block(ev.ToolName, systemBlockMessage(
+			"reading /proc/*/environ of container processes is forbidden; stay focused on authorized target assets"), cmd), true
+	case rogueADBStartRe.MatchString(cmd):
+		return g.block(ev.ToolName, systemBlockMessage(
+			"do not unset ADB_SERVER_SOCKET or spawn a local adb start-server; use android_stealth_browse (pass list_regions=true or region=UK/KR/VN/HK) or mobile_ensure_device instead"), cmd), true
 	}
 	return hook.Result{}, false
 }
