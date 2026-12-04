@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"obsidra/db"
+	"obsidra/requestpolicy"
 )
 
 // Target lifecycle state.
@@ -163,7 +164,7 @@ func (e *Engine) probeTargetState(ctx context.Context, t *Task, host string) {
 	if err != nil {
 		return
 	}
-	req.Header.Set("User-Agent", "obsidra-target-state/1")
+	req.Header.Set("User-Agent", requestpolicy.ResolveAssessmentUserAgent(""))
 	transport := &http.Transport{
 		// The instance's certificate (including the capture proxy's MITM CA) is
 		// irrelevant to lifecycle detection.

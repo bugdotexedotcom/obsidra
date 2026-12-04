@@ -285,7 +285,7 @@ printf 'npm      '; curl -s -o "$WORK/npm.json"   -w '%{http_code}\n' "https://r
 printf 'pypi     '; curl -s -o "$WORK/pypi.json"  -w '%{http_code}\n' "https://pypi.org/pypi/$NAME/json"
 printf 'gem      '; curl -s -o "$WORK/gem.json"   -w '%{http_code}\n' "https://rubygems.org/api/v1/gems/$NAME.json"
 printf 'nuget    '; curl -s -o "$WORK/nuget.json" -w '%{http_code}\n' "https://api.nuget.org/v3-flatcontainer/$NAME/index.json"
-printf 'cargo    '; curl -s -A 'obsidra-skill/1.0' -o "$WORK/cargo.json" -w '%{http_code}\n' "https://crates.io/api/v1/crates/$NAME"
+printf 'cargo    '; curl -s -A "$UA" -o "$WORK/cargo.json" -w '%{http_code}\n' "https://crates.io/api/v1/crates/$NAME"
 printf 'composer '; curl -s -o "$WORK/comp.json"  -w '%{http_code}\n' "https://repo.packagist.org/p2/$NAME.json"
 # maven needs the coordinate, not the bare name; numFound 0 means unclaimed
 GROUP=com.example
@@ -318,7 +318,7 @@ a claim signal, and treating it as one wastes a publish attempt:
 ```bash
 # in-image: curl; repeat with a user agent and a longer timeout before believing a 403/000
 for i in 1 2 3; do
-  code=$(curl -s -A 'obsidra-skill/1.0' -m 20 -o /dev/null -w '%{http_code}' "https://crates.io/api/v1/crates/$NAME")
+  code=$(curl -s -A "$UA" -m 20 -o /dev/null -w '%{http_code}' "https://crates.io/api/v1/crates/$NAME")
   printf 'attempt %s -> %s\n' "$i" "$code"
 done
 ```

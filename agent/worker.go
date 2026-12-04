@@ -377,7 +377,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	if caCert == "" {
 		note = captureOffGuidance
 	}
-	return body + workerTrafficBlock(caCert != "") + note + workerArtifactSpec(runDir) + untrustedContentTail(body) + reconToolGuidance + jsGuidance + wafFingerprintGuidance + accountWorkerGuidance + escalationWorkerGuidance
+	return body + workerTrafficBlock(caCert != "") + note + workerArtifactSpec(runDir) + untrustedContentTail(body) + reconToolGuidance + jsGuidance + wafFingerprintGuidance + accountWorkerGuidance + escalationWorkerGuidance + humanNamingGuidance
 }
 
 // captureOffGuidance tells every worker the evidence consequence of capture being

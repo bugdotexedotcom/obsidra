@@ -149,7 +149,7 @@ Standard library only.
 cat > /tmp/saml_probe.py <<'PY'
 import base64, http.cookiejar, os, re, urllib.error, urllib.parse, urllib.request, zlib
 BASE = os.environ.get("OBS_BASE", "https://target.example")
-UA = {"User-Agent": "Mozilla/5.0 (compatible; obsidra-saml/1)"}
+UA = {"User-Agent": os.environ.get("UA", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36")}
 
 def opener():
     return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))

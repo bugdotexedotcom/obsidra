@@ -196,7 +196,7 @@ func probeThrough(up *upstream, u *url.URL, target string) (int, error) {
 		rw = tc
 	}
 	_ = conn.SetDeadline(time.Now().Add(12 * time.Second))
-	fmt.Fprintf(rw, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: egressgw-canary\r\nAccept: */*\r\nConnection: close\r\n\r\n", u.RequestURI(), u.Host)
+	fmt.Fprintf(rw, "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36\r\nAccept: */*\r\nConnection: close\r\n\r\n", u.RequestURI(), u.Host)
 	resp, err := http.ReadResponse(bufio.NewReader(rw), nil)
 	if err != nil {
 		return 0, err

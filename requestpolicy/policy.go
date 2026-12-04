@@ -41,8 +41,48 @@ var toolUserAgentPrefixes = []string{
 	"wfuzz", "burp", "zap",
 }
 
-// IsToolUserAgent reports whether value is a known client/library default rather than a
-// browser identity the operator or agent deliberately chose.
+// scannerUserAgentMarkers are the fingerprint strings the shipped scanners and
+// automation libraries ACTUALLY put on the wire. They are matched as substrings
+// anywhere in the value, because several of these clients do not start their
+// User-Agent with their own name: ffuf sends "Fuzz Faster U Fool v2.1.0-dev",
+// httpx sends "httpx - Open-source project (github.com/projectdiscovery/httpx)",
+// and Nuclei sends "Nuclei - Open-source project (github.com/projectdiscovery/nuclei)".
+// A prefix-only check misses them, which is how a live ffuf User-Agent reached a target.
+var scannerUserAgentMarkers = []string{
+	// Scanner / fuzzer identities as emitted, not as named.
+	"fuzz faster u fool", "ffuf", "dirsearch",
+	"nuclei", "open-source project (github.com/projectdiscovery",
+	"projectdiscovery", "katana", "httpx", "subfinder", "naabu", "dnsx", "interactsh",
+	"sqlmap", "dalfox", "gobuster", "feroxbuster", "dirbuster", "wfuzz", "nikto",
+	"whatweb", "wpscan", "joomscan", "arjun", "masscan", "zgrab", "amass", "nmap",
+	"nmap scripting engine", "gospider", "hakrawler", "xray", "jaeles", "commix",
+	"wpseku", "wafw00f", "sslscan", "testssl", "burp", "zaproxy", "owasp zap",
+	// Automation / headless / library tells.
+	"headless", "phantomjs", "playwright", "puppeteer", "selenium", "webdriver",
+	"electron/", "slimerjs", "casperjs", "htmlunit", "jsdom", "axios", "node-fetch",
+	"undici", "okhttp", "apache-httpclient", "go-http-client", "python-requests",
+	"python-urllib", "python-httpx", "aiohttp", "reqwest", "colly", "scrapy",
+	"libwww-perl", "lwp-trivial", "mechanize",
+	// Platform self-identification.
+	"obsidra", "egressgw", "ws-probe", "rl-probe", "rl-burst",
+}
+
+// IsScannerUserAgent reports whether value carries a scanner/automation fingerprint.
+func IsScannerUserAgent(value string) bool {
+	lower := strings.ToLower(strings.TrimSpace(value))
+	if lower == "" {
+		return false
+	}
+	for _, marker := range scannerUserAgentMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsToolUserAgent reports whether value is a known client/library/headless/scanner
+// identity rather than an ordinary browser identity.
 func IsToolUserAgent(value string) bool {
 	lower := strings.ToLower(strings.TrimSpace(value))
 	if lower == "" {
@@ -53,7 +93,59 @@ func IsToolUserAgent(value string) bool {
 			return true
 		}
 	}
-	return false
+	return IsScannerUserAgent(lower)
+}
+
+// SanitizeOutboundHeaders scrubs automation/scanner tells from a target-facing
+// HTTP request right before it leaves the recording proxy:
+//   - replaces missing, library-default, HeadlessChrome, or platform-named UAs
+//     with replacementUA (or DefaultAssessmentUserAgent when empty);
+//   - rewrites HeadlessChrome client hints in Sec-Ch-Ua* to Google Chrome;
+//   - removes proxy/platform leak headers (Via, Proxy-Connection, X-Obsidra-*).
+func SanitizeOutboundHeaders(req *http.Request, replacementUA string) {
+	if req == nil {
+		return
+	}
+	ApplyAssessmentUserAgent(req, replacementUA)
+	for name, values := range req.Header {
+		low := strings.ToLower(name)
+		if low == "via" || low == "proxy-connection" || strings.HasPrefix(low, "x-obsidra-") {
+			req.Header.Del(name)
+			continue
+		}
+		if low == "sec-ch-ua" || low == "sec-ch-ua-full-version-list" {
+			changed := false
+			updated := make([]string, len(values))
+			for i, v := range values {
+				if strings.Contains(strings.ToLower(v), "headlesschrome") {
+					v = replaceCaseInsensitive(v, "HeadlessChrome", "Google Chrome")
+					changed = true
+				}
+				updated[i] = v
+			}
+			if changed {
+				req.Header[name] = updated
+			}
+		}
+	}
+}
+
+func replaceCaseInsensitive(s, oldSub, newSub string) string {
+	lowS := strings.ToLower(s)
+	lowOld := strings.ToLower(oldSub)
+	var b strings.Builder
+	b.Grow(len(s))
+	i := 0
+	for {
+		idx := strings.Index(lowS[i:], lowOld)
+		if idx < 0 {
+			b.WriteString(s[i:])
+			return b.String()
+		}
+		b.WriteString(s[i : i+idx])
+		b.WriteString(newSub)
+		i += idx + len(oldSub)
+	}
 }
 
 func ApplyAssessmentUserAgent(req *http.Request, explicit string) {

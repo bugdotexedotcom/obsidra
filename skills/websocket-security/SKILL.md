@@ -107,7 +107,7 @@ COOKIE = sys.argv[4] if len(sys.argv) > 4 else ""
 key = base64.b64encode(os.urandom(16)).decode()
 lines = ["GET %s HTTP/1.1" % PATH, "Host: %s" % HOST, "Upgrade: websocket",
          "Connection: Upgrade", "Sec-WebSocket-Version: 13",
-         "Sec-WebSocket-Key: %s" % key, "User-Agent: ws-probe"]
+         "Sec-WebSocket-Key: %s" % key, "User-Agent: %s" % os.environ.get("UA", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36")]
 if ORIGIN != "none":
     lines.append("Origin: %s" % ORIGIN)
 if COOKIE:

@@ -140,7 +140,7 @@ RUN chmod +x /usr/local/bin/curl /usr/local/bin/wget \
     && SITE_PACKAGES="$(python3 -c 'import site; print(site.getsitepackages()[0])')" \
     && cp /tmp/ua-sitecustomize.py "$SITE_PACKAGES/sitecustomize.py" \
     && rm -f /tmp/ua-sitecustomize.py \
-    && printf '\n# Assessment traffic defaults to a common browser identity (docker/ua/curl).\nuser_agent = Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36\n' >> /etc/wgetrc
+    && printf '\n# Assessment traffic defaults to a common browser identity (docker/ua/curl).\nuser_agent = Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36\n' >> /etc/wgetrc
 
 WORKDIR /app
 # Prebuilt binary for the matching architecture (dist/amd64/obsidra or dist/arm64/obsidra)

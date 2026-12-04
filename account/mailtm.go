@@ -143,7 +143,7 @@ func (m *mailTM) CreateInbox(ctx context.Context, account Account) (Account, err
 	}
 	address := account.Email
 	if address == "" {
-		address = randomToken("abcdefghijklmnopqrstuvwxyz0123456789", 12) + "@" + domain
+		address = GenerateHumanEmailLocal() + "@" + domain
 	}
 	password := account.Password
 	if password == "" {

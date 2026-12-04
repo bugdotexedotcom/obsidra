@@ -14,6 +14,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"obsidra/requestpolicy"
 )
 
 const (
@@ -382,7 +384,7 @@ func (s *Server) downloadProvisionalAPK(ctx context.Context, url, taskID string)
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("User-Agent", "ObsidraDeviceProvisioner/1.0")
+	req.Header.Set("User-Agent", requestpolicy.ResolveAssessmentUserAgent(""))
 	resp, err := (&http.Client{Timeout: 3 * time.Minute}).Do(req)
 	if err != nil {
 		return "", err

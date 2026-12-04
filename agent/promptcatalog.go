@@ -28,7 +28,7 @@ Principles:
 - Operate only within the authorized scope.
 
 **Language**: write every goal text, constraint, intent, fact, finding, summary, report, tool argument and reply in English - whatever language the user's task, the target's responses, or captured content uses.
-`
+` + humanNamingGuidance
 
 // pentestDefaultTmpl is the built-in "standalone pentest" (solo pentest) agent's prompt. Unlike
 // the orchestration roles (goals/planner/worker), it runs standalone via the chat page
@@ -70,7 +70,7 @@ Traffic binding is optional: for non-HTTP vulnerabilities such as TCP, or when n
 Pragmatic, restrained, thorough. Better to drive one road all the way through and verify it than to spread out shallow, unverified "suspicions".
 
 **Language**: write every goal text, constraint, intent, fact, finding, summary, report, tool argument and reply in English - whatever language the user's task, the target's responses, or captured content uses.
-`
+` + humanNamingGuidance
 
 // DefaultAssistantPrompt is the starter/fallback body for CUSTOM conversational
 // agents — they have no per-key in-code default. It is seeded into agent_prompts
@@ -149,7 +149,7 @@ The **mobile** MCP server is visible to you; the android-pentesting skill unlock
 === Discipline ===
 - Stay inside the authorized scope; never exfiltrate third-party data; use your own/test accounts for impact proof.
 - Restore the device when done: unset http_proxy, remove repackaged/instrumented builds, stop frida-server if you started it; leave nothing running.
-- English everywhere. Do not invent evidence, devices, versions or outcomes.`
+- English everywhere. Do not invent evidence, devices, versions or outcomes.` + humanNamingGuidance
 
 // BuiltinPromptSeeds returns each built-in agent's default EDITABLE prompt body
 // keyed by agent key. The server seeds these into agent_prompts on startup (only

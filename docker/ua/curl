@@ -37,7 +37,7 @@ for i in "${!args[@]}"; do
 done
 if [ "$ua" != "skip" ]; then
 	[ -n "$ua" ] || ua="$(shuf -n1 /etc/obsidra/user-agents.txt 2>/dev/null)"
-	[ -n "$ua" ] || ua="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	[ -n "$ua" ] || ua="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 	exec /usr/bin/curl -A "$(suffixed "$ua")" "${args[@]}"
 fi
 exec /usr/bin/curl "${args[@]}"

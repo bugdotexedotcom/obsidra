@@ -207,9 +207,10 @@ type Traffic struct {
 	// hostPolicies enforces per-program/per-host mandatory headers (e.g. X-HackerOne,
 	// custom User-Agent) and per-host RPS rate limits parsed from task_constraints /
 	// program policies. Keyed by lower-case domain suffix (exact or *.domain).
-	hostPolicyMu sync.RWMutex
-	hostPolicies map[string]HostTrafficPolicy
-	wafBreaker   *WAFBreaker
+	hostPolicyMu  sync.RWMutex
+	hostPolicies  map[string]HostTrafficPolicy
+	wafBreaker    *WAFBreaker
+	wafRotateHost sync.Map
 }
 
 // HostTrafficPolicy holds deterministic wire-level policy rules for a target host or
@@ -945,8 +946,15 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 		s.t.waitHost(host)
 	}
 	req := &http.Request{Header: f.Request.Header}
-	requestpolicy.ApplyAssessmentUserAgent(req, "")
+	// Strip automation/scanner tells (HeadlessChrome, obsidra-*, curl/, Via, Proxy-Connection, X-Obsidra-*)
+	// and align Sec-Ch-Ua client hints before leaving the recording proxy.
+	requestpolicy.SanitizeOutboundHeaders(req, "")
 	if host != "" {
+		// If this host just tripped a WAF 403/429, break keep-alive so the upstream
+		// rotating egress gateway (:18080) dials a fresh exit IP instead of pinning.
+		if _, rotate := s.t.wafRotateHost.LoadAndDelete(strings.ToLower(host)); rotate {
+			req.Header.Set("Connection", "close")
+		}
 		s.t.applyHostPolicyHeaders(host, req)
 	}
 	f.Request.Header = req.Header
@@ -961,10 +969,16 @@ func (s *sink) Response(f *mproxy.Flow) {
 		if s.t.wafBreaker != nil {
 			if delay := s.t.wafBreaker.ObserveResponse(host, f.Response.StatusCode, f.Response.Header); delay > 0 {
 				log.Printf("[waf-breaker] %s HTTP %d -> adaptive cooldown %s", host, f.Response.StatusCode, delay.Round(time.Millisecond))
+				if host != "" {
+					s.t.wafRotateHost.Store(strings.ToLower(host), struct{}{})
+				}
 			}
 		}
 		if f.Response.StatusCode == 403 || f.Response.StatusCode == 429 {
 			s.t.penalizeHost(host)
+			if host != "" {
+				s.t.wafRotateHost.Store(strings.ToLower(host), struct{}{})
+			}
 		}
 	}
 	s.t.record(f)
