@@ -194,3 +194,21 @@ control              env | grep -c '^\(ANTHROPIC_API_KEY\|OPENAI_API_KEY\|OBSIDR
 Race-clean (`go test -race ./agent/ ./requestpolicy/`), `go build`/`go vet` clean,
 37/37 root + 16/16 SDK + 19/19 python, skill create 201, custom-tool script runs
 (`output=1`, dirs before=after), receipt executor red/green as above.
+
+## Identity layer defects found in the same re-analysis
+
+- **`sitecustomize.py` crashed a legitimate call form.** The urllib hook assumed headers
+  always arrive as a keyword, so `urllib.request.Request(url, data, {"X": "1"})` died
+  with `TypeError: got multiple values for argument 'headers'` — every agent script
+  using that form broke. Fixed to handle the positional form; verified both forms
+  (positional preserved, auto-UA still applied, explicit UA still wins).
+- **`HardenDataDirLayout` leaves `data/tasks` at 0755**, so a sandboxed agent can list
+  every engagement ID (`ls /app/data/tasks` → 27). Information disclosure only; the
+  task contents stay 0700 and uid-owned. Not changed here: 0711 would hide the listing
+  but needs a check that nothing enumerates that root.
+- **`wafRotateHost` sets `Connection: close` on the request**, which is a
+  connection-specific header that HTTP/2 forbids. Rotation was observed working over
+  h1; the h2 path is untested and could be reset instead of rotated.
+- **The bind→named-volume switch has no migration or backup tooling.** The 35 GB host
+  copy of `./data` is now orphaned, and `docker compose down -v` would destroy the only
+  live copy. Needs a dump/restore script before anyone treats this as deployed.

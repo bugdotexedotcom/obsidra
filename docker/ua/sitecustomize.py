@@ -52,9 +52,14 @@ def _install_urllib():
     original = urllib.request.Request.__init__
 
     def __init__(self, *args, **kwargs):
-        headers = dict(kwargs.get("headers") or {})
-        headers = _ensure_ua(headers)
-        kwargs["headers"] = headers
+        # Request(url, data=None, headers={}, ...) - headers may arrive positionally,
+        # and passing the keyword too raises "multiple values for argument 'headers'"
+        # (it did: every agent script using that form died with TypeError).
+        if len(args) >= 3 and "headers" not in kwargs:
+            args = list(args)
+            args[2] = _ensure_ua(dict(args[2] or {}))
+        else:
+            kwargs["headers"] = _ensure_ua(dict(kwargs.get("headers") or {}))
         original(self, *args, **kwargs)
 
     urllib.request.Request.__init__ = __init__
