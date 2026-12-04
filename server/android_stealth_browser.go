@@ -349,8 +349,10 @@ func runADBOnSerial(ctx context.Context, serial string, args ...string) (string,
 
 func waitForAndroidChromeDevToolsSocket(ctx context.Context, serial string) (string, error) {
 	// Launch real Android Chrome so `@chrome_devtools_remote` is listening.
+	// Use grep -m1 on-device so we transfer ~90 bytes instead of 200KB+ of /proc/net/unix
+	// across remote SSH->ADB tunnels on every poll.
 	findChromeDevToolsSocket := func() string {
-		out, err := runADBOnSerial(ctx, serial, "shell", "cat", "/proc/net/unix")
+		out, err := runADBOnSerial(ctx, serial, "shell", "grep -m1 chrome_devtools_remote /proc/net/unix 2>/dev/null || true")
 		if err != nil {
 			return ""
 		}
@@ -380,12 +382,12 @@ func waitForAndroidChromeDevToolsSocket(ctx context.Context, serial string) (str
 	_, _ = runADBOnSerial(ctx, serial, "shell", "am set-debug-app --persistent com.android.chrome")
 	_, _ = runADBOnSerial(ctx, serial, "shell", "am start -n com.android.chrome/com.google.android.apps.chrome.Main -d about:blank")
 
-	// Poll up to 25s; if Chrome is stuck on its First-Run Experience (FirstRunActivity:
+	// Poll up to 45s; if Chrome is stuck on its First-Run Experience (FirstRunActivity:
 	// "Stay signed out" / "Use without an account" -> "No thanks" / "Accept & continue"),
 	// automatically dismiss FRE via uiautomator + input tap so every fresh cloud pad
 	// exposes @chrome_devtools_remote permanently on first use.
 	freAttempts := 0
-	deadline := time.Now().Add(25 * time.Second)
+	deadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(deadline) {
 		if sock := findChromeDevToolsSocket(); sock != "" {
 			return sock, nil
@@ -407,7 +409,7 @@ func waitForAndroidChromeDevToolsSocket(ctx context.Context, serial string) (str
 		case <-time.After(1 * time.Second):
 		}
 	}
-	return "", errors.New("Android Chrome did not expose @chrome_devtools_remote within 25s (ensure Chrome is installed and unlocked)")
+	return "", errors.New("Android Chrome did not expose @chrome_devtools_remote within 45s (ensure Chrome is installed and unlocked)")
 }
 
 type uiDumpNode struct {
