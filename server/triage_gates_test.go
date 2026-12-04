@@ -1,6 +1,8 @@
 package server
 
 import (
+	"context"
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -152,4 +154,116 @@ func TestBuildNeedsEvidenceHintRoutesCandidatePrerequisiteFirst(t *testing.T) {
 			t.Errorf("needs_evidence hint missing %q:\n%s", want, hint)
 		}
 	}
+}
+
+func TestEvaluateSubmissionReadinessCalibratedFromRealFindings(t *testing.T) {
+	// 1. account-lockout-dos auto-classified as pure_dos_rejected even without PureDoS=true.
+	lockout := EvaluateSubmissionReadiness(SubmissionReadinessInput{
+		VulnClass: "account-lockout-dos",
+		Severity:  "medium",
+		Report:    "Five invalid attempts lock out any target account permanently.",
+	})
+	if lockout.Verdict != ReadinessNo || lockout.FloorReason != "pure_dos_rejected" {
+		t.Fatalf("account-lockout-dos = %+v, want NO / pure_dos_rejected", lockout)
+	}
+
+	// 2. insufficient-anti-automation without compromise/redeemable value -> NOT_YET warning/blocker.
+	rlMiss := EvaluateSubmissionReadiness(SubmissionReadinessInput{
+		VulnClass: "insufficient-anti-automation",
+		Severity:  "medium",
+		Report:    "Endpoint /api/login does not throttle requests after 100 attempts.",
+	})
+	if rlMiss.Verdict != ReadinessNotYet || rlMiss.FloorReason != "rate_limit_hardening_miss" {
+		t.Fatalf("rate-limit hardening miss = %+v, want NOT_YET / rate_limit_hardening_miss", rlMiss)
+	}
+
+	// 3. insufficient-anti-automation WITH proven voucher/OTP compromise -> YES.
+	rlWin := EvaluateSubmissionReadiness(SubmissionReadinessInput{
+		VulnClass: "insufficient-anti-automation",
+		Severity:  "high",
+		Report:    "Unthrottled guessing on /api/vouchers/redeem enumerated valid 6-digit gift card vouchers with redeemable balance.",
+	})
+	if rlWin.Verdict != ReadinessYes {
+		t.Fatalf("redeemable voucher rate-limit finding = %+v, want YES", rlWin)
+	}
+
+	// 4. UUID-bearing IDOR without prerequisite_ledger emits Owned-test-account trap warning.
+	uuidIDOR := EvaluateSubmissionReadiness(SubmissionReadinessInput{
+		VulnClass: "idor",
+		Severity:  "high",
+		Report:    "Account A fetched /api/orders/550e8400-e29b-41d4-a716-446655440000 belonging to Account B.",
+	})
+	if len(uuidIDOR.Warnings) == 0 || !strings.Contains(strings.Join(uuidIDOR.Warnings, " "), "UUID") {
+		t.Fatalf("UUID IDOR without prerequisite_ledger must warn about Owned-test-account trap: %+v", uuidIDOR)
+	}
+}
+
+func TestSetFindingTriageAndReadinessToolEndToEndLivePG(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	ctx := context.Background()
+
+	// Prepare verified report on finding f.
+	if _, err := s.m.pg.SetFindingReportByNodeID(f.NodeID, "# Confirmed Report\n\nReproducible cross-tenant read."); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.SetFindingVerification(f.FindingID, db.VerificationVerified, 3, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Live toolSetFindingTriage rejects accepted when prerequisite_ledger has not_reachable.
+	badPrereq := workflowCall(t, ctx, s.toolSetFindingTriage(), map[string]any{
+		"finding_id": f.FindingID, "status": "accepted", "reason": "trying to accept",
+		"prerequisite_ledger": []map[string]any{
+			{"prerequisite": "victim UUIDv4", "status": "not_reachable"},
+		},
+	}, true)
+	if !strings.Contains(badPrereq, "not_reachable") {
+		t.Fatalf("expected not_reachable rejection, got: %s", badPrereq)
+	}
+
+	// 2. Live toolSetFindingTriage rejects low-severity finding WITHOUT escalation_hypothesis.
+	if _, err := s.m.pg.Exec(`UPDATE findings SET severity='low', vulnclass='info-disclosure' WHERE id=$1`, f.FindingID); err != nil {
+		t.Fatal(err)
+	}
+	lowReject := workflowCall(t, ctx, s.toolSetFindingTriage(), map[string]any{
+		"finding_id": f.FindingID, "status": "accepted", "reason": "standalone low",
+	}, true)
+	if !strings.Contains(lowReject, "below_medium_submission_floor") {
+		t.Fatalf("expected below_medium_submission_floor rejection, got: %s", lowReject)
+	}
+
+	// 3. Live toolSetFindingTriage rejects account-lockout-dos as pure_dos_rejected.
+	if _, err := s.m.pg.Exec(`UPDATE findings SET severity='medium', vulnclass='account-lockout-dos' WHERE id=$1`, f.FindingID); err != nil {
+		t.Fatal(err)
+	}
+	dosReject := workflowCall(t, ctx, s.toolSetFindingTriage(), map[string]any{
+		"finding_id": f.FindingID, "status": "accepted", "reason": "locks user out",
+	}, true)
+	if !strings.Contains(dosReject, "pure_dos_rejected") {
+		t.Fatalf("expected pure_dos_rejected refusal, got: %s", dosReject)
+	}
+
+	// 4. Live toolCheckSubmissionReadiness returns structured JSON verdict from Postgres.
+	rawReadiness := workflowCall(t, ctx, s.toolCheckSubmissionReadiness(), map[string]any{
+		"finding_id": f.FindingID,
+	}, false)
+	var parsed SubmissionReadinessResult
+	if err := json.Unmarshal([]byte(rawReadiness), &parsed); err != nil {
+		t.Fatalf("check_submission_readiness JSON parse: %v (%s)", err, rawReadiness)
+	}
+	if parsed.Verdict != ReadinessNo || parsed.FloorReason != "pure_dos_rejected" {
+		t.Fatalf("live check_submission_readiness = %+v, want NO / pure_dos_rejected", parsed)
+	}
+
+	// 5. High IDOR passes both readiness check and set_finding_triage(accepted).
+	if _, err := s.m.pg.Exec(`UPDATE findings SET severity='high', vulnclass='idor' WHERE id=$1`, f.FindingID); err != nil {
+		t.Fatal(err)
+	}
+	workflowCall(t, ctx, s.toolSetFindingTriage(), map[string]any{
+		"finding_id": f.FindingID, "status": "accepted", "reason": "verified cross-tenant read",
+		"business_intent": "security_bug",
+		"prerequisite_ledger": []map[string]any{
+			{"prerequisite": "sequential order_id", "acquisition_step": "enumerable integer", "status": "reachable"},
+		},
+	}, false)
 }

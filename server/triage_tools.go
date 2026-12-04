@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
 
 	actool "obsidra-sdk/tool"
@@ -73,6 +75,9 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			"unique_material_facts": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "required when material_contribution=strengthens_canonical: exact proven improvements to fold into the canonical report"},
 			"prerequisite_ledger":   map[string]any{"type": "array", "description": "optional attacker prerequisite reachability ledger (status: reachable|not_reachable|blocked); any not_reachable/blocked row blocks accepted", "items": map[string]any{"type": "object"}},
 			"business_intent":       map[string]any{"type": "string", "enum": []string{"security_bug", "intended_but_overexposed", "intended_behavior", "unclear"}, "description": "optional business-intent verdict after checking docs/UI; intended_behavior or unclear blocks accepted"},
+			"pure_dos":              map[string]any{"type": "boolean", "description": "set true when highest proven impact is only availability/lockout/flooding (blocks accepted under pure DoS submission floor)"},
+			"self_only_state":       map[string]any{"type": "boolean", "description": "set true when impact only modifies attacker's own state with no proven downstream trust consumer (blocks accepted)"},
+			"session_swap":          map[string]any{"type": "boolean", "description": "set true for login CSRF / attacker-account session swap without proven High+ victim impact"},
 			"escalation_hypothesis": strParam("accepted only: one concrete higher-impact chain hypothesis for the planner; required for critical findings to be escalation candidates"),
 		}, "finding_id", "status", "reason"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -86,6 +91,9 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 				UniqueMaterialFacts  []string                `json:"unique_material_facts"`
 				PrerequisiteLedger   []PrerequisiteLedgerRow `json:"prerequisite_ledger"`
 				BusinessIntent       string                  `json:"business_intent"`
+				PureDoS              bool                    `json:"pure_dos"`
+				SelfOnlyState        bool                    `json:"self_only_state"`
+				SessionSwap          bool                    `json:"session_swap"`
 				EscalationHypothesis string                  `json:"escalation_hypothesis"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
@@ -100,6 +108,7 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 				return actool.Errorf("reason is required"), nil
 			}
 			var status string
+			var readinessWarnings []string
 			switch a.Status {
 			case "accepted":
 				if err := validateAcceptPreconditions(a.PrerequisiteLedger, a.BusinessIntent); err != nil {
@@ -108,6 +117,22 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 				if strings.TrimSpace(f.Report) == "" {
 					return actool.Errorf("accepted requires a non-empty report; call update_finding_report first"), nil
 				}
+				readiness := EvaluateSubmissionReadiness(SubmissionReadinessInput{
+					VulnClass:               f.VulnClass,
+					Severity:                f.Severity,
+					Report:                  f.Report,
+					BusinessIntent:          a.BusinessIntent,
+					Prerequisites:           a.PrerequisiteLedger,
+					PureDoS:                 a.PureDoS,
+					SessionSwap:             a.SessionSwap,
+					SelfOnlyState:           a.SelfOnlyState,
+					HasEscalationHypothesis: strings.TrimSpace(a.EscalationHypothesis) != "",
+				})
+				if readiness.Verdict == ReadinessNo || readiness.Verdict == ReadinessCannotDecideSafely {
+					return actool.Errorf(fmt.Sprintf("accepted refused by submission readiness gate (%s / %s): %s",
+						readiness.Verdict, readiness.FloorReason, strings.Join(readiness.Blockers, "; "))), nil
+				}
+				readinessWarnings = readiness.Warnings
 				vs, poe, note, err := s.m.pg.FindingVerification(f.ID)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
@@ -189,8 +214,82 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 					escalation = "; escalation=candidate"
 				}
 			}
-			return actool.Text(fmt.Sprintf("finding %d triage=%s (db status %s%s)", f.ID, a.Status, status, escalation)), nil
+			warnSuffix := ""
+			if len(readinessWarnings) > 0 {
+				warnSuffix = " | readiness warnings: " + strings.Join(readinessWarnings, "; ")
+			}
+			return actool.Text(fmt.Sprintf("finding %d triage=%s (db status %s%s)%s", f.ID, a.Status, status, escalation, warnSuffix)), nil
 		})
+}
+
+// evaluateFindingReadinessByID loads a persisted finding from PostgreSQL and
+// runs the deterministic submission-readiness gate against its live state.
+func (s *Server) evaluateFindingReadinessByID(findingID int64) (SubmissionReadinessResult, error) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return SubmissionReadinessResult{}, fmt.Errorf("database unavailable")
+	}
+	f, err := s.m.pg.GetFinding(findingID)
+	if err != nil || f == nil {
+		return SubmissionReadinessResult{}, fmt.Errorf("finding #%d not found", findingID)
+	}
+	hasEsc := false
+	if esc, err := s.m.pg.GetFindingEscalation(f.ID); err == nil && esc != nil &&
+		(esc.Status == db.EscalationCandidateStatus || esc.Status == db.EscalationRunning) {
+		hasEsc = true
+	}
+	res := EvaluateSubmissionReadiness(SubmissionReadinessInput{
+		VulnClass:               f.VulnClass,
+		Severity:                f.Severity,
+		Report:                  f.Report,
+		HasEscalationHypothesis: hasEsc,
+	})
+	vs, poe, _, verr := s.m.pg.FindingVerification(f.ID)
+	if verr == nil && vs != db.VerificationVerified {
+		if res.Verdict == ReadinessYes {
+			res.Verdict = ReadinessNotYet
+		}
+		res.Blockers = append(res.Blockers, fmt.Sprintf("finding verification_status=%q (poe=%d); POE L3+ verified proof required before submission", vs, poe))
+	}
+	return res, nil
+}
+
+// toolCheckSubmissionReadiness exposes the deterministic should-i-submit audit
+// directly to the triager as a read-only pre-submit check.
+func (s *Server) toolCheckSubmissionReadiness() actool.CoreTool {
+	return roTool("check_submission_readiness",
+		"Run deterministic pre-submit readiness and researcher-floor checks (YES | NO | NOT_YET | CANNOT_DECIDE_SAFELY) on a finding before accepting or submitting: pure DoS, SSRF High/Critical floor, rate-limit hardening miss, low/info floor, UUID Owned-test-account trap warning, verification status, and 1,500-word report cap.",
+		objSchema(map[string]any{
+			"finding_id": map[string]any{"type": "integer", "description": "standalone finding record id"},
+		}, "finding_id"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				FindingID int64 `json:"finding_id"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil || a.FindingID <= 0 {
+				return actool.Errorf("finding_id is required"), nil
+			}
+			res, err := s.evaluateFindingReadinessByID(a.FindingID)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			return jsonResult(res)
+		})
+}
+
+// findingReadiness serves GET /api/findings/{id}/readiness so operators and the
+// UI can inspect the deterministic pre-submit verdict before submitting to H1/Bugcrowd.
+func (s *Server) findingReadiness(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid finding id")
+		return
+	}
+	res, err := s.evaluateFindingReadinessByID(id)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 // buildNeedsEvidenceHint renders a concise, actionable planner/worker handoff

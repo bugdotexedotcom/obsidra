@@ -2,10 +2,24 @@ package server
 
 import (
 	"fmt"
+	"regexp"
 	"strings"
 
 	"obsidra/db"
 )
+
+var (
+	uuidPatternRe             = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	rateLimitOutcomeProofRe   = regexp.MustCompile(`(?i)\b(voucher|coupon|gift.?card|promo.?code|redeemable|valid code|account compromised|account takeover|otp guessed|code guessed|valid credential|bypassed 2fa|bypassed mfa|hijacked)\b`)
+)
+
+func isPureDoSClass(vc string) bool {
+	switch strings.ToLower(strings.TrimSpace(vc)) {
+	case "denial-of-service", "dos", "account-lockout-dos", "resource-exhaustion", "resource-exhaustion-dos":
+		return true
+	}
+	return false
+}
 
 // PrerequisiteLedgerRow records one attacker prerequisite required to reproduce a
 // finding end-to-end (victim identifier, token, role, state, or interaction).
@@ -82,14 +96,15 @@ const (
 const MaxTriagerReportWords = 1500
 
 type SubmissionReadinessInput struct {
-	VulnClass      string                  `json:"vuln_class"`
-	Severity       string                  `json:"severity"`
-	Report         string                  `json:"report"`
-	BusinessIntent string                  `json:"business_intent,omitempty"`
-	Prerequisites  []PrerequisiteLedgerRow `json:"prerequisites,omitempty"`
-	PureDoS        bool                    `json:"pure_dos,omitempty"`
-	SessionSwap    bool                    `json:"session_swap,omitempty"`
-	SelfOnlyState  bool                    `json:"self_only_state,omitempty"`
+	VulnClass               string                  `json:"vuln_class"`
+	Severity                string                  `json:"severity"`
+	Report                  string                  `json:"report"`
+	BusinessIntent          string                  `json:"business_intent,omitempty"`
+	Prerequisites           []PrerequisiteLedgerRow `json:"prerequisites,omitempty"`
+	PureDoS                 bool                    `json:"pure_dos,omitempty"`
+	SessionSwap             bool                    `json:"session_swap,omitempty"`
+	SelfOnlyState           bool                    `json:"self_only_state,omitempty"`
+	HasEscalationHypothesis bool                    `json:"has_escalation_hypothesis,omitempty"`
 }
 
 type SubmissionReadinessResult struct {
@@ -109,12 +124,13 @@ func EvaluateSubmissionReadiness(in SubmissionReadinessInput) SubmissionReadines
 		WordCount: len(strings.Fields(in.Report)),
 	}
 	sev := strings.ToLower(strings.TrimSpace(in.Severity))
-	vc := db.NormalizeIntentClass(strings.TrimSpace(in.VulnClass))
+	rawVC := strings.ToLower(strings.TrimSpace(in.VulnClass))
+	vc := db.NormalizeIntentClass(rawVC)
 	if vc == "" {
-		vc = strings.ToLower(strings.TrimSpace(in.VulnClass))
+		vc = rawVC
 	}
 
-	if in.PureDoS {
+	if in.PureDoS || isPureDoSClass(rawVC) || isPureDoSClass(vc) {
 		res.Verdict = ReadinessNo
 		res.FloorReason = "pure_dos_rejected"
 		res.Blockers = append(res.Blockers, "pure denial-of-service/lockout/flooding without independent non-DoS impact is rejected by researcher submission policy")
@@ -154,16 +170,28 @@ func EvaluateSubmissionReadiness(in SubmissionReadinessInput) SubmissionReadines
 		}
 	}
 	if sev == "low" || sev == "info" || sev == "informational" {
-		res.Verdict = ReadinessNo
-		res.FloorReason = "below_medium_submission_floor"
-		res.Blockers = append(res.Blockers, fmt.Sprintf("final honest severity %q is below the Medium submission floor", sev))
-		return res
+		if in.HasEscalationHypothesis {
+			res.Verdict = ReadinessNotYet
+			res.FloorReason = "below_medium_pending_escalation"
+			res.Warnings = append(res.Warnings, fmt.Sprintf("severity %q is below the Medium submission floor; queued for escalation chaining before external submission", sev))
+		} else {
+			res.Verdict = ReadinessNo
+			res.FloorReason = "below_medium_submission_floor"
+			res.Blockers = append(res.Blockers, fmt.Sprintf("final honest severity %q is below the Medium submission floor", sev))
+			return res
+		}
 	}
 	if vc == "ssrf" && sev != "high" && sev != "critical" {
-		res.Verdict = ReadinessNo
-		res.FloorReason = "ssrf_below_researcher_floor"
-		res.Blockers = append(res.Blockers, fmt.Sprintf("SSRF final technical severity %q is below the High/Critical researcher SSRF submission floor", sev))
-		return res
+		if in.HasEscalationHypothesis {
+			res.Verdict = ReadinessNotYet
+			res.FloorReason = "ssrf_pending_escalation"
+			res.Warnings = append(res.Warnings, fmt.Sprintf("SSRF severity %q is below High/Critical submission floor; escalate internal/IMDS/file impact before submitting", sev))
+		} else {
+			res.Verdict = ReadinessNo
+			res.FloorReason = "ssrf_below_researcher_floor"
+			res.Blockers = append(res.Blockers, fmt.Sprintf("SSRF final technical severity %q is below the High/Critical researcher SSRF submission floor", sev))
+			return res
+		}
 	}
 
 	if res.WordCount == 0 {
@@ -176,8 +204,18 @@ func EvaluateSubmissionReadiness(in SubmissionReadinessInput) SubmissionReadines
 		res.Blockers = append(res.Blockers, "business intent is unclear; check official product documentation and public UI first")
 		return res
 	}
-	if res.WordCount > MaxTriagerReportWords {
+	if (rawVC == "insufficient-anti-automation" || vc == "insufficient-anti-automation") && !rateLimitOutcomeProofRe.MatchString(in.Report) {
 		res.Verdict = ReadinessNotYet
+		res.FloorReason = "rate_limit_hardening_miss"
+		res.Blockers = append(res.Blockers, "rate-limit / anti-automation gap without demonstrated compromise or low-entropy redeemable value extraction is a hardening miss")
+	}
+	if (vc == "idor" || vc == "auth-bypass") && len(in.Prerequisites) == 0 && uuidPatternRe.MatchString(in.Report) {
+		res.Warnings = append(res.Warnings, "Owned-test-account trap check: report references a UUID; confirm attacker-reachable UUID acquisition in prerequisite_ledger rather than copying from Account B")
+	}
+	if res.WordCount > MaxTriagerReportWords {
+		if res.Verdict == ReadinessYes {
+			res.Verdict = ReadinessNotYet
+		}
 		res.Warnings = append(res.Warnings, fmt.Sprintf("report is %d words (hard max %d; target 500-1000 words — compress lab metadata out of Summary/Impact)", res.WordCount, MaxTriagerReportWords))
 	}
 	return res

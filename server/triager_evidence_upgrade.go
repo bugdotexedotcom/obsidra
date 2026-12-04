@@ -88,6 +88,7 @@ func (s *Server) upgradeTriagerHostileGateV2() {
 	}
 	const flag = "triager_hostile_gate_v2"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		s.upgradeTriagerReadinessTool()
 		return
 	}
 	pg := s.m.pg
@@ -101,4 +102,23 @@ func (s *Server) upgradeTriagerHostileGateV2() {
 		}
 	}
 	_ = pg.SetSetting(flag, "true")
+	s.upgradeTriagerReadinessTool()
+}
+
+// upgradeTriagerReadinessTool binds the read-only check_submission_readiness
+// tool to the existing triager agent once on startup.
+func (s *Server) upgradeTriagerReadinessTool() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "triager_readiness_tool_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	if err := s.m.pg.AddAgentToToolBinding("triager", []string{"check_submission_readiness"}); err != nil {
+		log.Printf("[triager] binding check_submission_readiness: %v", err)
+		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+	log.Printf("[triager] bound check_submission_readiness to triager")
 }

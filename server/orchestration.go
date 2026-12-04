@@ -91,6 +91,7 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolBindReviewerEvidence(),
 		s.toolRecordArtifactReceipt(),
 		s.toolFindFindingCandidates(),
+		s.toolCheckSubmissionReadiness(),
 		s.toolSetFindingTriage(),
 		s.toolUpdateFindingEscalation(),
 		s.toolConfirmFindingEscalation(),
@@ -627,7 +628,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 11
+const toolSchemaRefreshVersion = 12
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {
@@ -966,7 +967,7 @@ func (s *Server) seedTriagerAgent() {
 		log.Printf("[triager] failed to set trigger policy: %v", err)
 	}
 	if err := s.m.pg.AddAgentToToolBinding("triager", []string{
-		"find_finding_candidates", "set_finding_triage", "update_finding_report", "confirm_finding_escalation",
+		"find_finding_candidates", "check_submission_readiness", "set_finding_triage", "update_finding_report", "confirm_finding_escalation",
 		"get_finding_traffic", "get_task_node_detail", "list_findings", "list_task_findings",
 		"get_task_worker_trace", "search_task_worker_traces",
 		"traffic_search", "traffic_get", "Bash", "browser_session", "obsidra_test_account", "WebFetch",
