@@ -481,6 +481,8 @@ func (m *imapMailbox) searchUIDs(c *imapclient.Client, match MatchRule, to strin
 	}
 	if match.SubjectCarries != "" {
 		criteria.Header.Set("Subject", match.SubjectCarries)
+	} else if match.SubjectContains != "" {
+		criteria.Header.Set("Subject", match.SubjectContains)
 	} else if strings.TrimSpace(to) != "" {
 		criteria.Header.Set("To", to)
 	}

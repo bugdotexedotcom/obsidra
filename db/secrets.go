@@ -37,9 +37,14 @@ var secretSettingKeys = []string{
 	"programs.hackerone.token", "programs.bugcrowd.session",
 	// The test-email IMAP password is a credential like any other.
 	"test_email.imap_password",
+	// Multi-mailbox profiles carry IMAP/SMTP passwords and optional proxy credentials.
+	"mail_profiles_v1",
 }
 
 func isSecretSettingKey(key string) bool {
+	if strings.HasPrefix(key, "mail_profile_secret.") {
+		return true
+	}
 	for _, k := range secretSettingKeys {
 		if k == key {
 			return true

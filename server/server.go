@@ -985,6 +985,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/settings/web-search/test", s.testWebSearch)
 	s.registerMobileCloudRoutes(mux)
 	s.registerH1GatewayRoutes(mux)
+	s.registerMailboxRoutes(mux)
 	mux.HandleFunc("GET /api/report", s.getReport)
 	mux.HandleFunc("GET /api/tasks/{id}/review", s.taskReview)
 	mux.HandleFunc("GET /api/tasks/{id}/factory-metrics", s.taskFactoryMetrics)

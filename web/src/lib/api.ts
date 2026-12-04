@@ -35,6 +35,8 @@ import type {
   CoverageGraphData,
   H1Gateway,
   H1GatewayList,
+  MailProfilePublic,
+  MailProfileTestResult,
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -1929,5 +1931,29 @@ export const api = {
       post<{ ok: boolean; gateway: H1Gateway }>(`/gateways/${encodeURIComponent(id)}/token`, { token_url: tokenUrl }),
     disconnect: (id: string) =>
       post<{ ok: boolean; gateway: H1Gateway }>(`/gateways/${encodeURIComponent(id)}/disconnect`, {}),
+  },
+  mailboxes: {
+    list: () => get<{ mailboxes: MailProfilePublic[] }>("/mailboxes"),
+    upsert: (payload: {
+      id?: string;
+      name: string;
+      kind?: "corporate" | "personal" | "hackerone" | "custom";
+      email: string;
+      plus_aliases?: boolean;
+      imap_host?: string;
+      imap_port?: number;
+      imap_user?: string;
+      imap_password?: string;
+      imap_tls?: boolean;
+      smtp_host?: string;
+      smtp_port?: number;
+      smtp_user?: string;
+      smtp_password?: string;
+      smtp_tls_mode?: "ssl" | "starttls";
+      proxy_url?: string;
+      notes?: string;
+    }) => post<MailProfilePublic>("/mailboxes", payload),
+    remove: (id: string) => del<{ deleted: string }>(`/mailboxes/${encodeURIComponent(id)}`),
+    test: (id: string) => post<MailProfileTestResult>(`/mailboxes/${encodeURIComponent(id)}/test`, {}),
   },
 };

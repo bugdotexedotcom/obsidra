@@ -2508,6 +2508,41 @@ export interface H1GatewayList {
   image_ready: boolean;
 }
 
+export interface MailProfilePublic {
+  id: string;
+  name: string;
+  kind: "corporate" | "personal" | "hackerone" | "custom";
+  email: string;
+  domain: string;
+  plus_aliases: boolean;
+  enabled: boolean;
+  imap_host?: string;
+  imap_port?: number;
+  imap_user?: string;
+  imap_tls: boolean;
+  has_imap_password: boolean;
+  smtp_host?: string;
+  smtp_port?: number;
+  smtp_user?: string;
+  smtp_tls_mode?: "ssl" | "starttls";
+  has_smtp_password: boolean;
+  has_proxy: boolean;
+  proxy_redacted?: string;
+  notes?: string;
+}
+
+export interface MailProfileTestResult {
+  id: string;
+  email: string;
+  ok: boolean;
+  imap_ok: boolean;
+  imap_detail?: string;
+  imap_error?: string;
+  smtp_ok: boolean;
+  smtp_detail?: string;
+  smtp_error?: string;
+}
+
 /**
  * Any subset of the verification-mail settings. `imap_password` is write-only:
  * only send it to change the stored password, and never with a server value.
