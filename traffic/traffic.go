@@ -1077,11 +1077,12 @@ func (t *Traffic) noteRecordSuccess() {
 // traffic. Query values are deliberately not stored: the parameter name and
 // location are the surface; values may be credentials or PII.
 type CapturedEndpoint struct {
-	URL      string           `json:"url"`
-	Method   string           `json:"method"`
-	Host     string           `json:"host"`
-	Params   []map[string]any `json:"params,omitempty"`
-	LastSeen time.Time        `json:"last_seen"`
+	URL        string           `json:"url"`
+	Method     string           `json:"method"`
+	Host       string           `json:"host"`
+	Params     []map[string]any `json:"params,omitempty"`
+	AuthScheme string           `json:"auth_scheme,omitempty"`
+	LastSeen   time.Time        `json:"last_seen"`
 }
 
 // CapturedEndpoints returns deduplicated, parameterized HTTP endpoints observed
@@ -1150,12 +1151,16 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 		base := u.Scheme + "://" + u.Host + sanitizeCapturedText(captureTemplatePath(u.Path))
 		key := method + " " + base
 		e := byKey[key]
+		reqAuth := InferRequestAuthScheme(reqHead)
 		if e == nil {
-			e = &CapturedEndpoint{URL: base, Method: method, Host: host, LastSeen: time.Unix(ts, 0)}
+			e = &CapturedEndpoint{URL: base, Method: method, Host: host, AuthScheme: reqAuth, LastSeen: time.Unix(ts, 0)}
 			byKey[key] = e
 			paramSeen[key] = map[string]bool{}
-		} else if ts > e.LastSeen.Unix() {
-			e.LastSeen = time.Unix(ts, 0)
+		} else {
+			if ts > e.LastSeen.Unix() {
+				e.LastSeen = time.Unix(ts, 0)
+			}
+			e.AuthScheme = mergeAuthScheme(e.AuthScheme, reqAuth)
 		}
 		for _, name := range keys {
 			pk := name + "|query"
@@ -1245,6 +1250,135 @@ func extractSecurityRequestHeaders(reqHead string) []capturedBodyParam {
 		out = append(out, capturedBodyParam{name: name, location: "header"})
 	}
 	return out
+}
+
+// authCookieHintSubstrings identify real authentication/session cookies while
+// excluding analytics, consent, and WAF bot-management cookies (e.g. _ga,
+// visid_incap_*, __cf_bm, OptanonConsent) so public brochureware sites are never
+// misclassified as authenticated surfaces.
+var authCookieHintSubstrings = []string{
+	"sess", "jsessionid", "phpsessid", "asp.net_sessionid", "aspsessionid",
+	"auth", "token", "jwt", "bearer", "login", "logged_in", "userid", "user_id",
+	"account", "okta", "oidc", "sso", "idp", "xsrf", "csrf", "connect.sid",
+	"laravel_session", "rack.session", "sessionid", "remember", "access_token",
+	"refresh_token", "id_token", "wp-settings", "wordpress_logged_in", "sid",
+}
+
+var nonAuthCookiePrefixes = []string{
+	"_ga", "_gid", "_gat", "_fbp", "_fbc", "_gcl_", "_hj", "_uetsid", "_uetvid",
+	"visid_incap_", "incap_ses_", "nlbi_", "reese84", "__cf_bm", "cf_clearance",
+	"_abck", "bm_sz", "bm_sv", "ak_bmsc", "akam_", "optanon", "onetrust",
+	"utag_", "amcv_", "amcvs_", "s_cc", "s_sq", "s_vi", "mbox", "optimizely",
+	"ajs_", "mp_", "intercom-", "hubspot", "__hs", "dtcookie", "rxvisitor",
+}
+
+func isAuthCookieName(rawName string) bool {
+	low := strings.ToLower(strings.TrimSpace(rawName))
+	if low == "" {
+		return false
+	}
+	for _, p := range nonAuthCookiePrefixes {
+		if strings.HasPrefix(low, p) {
+			return false
+		}
+	}
+	if strings.HasPrefix(low, "__host-") || strings.HasPrefix(low, "__secure-") {
+		return true
+	}
+	for _, hint := range authCookieHintSubstrings {
+		if hint == "sid" {
+			if low == "sid" || strings.HasSuffix(low, "_sid") || strings.HasSuffix(low, ".sid") || strings.HasPrefix(low, "sid_") {
+				return true
+			}
+			continue
+		}
+		if strings.Contains(low, hint) {
+			return true
+		}
+	}
+	return false
+}
+
+// InferRequestAuthScheme derives the canonical_routes.auth_scheme classification
+// (bearer | basic | api_key | cookie | custom | multi | none | unknown) from a
+// captured HTTP request header block without storing any secret values.
+func InferRequestAuthScheme(reqHead string) string {
+	if strings.TrimSpace(reqHead) == "" {
+		return "unknown"
+	}
+	found := map[string]bool{}
+	for _, line := range strings.Split(reqHead, "\n") {
+		rawKey, rawVal, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(rawKey))
+		val := strings.TrimSpace(rawVal)
+		if val == "" {
+			continue
+		}
+		switch key {
+		case "authorization":
+			lowVal := strings.ToLower(val)
+			switch {
+			case strings.HasPrefix(lowVal, "bearer "):
+				found["bearer"] = true
+			case strings.HasPrefix(lowVal, "basic "):
+				found["basic"] = true
+			case strings.HasPrefix(lowVal, "apikey "), strings.HasPrefix(lowVal, "api-key "), strings.HasPrefix(lowVal, "token "):
+				found["api_key"] = true
+			default:
+				found["custom"] = true
+			}
+		case "x-api-key", "api-key", "apikey", "x-auth-token", "x-access-token",
+			"ocp-apim-subscription-key", "x-functions-key", "x-client-secret", "client_secret":
+			found["api_key"] = true
+		case "cookie":
+			for _, part := range strings.Split(val, ";") {
+				cname, cval, hasEq := strings.Cut(part, "=")
+				if !hasEq || strings.TrimSpace(cval) == "" {
+					continue
+				}
+				if isAuthCookieName(cname) {
+					found["cookie"] = true
+					break
+				}
+			}
+		}
+	}
+	switch len(found) {
+	case 0:
+		return "none"
+	case 1:
+		for k := range found {
+			return k
+		}
+	}
+	return "multi"
+}
+
+func mergeAuthScheme(existing, incoming string) string {
+	existing = strings.TrimSpace(existing)
+	incoming = strings.TrimSpace(incoming)
+	if incoming == "" || incoming == "unknown" {
+		if existing == "" {
+			return "unknown"
+		}
+		return existing
+	}
+	if existing == "" || existing == "unknown" {
+		return incoming
+	}
+	if existing == incoming {
+		return existing
+	}
+	if existing == "none" {
+		return incoming
+	}
+	if incoming == "none" {
+		return existing
+	}
+	return "multi"
 }
 
 // extractRequestBodyParams mines parameter names and locations (never values) from

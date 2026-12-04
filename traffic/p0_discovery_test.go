@@ -309,3 +309,51 @@ func TestCapturedEndpointsExtractsSecurityHeadersGraphQLArgsAndMultipartFields(t
 		t.Fatalf("POST /v2/upload missing multipart field inputs: %+v", up.Params)
 	}
 }
+
+func TestCapturedEndpointsInfersRealAuthSchemeAndIgnoresTrackingCookies(t *testing.T) {
+	tr, _ := openTraffic(t)
+
+	// 1. Public marketing page with only GA + Incapsula + Cloudflare bot cookies -> "none".
+	tr.record(newFlow("www.example.com", "GET", "/about", nil, []byte(`<html>hi</html>`), func(f *mproxy.Flow) {
+		f.Request.Header.Set("Cookie", "_ga=GA1.2.123; visid_incap_999=abc; __cf_bm=xyz; OptanonConsent=isGpcEnabled=0")
+	}))
+
+	// 2. Bearer API route -> "bearer".
+	tr.record(newFlow("api.example.com", "GET", "/v1/me", nil, []byte(`{"id":1}`), func(f *mproxy.Flow) {
+		f.Request.Header.Set("Authorization", "Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig")
+	}))
+
+	// 3. Session cookie route -> "cookie".
+	tr.record(newFlow("portal.example.com", "GET", "/dashboard", nil, []byte(`<html>ok</html>`), func(f *mproxy.Flow) {
+		f.Request.Header.Set("Cookie", "_ga=GA1.2.1; JSESSIONID=9F8A7B6C")
+	}))
+
+	// 4. API key + bearer on same route -> "multi".
+	tr.record(newFlow("gw.example.com", "POST", "/v2/transfer", []byte(`{"amt":10}`), []byte(`{"ok":true}`), func(f *mproxy.Flow) {
+		f.Request.Header.Set("Content-Type", "application/json")
+		f.Request.Header.Set("Authorization", "Bearer tok123")
+		f.Request.Header.Set("Ocp-Apim-Subscription-Key", "sub-key-1")
+	}))
+
+	got, err := tr.CapturedEndpoints(context.Background(), time.Now().Add(-time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]CapturedEndpoint{}
+	for _, e := range got {
+		byKey[e.Method+" "+e.URL] = e
+	}
+
+	if gotScheme := byKey["GET http://www.example.com/about"].AuthScheme; gotScheme != "none" {
+		t.Fatalf("tracking-cookie marketing page auth_scheme = %q, want \"none\"", gotScheme)
+	}
+	if gotScheme := byKey["GET http://api.example.com/v1/me"].AuthScheme; gotScheme != "bearer" {
+		t.Fatalf("bearer route auth_scheme = %q, want \"bearer\"", gotScheme)
+	}
+	if gotScheme := byKey["GET http://portal.example.com/dashboard"].AuthScheme; gotScheme != "cookie" {
+		t.Fatalf("session cookie route auth_scheme = %q, want \"cookie\"", gotScheme)
+	}
+	if gotScheme := byKey["POST http://gw.example.com/v2/transfer"].AuthScheme; gotScheme != "multi" {
+		t.Fatalf("bearer+api_key route auth_scheme = %q, want \"multi\"", gotScheme)
+	}
+}

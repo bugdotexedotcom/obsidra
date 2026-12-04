@@ -100,7 +100,7 @@ func (s *Server) promoteCapturedEndpointsWithStatus(ctx context.Context, since t
 				return as.UpsertEndpoint(req)
 			},
 			func(taskID int64, assetID *int64, rawURL, method string, params []map[string]any) error {
-				_, cerr := s.m.pg.IngestCanonicalEndpoint(ctx, taskID, assetID, rawURL, method, "traffic", params)
+				_, cerr := s.m.pg.IngestCanonicalEndpointWithAuth(ctx, taskID, assetID, rawURL, method, "traffic", params, c.AuthScheme)
 				return cerr
 			},
 		) {

@@ -208,26 +208,119 @@ type TransferOpportunity struct {
 	RecommendedAction string `json:"recommended_action"`
 }
 
+// PortfolioHostInfo carries lightweight host metadata from wide-scope triage so
+// transfer synthesis can match environment-pair siblings across acquired root
+// domains (e.g. eap-api.regions.com <-> eap-api-dev.rgbk.com) and shared
+// non-generic application stacks.
+type PortfolioHostInfo struct {
+	Authority    string
+	Technologies []string
+	Status       string
+}
+
 // SynthesizeTransferOpportunities deterministically detects cross-host playbook
 // transfer opportunities and foothold re-enumeration delta-scouts.
 func SynthesizeTransferOpportunities(heldCaps []map[string]any, findings []*db.Node, routes []db.CanonicalRoute, maxOut int) []TransferOpportunity {
+	return SynthesizeTransferOpportunitiesWithPortfolio(heldCaps, findings, routes, nil, maxOut)
+}
+
+var genericTransferTech = map[string]bool{
+	"nginx": true, "apache": true, "iis": true, "cloudflare": true, "akamai": true,
+	"cloudfront": true, "fastly": true, "imperva": true, "incapsula": true, "aws": true,
+	"amazon web services": true, "azure": true, "gcp": true, "google cloud": true,
+	"hsts": true, "http/2": true, "http/3": true, "tls": true, "jquery": true,
+	"bootstrap": true, "google analytics": true, "google tag manager": true, "recaptcha": true,
+}
+
+func envNormalizedServicePrefix(host string) string {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	parts := strings.Split(h, ".")
+	if len(parts) < 3 {
+		return ""
+	}
+	lbl := parts[0]
+	for _, suf := range []string{
+		"-nonprod", "-preprod", "-staging", "-sandbox", "-stage", "-prod",
+		"-dev", "-qa", "-ci", "-uat", "-stg", "-beta", "-int", "-test",
+		"-d8", "-q8", "-prf1", "-prf2",
+	} {
+		if strings.HasSuffix(lbl, suf) {
+			lbl = strings.TrimSuffix(lbl, suf)
+			break
+		}
+	}
+	for _, pre := range []string{"dev-", "qa-", "ci-", "uat-", "stg-", "staging-", "prpd-", "preprod-", "sandbox-"} {
+		if strings.HasPrefix(lbl, pre) {
+			lbl = strings.TrimPrefix(lbl, pre)
+			break
+		}
+	}
+	if len(lbl) < 4 || lbl == "www" || lbl == "api" || lbl == "app" || lbl == "web" || lbl == "mail" {
+		return ""
+	}
+	return lbl
+}
+
+// SynthesizeTransferOpportunitiesWithPortfolio detects same-root sibling transfers,
+// cross-root environment-pair transfers (e.g. prod <-> dev/qa/ci on an acquired root),
+// shared non-generic stack transfers, and foothold delta-scouts.
+func SynthesizeTransferOpportunitiesWithPortfolio(heldCaps []map[string]any, findings []*db.Node, routes []db.CanonicalRoute, portfolioHosts []PortfolioHostInfo, maxOut int) []TransferOpportunity {
 	if maxOut <= 0 || maxOut > 20 {
 		maxOut = 8
 	}
 	hostsByRoot := map[string][]string{}
+	hostsByEnvPrefix := map[string][]string{}
+	hostsByTech := map[string][]string{}
+	techByHost := map[string][]string{}
+	trapHost := map[string]bool{}
 	seenHost := map[string]bool{}
-	for _, r := range routes {
-		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(r.Authority), "."))
-		if h == "" || seenHost[h] {
-			continue
+
+	registerHost := func(raw string) string {
+		h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+		if h == "" {
+			return ""
+		}
+		if seenHost[h] {
+			return h
 		}
 		seenHost[h] = true
 		if rd := rootDomainOf(h); rd != "" {
 			hostsByRoot[rd] = append(hostsByRoot[rd], h)
 		}
+		if pref := envNormalizedServicePrefix(h); pref != "" {
+			hostsByEnvPrefix[pref] = append(hostsByEnvPrefix[pref], h)
+		}
+		return h
+	}
+
+	for _, r := range routes {
+		registerHost(r.Authority)
+	}
+	for _, ph := range portfolioHosts {
+		h := registerHost(ph.Authority)
+		if h == "" {
+			continue
+		}
+		if ph.Status == "low_ev_trap" {
+			trapHost[h] = true
+		}
+		for _, t := range ph.Technologies {
+			lt := strings.ToLower(strings.TrimSpace(t))
+			if lt == "" || genericTransferTech[lt] {
+				continue
+			}
+			techByHost[h] = append(techByHost[h], lt)
+			hostsByTech[lt] = append(hostsByTech[lt], h)
+		}
 	}
 	for rd := range hostsByRoot {
 		sort.Strings(hostsByRoot[rd])
+	}
+	for pref := range hostsByEnvPrefix {
+		sort.Strings(hostsByEnvPrefix[pref])
+	}
+	for tech := range hostsByTech {
+		sort.Strings(hostsByTech[tech])
 	}
 
 	type signal struct {
@@ -307,12 +400,47 @@ func SynthesizeTransferOpportunities(heldCaps []map[string]any, findings []*db.N
 				RecommendedAction: fmt.Sprintf("Dispatch a 4-minute scout intent (tier=scout) on %s using the newly acquired foothold (%s) to diff newly visible routes, admin/internal JS chunks, and GraphQL/API schemas against unauthenticated canonical_routes.", s.host, s.recipe),
 			})
 		}
+		// 1. Cross-root / cross-environment service pairs (e.g. eap-api.regions.com <-> eap-api-dev.rgbk.com).
+		if pref := envNormalizedServicePrefix(s.host); pref != "" {
+			for _, pair := range hostsByEnvPrefix[pref] {
+				if pair == s.host || trapHost[pair] || covered[pair+"|"+s.verb] {
+					continue
+				}
+				add(TransferOpportunity{
+					ID:                fmt.Sprintf("envpair-%s-%s-to-%s", s.verb, s.host, pair),
+					Kind:              "cross_root_env_transfer",
+					Score:             94,
+					SourceHost:        s.host,
+					TargetHost:        pair,
+					Recipe:            s.recipe,
+					RecommendedAction: fmt.Sprintf("Test whether %s confirmed on %s transfers to paired environment host %s (same service prefix %q; often weaker WAF/auth on dev/qa/ci/acquired roots).", s.recipe, s.host, pair, pref),
+				})
+			}
+		}
+		// 2. Shared non-generic tech-stack hosts across any in-scope root domain.
+		for _, tech := range techByHost[s.host] {
+			for _, peer := range hostsByTech[tech] {
+				if peer == s.host || trapHost[peer] || covered[peer+"|"+s.verb] {
+					continue
+				}
+				add(TransferOpportunity{
+					ID:                fmt.Sprintf("stack-%s-%s-to-%s", s.verb, s.host, peer),
+					Kind:              "cross_host_stack_transfer",
+					Score:             90,
+					SourceHost:        s.host,
+					TargetHost:        peer,
+					Recipe:            s.recipe,
+					RecommendedAction: fmt.Sprintf("Test whether %s confirmed on %s transfers to %s (shared stack: %s).", s.recipe, s.host, peer, tech),
+				})
+			}
+		}
+		// 3. Same-root sibling hosts (skip brochureware/telemetry traps).
 		rd := rootDomainOf(s.host)
 		if rd == "" {
 			continue
 		}
 		for _, sibling := range hostsByRoot[rd] {
-			if sibling == s.host || covered[sibling+"|"+s.verb] {
+			if sibling == s.host || trapHost[sibling] || covered[sibling+"|"+s.verb] {
 				continue
 			}
 			add(TransferOpportunity{

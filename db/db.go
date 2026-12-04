@@ -323,6 +323,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedBuiltinSkillVisibilityHuntPack(); err != nil {
 		return fmt.Errorf("seed hunt pack visibility: %w", err)
 	}
+	if err := d.seedBuiltinSkillVisibilityWideScopePack(); err != nil {
+		return fmt.Errorf("seed wide-scope pack visibility: %w", err)
+	}
 	if err := d.seedDefaultInterceptRules(); err != nil {
 		return fmt.Errorf("seed intercept rules: %w", err)
 	}
@@ -555,6 +558,56 @@ INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled)
 SELECT id, $2, true FROM agents WHERE key=$1
 ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
 				return fmt.Errorf("hunt pack skill %s → agent %s: %w", skillName, key, err)
+			}
+		}
+	}
+	return d.SetSetting(flag, "true")
+}
+
+// builtinSkillVisibilityWideScopePack binds the 23 shipped wide-scope recon,
+// asset-prioritization, duplicate-risk, and portfolio-triage skills that were
+// previously absent from agent_skill_visibility.
+var builtinSkillVisibilityWideScopePack = []string{
+	"asset-prioritization",
+	"asset-value-and-duplicate-risk",
+	"coverage-and-stops",
+	"differential-archaeology",
+	"disclosure-research",
+	"disclosure-to-technique",
+	"disclosure-to-variant",
+	"fast-recon",
+	"program-intelligence",
+	"program-portfolio-triage",
+	"recon-archive-intel",
+	"recon-asn-network-mapping",
+	"recon-code-leaks",
+	"recon-content-discovery",
+	"recon-information-disclosure",
+	"recon-passive-intel",
+	"recon-plan",
+	"recon-port-service-analysis",
+	"recon-vhost-fuzzing",
+	"research-provenance",
+	"surface-mapping",
+	"threat-modeling",
+	"trust-boundary-mapping",
+}
+
+// seedBuiltinSkillVisibilityWideScopePack enables the wide-scope recon and
+// portfolio-triage skills ONCE across auto, pentest, and worker (ON CONFLICT DO
+// NOTHING so any explicit user disable is preserved).
+func (d *DB) seedBuiltinSkillVisibilityWideScopePack() error {
+	const flag = "builtin_skill_visibility_widescope_v1"
+	if v, _, _ := d.GetSetting(flag); v == "true" {
+		return nil
+	}
+	for _, skillName := range builtinSkillVisibilityWideScopePack {
+		for _, key := range []string{"auto", "pentest", "worker"} {
+			if _, err := d.Exec(`
+INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled)
+SELECT id, $2, true FROM agents WHERE key=$1
+ON CONFLICT (agent_id, skill_name) DO NOTHING`, key, skillName); err != nil {
+				return fmt.Errorf("wide-scope skill %s → agent %s: %w", skillName, key, err)
 			}
 		}
 	}

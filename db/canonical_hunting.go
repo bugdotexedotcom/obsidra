@@ -402,13 +402,66 @@ func flattenJSONLeafValues(raw []byte) map[string]string {
 }
 
 // IngestCanonicalEndpoint upserts one canonical_routes row and all derived
-// canonical_inputs rows for a task.
+// canonical_inputs rows for a task with unknown auth_scheme.
 func (d *DB) IngestCanonicalEndpoint(ctx context.Context, taskID int64, assetID *int64, rawURL, method, source string, params []map[string]any) (int64, error) {
+	return d.IngestCanonicalEndpointWithAuth(ctx, taskID, assetID, rawURL, method, source, params, "unknown")
+}
+
+// normalizeCanonicalAuthScheme maps an arbitrary auth scheme tag to the valid
+// canonical_routes.auth_scheme CHECK constraint set.
+func normalizeCanonicalAuthScheme(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "none", "cookie", "bearer", "basic", "api_key", "custom", "multi":
+		return strings.ToLower(strings.TrimSpace(s))
+	default:
+		return "unknown"
+	}
+}
+
+// IsNoiseCanonicalPath filters static assets, WAF/CDN challenge endpoints, and
+// sitemap/robots boilerplate so brochureware pages never bloat canonical_routes
+// or distort wide-scope host rankings.
+func IsNoiseCanonicalPath(pathTpl string) bool {
+	low := strings.ToLower(strings.TrimSpace(pathTpl))
+	if low == "" {
+		return false
+	}
+	if strings.HasPrefix(low, "/_incapsula_resource") ||
+		strings.HasPrefix(low, "/cdn-cgi/") ||
+		strings.HasPrefix(low, "/.well-known/acme-challenge") ||
+		low == "/robots.txt" ||
+		low == "/favicon.ico" ||
+		strings.Contains(low, "sitemap") && strings.HasSuffix(low, ".xml") ||
+		strings.HasSuffix(low, "/manifest.json") {
+		return true
+	}
+	if i := strings.IndexAny(low, "?#"); i >= 0 {
+		low = low[:i]
+	}
+	for _, ext := range []string{
+		".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp", ".avif",
+		".woff", ".woff2", ".ttf", ".eot", ".otf", ".mp4", ".mp3", ".webm", ".avi",
+		".mov", ".pdf", ".map", ".js", ".mjs",
+	} {
+		if strings.HasSuffix(low, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// IngestCanonicalEndpointWithAuth upserts one canonical_routes row with its
+// observed auth_scheme (never downgrading a concrete auth scheme to unknown/none,
+// and promoting distinct concrete schemes to multi) and all derived canonical_inputs.
+func (d *DB) IngestCanonicalEndpointWithAuth(ctx context.Context, taskID int64, assetID *int64, rawURL, method, source string, params []map[string]any, authScheme string) (int64, error) {
 	if d == nil || taskID <= 0 {
 		return 0, nil
 	}
 	authority, pathTpl, inputs := DeriveCanonicalRouteAndInputs(rawURL, method, params)
 	if authority == "" || pathTpl == "" {
+		return 0, nil
+	}
+	if IsNoiseCanonicalPath(pathTpl) {
 		return 0, nil
 	}
 	if as := d.Assets(); as != nil {
@@ -420,16 +473,25 @@ func (d *DB) IngestCanonicalEndpoint(ctx context.Context, taskID int64, assetID 
 	if method == "" {
 		method = "GET"
 	}
+	authScheme = normalizeCanonicalAuthScheme(authScheme)
 	srcJSON, _ := json.Marshal([]string{source})
 	var routeID int64
 	err := d.QueryRowContext(ctx, `
-INSERT INTO canonical_routes(task_id, asset_id, authority, method, path_template, provenance_sources)
-VALUES ($1, $2, $3, $4, $5, $6::jsonb)
+INSERT INTO canonical_routes(task_id, asset_id, authority, method, path_template, auth_scheme, provenance_sources)
+VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
 ON CONFLICT (task_id, authority, method, path_template) DO UPDATE
 SET asset_id = COALESCE(EXCLUDED.asset_id, canonical_routes.asset_id),
+    auth_scheme = CASE
+        WHEN EXCLUDED.auth_scheme IN ('unknown', '') THEN canonical_routes.auth_scheme
+        WHEN canonical_routes.auth_scheme IN ('unknown', '') THEN EXCLUDED.auth_scheme
+        WHEN canonical_routes.auth_scheme = EXCLUDED.auth_scheme THEN canonical_routes.auth_scheme
+        WHEN canonical_routes.auth_scheme = 'none' THEN EXCLUDED.auth_scheme
+        WHEN EXCLUDED.auth_scheme = 'none' THEN canonical_routes.auth_scheme
+        ELSE 'multi'
+    END,
     seen_count = canonical_routes.seen_count + 1,
     last_seen_at = now()
-RETURNING id`, taskID, assetID, authority, method, pathTpl, string(srcJSON)).Scan(&routeID)
+RETURNING id`, taskID, assetID, authority, method, pathTpl, authScheme, string(srcJSON)).Scan(&routeID)
 	if err != nil {
 		return 0, err
 	}
@@ -796,122 +858,39 @@ FROM hypotheses WHERE task_id = $1 ORDER BY confidence DESC, id DESC LIMIT $2`, 
 	return routes, inputs, hypotheses, nil
 }
 
-// WildcardHostScore summarizes one host's untested attack surface and bug-bounty
-// novelty cues so wildcard tasks focus deep effort on forgotten/staging/API apps
-// instead of burning turns on hardened marketing/CDN frontends.
-type WildcardHostScore struct {
-	Authority      string   `json:"authority"`
-	TotalRoutes    int      `json:"total_routes"`
-	AuthRoutes     int      `json:"auth_routes"`
-	TotalInputs    int      `json:"total_inputs"`
-	UntestedInputs int      `json:"untested_inputs"`
-	ObjectIDInputs int      `json:"object_id_inputs"`
-	NoveltyTags    []string `json:"novelty_tags,omitempty"`
-	Score          int      `json:"score"`
-}
-
-var wildcardNoveltyKeywords = []string{
-	"staging", "stage", "stg", "dev", "sandbox", "preprod", "uat", "beta",
-	"internal", "admin", "portal", "console", "api", "graphql", "auth", "sso", "oauth", "test",
-}
-
-// ScoreWildcardHost computes a deterministic priority score for wildcard host triage.
-func ScoreWildcardHost(h *WildcardHostScore) int {
-	low := strings.ToLower(stripHostPort(h.Authority))
-	labels := strings.FieldsFunc(low, func(r rune) bool { return r == '.' || r == '-' || r == '_' })
-	seen := map[string]bool{}
-	var tags []string
-	for _, lbl := range labels {
-		for _, kw := range wildcardNoveltyKeywords {
-			if lbl == kw && !seen[kw] {
-				seen[kw] = true
-				tags = append(tags, kw)
-			}
-		}
-	}
-	h.NoveltyTags = tags
-	score := h.UntestedInputs*3 + h.ObjectIDInputs*5 + h.AuthRoutes*4 + h.TotalRoutes
-	if len(tags) > 0 {
-		score += 25 + len(tags)*5
-	}
-	h.Score = score
-	return score
-}
-
-// ListWildcardHostTriage ranks distinct canonical authorities for a task by untested
-// input surface, object-ID density, auth routes, and high-EV subdomain novelty cues.
-func (d *DB) ListWildcardHostTriage(ctx context.Context, taskID int64, limit int) ([]WildcardHostScore, error) {
-	if d == nil || taskID <= 0 {
-		return nil, nil
-	}
-	if limit <= 0 || limit > 50 {
-		limit = 15
-	}
-	rows, err := d.QueryContext(ctx, `
-SELECT r.authority,
-       COUNT(DISTINCT r.id) AS total_routes,
-       COUNT(DISTINCT r.id) FILTER (WHERE COALESCE(r.auth_scheme, '') <> '') AS auth_routes,
-       COUNT(i.id) AS total_inputs,
-       COUNT(i.id) FILTER (WHERE COALESCE(array_length(i.tested_classes, 1), 0) = 0) AS untested_inputs,
-       COUNT(i.id) FILTER (WHERE i.is_object_id) AS object_id_inputs
-FROM canonical_routes r
-LEFT JOIN canonical_inputs i ON i.route_id = r.id
-WHERE r.task_id = $1 AND r.authority <> ''
-GROUP BY r.authority`, taskID)
-	if err != nil {
-		return nil, err
-	}
-	var all []WildcardHostScore
-	for rows.Next() {
-		var h WildcardHostScore
-		if err := rows.Scan(&h.Authority, &h.TotalRoutes, &h.AuthRoutes, &h.TotalInputs, &h.UntestedInputs, &h.ObjectIDInputs); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		ScoreWildcardHost(&h)
-		all = append(all, h)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	rows.Close()
-
-	// Filter excluded/unauthorized hosts after closing the cursor.
-	as := d.Assets()
-	out := make([]WildcardHostScore, 0, len(all))
-	for _, h := range all {
-		if as != nil {
-			if ok, err := as.TaskAllowsHostAuthorized(taskID, stripHostPort(h.Authority)); err == nil && !ok {
-				continue
-			}
-		}
-		out = append(out, h)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Score != out[j].Score {
-			return out[i].Score > out[j].Score
-		}
-		return out[i].Authority < out[j].Authority
-	})
-	if len(out) > limit {
-		out = out[:limit]
-	}
-	return out, nil
-}
-
 // SyncReconObservationsToCanonical promotes a task's recon_observations (including
 // archive and JS endpoints whose HTTP verb was not statically proven) into
 // canonical_routes and canonical_inputs so they enter the structured denominator.
+// Uses per-host stratified selection (top 40 high-signal parameterized/API routes
+// per host, total cap 2000) and filters static/challenge noise so one noisy host
+// in a 60k-observation wide-scope hunt never starves the other hosts.
 func (d *DB) SyncReconObservationsToCanonical(ctx context.Context, taskID int64) (int, error) {
 	if d == nil || taskID <= 0 {
 		return 0, nil
 	}
 	rows, err := d.QueryContext(ctx, `
-SELECT canonical, COALESCE(NULLIF(method,''), 'GET'), promoted_asset_id
-FROM recon_observations
-WHERE task_id = $1 AND kind = 'endpoint' AND canonical <> ''
-ORDER BY id DESC LIMIT 1000`, taskID)
+WITH ranked AS (
+    SELECT canonical,
+           COALESCE(NULLIF(method,''), 'GET') AS method,
+           promoted_asset_id,
+           ROW_NUMBER() OVER (
+               PARTITION BY COALESCE(lower(substring(canonical from '^https?://([^/?#]+)')), '')
+               ORDER BY (position('?' in canonical) > 0) DESC,
+                        (canonical ~* '/(api|graphql|v[0-9]+|oauth|oidc|auth|login|token|admin|internal|rpc|rest|account|user|order|payment|upload|export|webhook|swagger|openapi|actuator|debug)') DESC,
+                        id DESC
+           ) AS rn
+    FROM recon_observations
+    WHERE task_id = $1
+      AND kind = 'endpoint'
+      AND canonical <> ''
+      AND canonical !~* '\.(css|png|jpg|jpeg|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|mp4|mp3|pdf|map|js|mjs)(\?|#|$)'
+      AND canonical !~* '/(_incapsula_resource|cdn-cgi/)'
+)
+SELECT canonical, method, promoted_asset_id
+FROM ranked
+WHERE rn <= 40
+ORDER BY rn ASC, canonical ASC
+LIMIT 2000`, taskID)
 	if err != nil {
 		return 0, err
 	}
@@ -942,7 +921,7 @@ ORDER BY id DESC LIMIT 1000`, taskID)
 				}
 			}
 		}
-		if _, err := d.IngestCanonicalEndpoint(ctx, taskID, it.assetID, it.canonical, it.method, "recon_observation", queryParams); err == nil {
+		if routeID, err := d.IngestCanonicalEndpoint(ctx, taskID, it.assetID, it.canonical, it.method, "recon_observation", queryParams); err == nil && routeID > 0 {
 			synced++
 		}
 	}

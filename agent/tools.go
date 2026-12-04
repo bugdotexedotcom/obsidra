@@ -610,12 +610,17 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// plus the known classes never attempted, so the planner can see its own monoculture
 	// ("74 auth-bypass / 0 file-upload") and is pushed to diversify the portfolio instead
 	// of reaching for the same classes every round.
+	scoutIntentsDispatched := 0
+	var cachedPortfolio *db.WildcardHostPortfolio
 	{
 		classCounts := map[string]int{}
 		for _, n := range all {
 			var ip map[string]any
 			if json.Unmarshal(n.Payload, &ip) != nil {
 				continue
+			}
+			if tier, _ := ip["tier"].(string); strings.EqualFold(strings.TrimSpace(tier), "scout") {
+				scoutIntentsDispatched++
 			}
 			cls := ""
 			for _, k := range []string{"vuln_class", "class"} {
@@ -703,15 +708,43 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				"note": "Accounts that existed on the target BEFORE this run (existence-oracle proven; this run's own registrations excluded). First-class credential-testing candidates: default/weak credentials, recovery-flow behavior, password spraying within RoE limits.",
 			}
 		}
-		// wildcard_host_triage: on multi-host/wildcard programs, rank discovered hosts by
-		// untested canonical inputs, object-ID density, auth routes, and staging/dev/admin
-		// novelty cues so the planner targets under-tested high-EV hosts instead of
-		// burning turns on hardened marketing/CDN frontends.
-		if ranked, rerr := t.ts.DB().ListWildcardHostTriage(context.Background(), t.taskID, 15); rerr == nil && len(ranked) >= 3 {
-			out["wildcard_host_triage"] = map[string]any{
-				"total_ranked": len(ranked),
-				"top_hosts":    ranked,
-				"note":         "Top-EV hosts ranked by untested canonical inputs, object-ID parameters, auth routes, and staging/dev/admin/api novelty. Prioritize high-score untested hosts over saturated flagship domains.",
+		// wide_scope_portfolio & wildcard_host_triage: unify canonical_routes, unprobed
+		// scope/domain/service assets, host-level surface_spend, and confirmed findings
+		// so wide-scope hunts funnel cheap scouts onto unprobed non-prod/acquired-brand
+		// apps, commit deeply to top 3-5 custom apps, and avoid brochureware/saturation traps.
+		if p, perr := t.ts.DB().ListWildcardHostPortfolio(context.Background(), t.taskID); perr == nil && p != nil {
+			cachedPortfolio = p
+			if p.IsWideScope {
+				out["wide_scope_portfolio"] = map[string]any{
+					"total_hosts_in_scope":      p.TotalHostsInScope,
+					"distinct_clusters":         p.DistinctClusters,
+					"probed_hosts":              p.ProbedHosts,
+					"unprobed_hosts":            p.UnprobedHosts,
+					"distinct_root_domains":     p.DistinctRootDomains,
+					"primary_root_domain":       p.PrimaryRootDomain,
+					"total_host_intents_spent":  p.TotalHostIntentsSpent,
+					"top_host_by_spend":         p.TopHostBySpend,
+					"top_host_spend_share_pct":  p.TopHostSpendSharePct,
+					"trap_intents_spent":        p.TrapIntentsSpent,
+					"scout_intents_dispatched":  scoutIntentsDispatched,
+					"commit_targets":            p.CommitTargets,
+					"unprobed_scout_candidates": p.UnprobedScoutCandidates,
+					"saturated_hosts":           p.SaturatedHosts,
+					"low_ev_traps":              p.LowEVTraps,
+					"collapsed_clusters":        p.CollapsedClusters,
+					"note":                      "Wide-scope portfolio funnel. Wave 1: use wide_scope_triage or tier=\"scout\" (4m) on unprobed_scout_candidates (never monolithic *.domain intents). Wave 2: lock standard/chain_lead depth onto top 3-5 commit_targets (real auth/mutating APIs, non-prod, secondary roots). Wave 3: park saturated_hosts and ignore low_ev_traps (brochureware/careers/telemetry).",
+				}
+			}
+			if len(p.RankedAll) >= 3 {
+				top := p.RankedAll
+				if len(top) > 15 {
+					top = top[:15]
+				}
+				out["wildcard_host_triage"] = map[string]any{
+					"total_ranked": len(top),
+					"top_hosts":    top,
+					"note":         "Top-EV host clusters ranked by real auth/mutating/API routes, untested inputs, non-prod/secondary-root novelty, minus brochureware and saturation penalties.",
+				}
 			}
 		}
 		// auth_matrix_summary: traffic-observed principals, reusable object IDs, and
@@ -1008,11 +1041,21 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				"note":  "Top-EV 2-step chain opportunities synthesized from held capabilities, non-critical findings, JS hints, capability gates, and observed routes. Dispatch targeted chaining intents for the highest ev_score pairs.",
 			}
 		}
-		if transfers := SynthesizeTransferOpportunities(heldCaps, vulnNodes, synthRoutes, 8); len(transfers) > 0 {
+		var portfolioHosts []PortfolioHostInfo
+		if cachedPortfolio != nil {
+			for _, h := range cachedPortfolio.RankedAll {
+				portfolioHosts = append(portfolioHosts, PortfolioHostInfo{
+					Authority:    h.Authority,
+					Technologies: h.Technologies,
+					Status:       h.Status,
+				})
+			}
+		}
+		if transfers := SynthesizeTransferOpportunitiesWithPortfolio(heldCaps, vulnNodes, synthRoutes, portfolioHosts, 8); len(transfers) > 0 {
 			out["transfer_opportunities"] = map[string]any{
 				"total": len(transfers),
 				"items": transfers,
-				"note":  "Confirmed primitives/footholds ready for sibling-host variant transfer or 4-minute authenticated foothold delta-scout re-enumeration. Verify sibling stack match before replaying.",
+				"note":  "Confirmed primitives/footholds ready for cross-root env-pair transfer, shared-stack transfer, sibling-host variant transfer, or 4-minute authenticated foothold delta-scout re-enumeration.",
 			}
 		}
 	}

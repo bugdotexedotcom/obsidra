@@ -44,6 +44,7 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools = append(tools, s.findingRetestTools()...)
 	tools = append(tools, s.platformTools()...) // platform operation tools (create/modify skills/tools/MCP, used by Auto)
 	tools = append(tools, s.reconTools()...)
+	tools = append(tools, s.wideScopeTools()...)
 	tools = append(tools, s.jsTools()...)
 	tools = append(tools, s.serviceIntelTools()...)
 	tools = append(tools, s.programIntelTools()...)
@@ -64,7 +65,7 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 			deferred[t.Key] = t.Agents
 		}
 	}
-	for key, agents := range s.deferredSystemTools(reconRunToolName, jsPipelineToolName, serviceIntelToolName, programIntelToolName, browserSessionToolName) {
+	for key, agents := range s.deferredSystemTools(reconRunToolName, wideScopeTriageToolName, jsPipelineToolName, serviceIntelToolName, programIntelToolName, browserSessionToolName) {
 		deferred[key] = agents
 	}
 	return tools, deferred
@@ -572,6 +573,7 @@ func (s *Server) deriveTaskStatus(t *Task) string {
 // agents). First-insert only, like the traffic seeds.
 func (s *Server) seedOrchestrationTools() {
 	s.seedReconTools()
+	s.seedWideScopeTools()
 	s.seedJSTools()
 	s.seedServiceIntel()
 	s.seedProgramIntel()
@@ -628,7 +630,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 13
+const toolSchemaRefreshVersion = 14
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {

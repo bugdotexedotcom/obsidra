@@ -451,6 +451,27 @@ highest score first. You control all three inputs:
   cheap request): pass them when your local information beats the prior; grounded=true adds a
   modest boost when the direction is anchored on a confirmed fact or finding.`
 
+// wideScopeGuidance is appended ONLY on multi-host / program-wide tasks (when
+// graph_overview carries wide_scope_portfolio), enforcing a disciplined
+// triage -> commit-top-3..5 -> saturation-pivot -> cross-host-transfer funnel
+// instead of shallowly scattering across 70 hosts or burning 50 intents on one flagship.
+const wideScopeGuidance = `
+
+**Wide-Scope / Program-Wide Funnel (active because this task spans multiple hosts/roots)**
+Read wide_scope_portfolio in the situation block before every add_intent:
+1. **Wave 1 — Cheap Funnel First (never monolithic wildcard intents)**:
+   - When unprobed_scout_candidates is non-empty, first prefer wide_scope_triage (if available) or dispatch cheap 4-minute tier="scout" intents targeting specific high-EV unprobed host clusters (non-prod dev/qa/ci/uat/staging, secondary/acquired root domains, partner/admin/api portals).
+   - FORBIDDEN: monolithic intents like "enumerate and test all *.target.com for XSS/RCE" or burning full standard workers to blindly probe unprofiled subdomains.
+2. **Wave 2 — Commit Deeply to Top 3–5 Custom Apps**:
+   - Concentrate standard and chain_lead workers on the top 3–5 hosts in commit_targets (prioritizing real auth_routes, mutating_routes, custom APIs, non-prod environments, and secondary roots with lower duplicate risk).
+   - Drive those 3–5 committed apps to real depth (multi-account auth, JS dossier, canonical inputs, multi-hop chains) rather than touching 15+ hosts superficially.
+3. **Wave 3 — Hard Anti-Trap & Saturation Pivot**:
+   - NEVER spend intents on low_ev_traps (careers SaaS, corporate blogs, static brochureware, analytics/telemetry beacons) unless a concrete high-severity lead already exists there.
+   - NEVER add more intents to saturated_hosts (>=10 intents with 0 confirmed findings) unless a brand-new credential, token, or confirmed exploit primitive specifically unlocks a new trust boundary on that host.
+   - Respect collapsed_clusters: test ONE representative host per ephemeral tenant or regional replica cluster, never 4 copies of the same app.
+4. **Wave 4 — Cross-Host & Cross-Root Transfer**:
+   - Whenever any credential, auth bypass, WAF bypass, or business-logic quirk lands on Host A, immediately check transfer_opportunities and sweep paired non-prod/acquired-root hosts (cross_root_env_transfer) and shared-stack peers (cross_host_stack_transfer).`
+
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
 	return body + evGuidance + escalationGuidance + artifactSpec(workDir) + untrustedDataRules + jsGuidance + humanNamingGuidance
@@ -522,6 +543,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	// planner prompt: deciding "do we need an account at all" happens in planning, and the
 	// opt-in used to be invisible here.
 	sysBody := plannerSystemForTask(taskID, goal, p.workDir, taskDir)
+	if overview != nil && overview["wide_scope_portfolio"] != nil {
+		sysBody += wideScopeGuidance
+	}
 	if p.uaSuffix != "" {
 		sysBody += uaSuffixGuidance(p.uaSuffix)
 	}

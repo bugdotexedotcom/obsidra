@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+
+	"obsidra/db"
 )
 
 // BuildPlannerBlindspotAudit inspects graph_overview deterministically and emits
@@ -88,7 +90,49 @@ func BuildPlannerBlindspotAudit(overview map[string]any, roundCount int) string 
 	plateau := findingsTotal == 0 && (totalDispatched >= 6 || factsTotal >= 6)
 	periodic := roundCount > 0 && roundCount%8 == 0
 
-	if !monoculture && !plateau && !periodic {
+	// Wide-scope portfolio diagnostics: catch flagship fixation, brochureware/trap
+	// burn, and missing scout-funnel usage before budget drains away.
+	hostFixation := false
+	trapBurn := false
+	scoutUnderuse := false
+	topSpendHost := ""
+	topSpendShare := 0
+	totalHostSpend := 0
+	trapSpend := 0
+	unprobedHosts := 0
+	scoutDispatched := 0
+	var scoutSuggestions []string
+	var saturatedNames []string
+
+	if wsp, ok := overview["wide_scope_portfolio"].(map[string]any); ok {
+		topSpendHost = strings.TrimSpace(fmt.Sprint(wsp["top_host_by_spend"]))
+		if topSpendHost == "<nil>" {
+			topSpendHost = ""
+		}
+		topSpendShare = intFromAny(wsp["top_host_spend_share_pct"])
+		totalHostSpend = intFromAny(wsp["total_host_intents_spent"])
+		trapSpend = intFromAny(wsp["trap_intents_spent"])
+		unprobedHosts = intFromAny(wsp["unprobed_hosts"])
+		scoutDispatched = intFromAny(wsp["scout_intents_dispatched"])
+
+		if topSpendShare >= 45 && totalHostSpend >= 10 && unprobedHosts >= 3 {
+			hostFixation = true
+		}
+		if trapSpend >= 3 && (unprobedHosts >= 2 || totalHostSpend >= 6) {
+			trapBurn = true
+		}
+		if unprobedHosts >= 5 && scoutDispatched == 0 && totalDispatched >= 4 {
+			scoutUnderuse = true
+		}
+		if rawCands, ok := wsp["unprobed_scout_candidates"]; ok {
+			scoutSuggestions = extractAuthoritiesFromAny(rawCands, 5)
+		}
+		if rawSat, ok := wsp["saturated_hosts"]; ok {
+			saturatedNames = extractAuthoritiesFromAny(rawSat, 4)
+		}
+	}
+
+	if !monoculture && !plateau && !periodic && !hostFixation && !trapBurn && !scoutUnderuse {
 		return ""
 	}
 
@@ -125,6 +169,23 @@ func BuildPlannerBlindspotAudit(overview map[string]any, roundCount int) string 
 		b.WriteString(fmt.Sprintf("- **Zero-finding plateau**: %d findings after %d dispatched intents / %d facts. Stop repeating incremental variations of the same probe.\n",
 			findingsTotal, totalDispatched, factsTotal))
 	}
+	if hostFixation {
+		b.WriteString(fmt.Sprintf("- **Wide-scope host fixation**: %s consumed %d%% of host spend (%d total) while %d in-scope hosts remain unprobed. Park saturated hosts and rotate to high-EV non-prod/API/acquired-root targets.\n",
+			topSpendHost, topSpendShare, totalHostSpend, unprobedHosts))
+	}
+	if trapBurn {
+		b.WriteString(fmt.Sprintf("- **Low-EV trap burn**: %d intents spent on brochureware/careers/telemetry hosts (`low_ev_traps`). Stop testing marketing/SaaS traps and reallocate to `commit_targets` or `unprobed_scout_candidates`.\n", trapSpend))
+	}
+	if scoutUnderuse {
+		extra := ""
+		if len(scoutSuggestions) > 0 {
+			extra = " Top unprobed candidates: " + strings.Join(scoutSuggestions, ", ") + "."
+		}
+		b.WriteString(fmt.Sprintf("- **Scout funnel unused**: %d unprobed hosts remain with 0 `tier=\"scout\"` intents dispatched. Run `wide_scope_triage` or dispatch cheap 4-minute `tier=\"scout\"` intents before spending heavy `standard` workers.%s\n", unprobedHosts, extra))
+	}
+	if len(saturatedNames) > 0 {
+		b.WriteString("- **Saturated hosts (do NOT add more intents without a brand-new credential/foothold)**: " + strings.Join(saturatedNames, ", ") + ".\n")
+	}
 	if len(blockedHyps) > 0 {
 		if len(blockedHyps) > 4 {
 			blockedHyps = blockedHyps[:4]
@@ -152,4 +213,40 @@ func intFromAny(v any) int {
 	default:
 		return 0
 	}
+}
+
+func extractAuthoritiesFromAny(raw any, limit int) []string {
+	var out []string
+	switch list := raw.(type) {
+	case []db.WildcardHostScore:
+		for _, item := range list {
+			if auth := strings.TrimSpace(item.Authority); auth != "" {
+				out = append(out, auth)
+				if len(out) >= limit {
+					break
+				}
+			}
+		}
+	case []map[string]any:
+		for _, item := range list {
+			if auth, _ := item["authority"].(string); strings.TrimSpace(auth) != "" {
+				out = append(out, strings.TrimSpace(auth))
+				if len(out) >= limit {
+					break
+				}
+			}
+		}
+	case []any:
+		for _, elem := range list {
+			if m, ok := elem.(map[string]any); ok {
+				if auth, _ := m["authority"].(string); strings.TrimSpace(auth) != "" {
+					out = append(out, strings.TrimSpace(auth))
+					if len(out) >= limit {
+						break
+					}
+				}
+			}
+		}
+	}
+	return out
 }
