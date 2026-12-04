@@ -832,7 +832,9 @@ func (t *Traffic) applyHostPolicyHeaders(host string, req *http.Request) {
 			}
 			continue
 		}
-		if req.Header.Get(k) == "" {
+		if req.Header.Get(k) == "" || !strings.EqualFold(strings.TrimSpace(req.Header.Get(k)), v) {
+			// Mandatory program identity headers are authoritative: override
+			// placeholders like "researcher" or "<handle>" too.
 			req.Header.Set(k, v)
 		}
 	}

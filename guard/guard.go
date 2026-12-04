@@ -307,6 +307,7 @@ func egressExemptHost(host string) bool {
 		"ip.thc.org", "www.postman.com",
 		"chaos.projectdiscovery.io", "chaos-data.projectdiscovery.io", "dns.projectdiscovery.io",
 		"www.googletagmanager.com", "api.hackertarget.com", "google.serper.dev", "api.search.brave.com", "api.tavily.com",
+		"api.certspotter.com", "rapiddns.io",
 		"censys.io", "virustotal.com", "haveibeenpwned.com", "hackerone.com",
 		"bugcrowd.com", "intigriti.com", "yeswehack.com",
 		// ---- recon & OSINT reference services ----

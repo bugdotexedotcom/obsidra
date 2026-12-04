@@ -1528,9 +1528,12 @@ func (s *Server) reconActionVhostAndCNAME(ctx context.Context, taskID int64, tar
 
 func (s *Server) reconActionSpecsAndHistory(ctx context.Context, taskID int64, baseURL string) (map[string]any, error) {
 	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		return nil, errors.New("valid http(s) base_url is required for action=specs_and_history (pass target_url or base_url)")
+	}
 	u, err := url.Parse(baseURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return nil, errors.New("valid http(s) base_url is required for action=specs_and_history")
+		return nil, errors.New("valid http(s) base_url is required for action=specs_and_history (pass target_url or base_url)")
 	}
 	if err := netguard.Policy(baseURL); err != nil {
 		return nil, fmt.Errorf("blocked by SSRF/network guard: %w", err)
@@ -1647,6 +1650,7 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 				JSURLs        []string `json:"js_urls"`
 				Ports         string   `json:"ports"`
 				TargetURL     string   `json:"target_url"`
+				BaseURL       string   `json:"base_url"`
 				OrgQuery      string   `json:"org_query"`
 				Prefixes      []string `json:"prefixes"`
 				MaxCandidates int      `json:"max_candidates"`
@@ -1655,6 +1659,9 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf(fmt.Sprintf("invalid input: %v", err)), nil
+			}
+			if a.TargetURL == "" {
+				a.TargetURL = a.BaseURL
 			}
 			taskID := runctx.From(ctx).TaskID
 			var (

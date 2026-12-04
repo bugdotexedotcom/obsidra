@@ -128,6 +128,7 @@ func isNonTargetReconReferenceHost(host string) bool {
 		"github.com", "gitlab.com", "apps.apple.com", "itunes.apple.com",
 		"play.google.com", "twitter.com", "x.com", "linkedin.com", "youtube.com",
 		"youtu.be", "medium.com", "wikipedia.org",
+		"apple.com", "icloud.com", "mzstatic.com",
 	} {
 		if h == ref || strings.HasSuffix(h, "."+ref) {
 			return true
@@ -255,6 +256,20 @@ func (s *Server) maybeAutoDispatchRecon(t *Task) {
 	roots, ok := shouldAutoDispatchRecon(t.Description, t.Goal, scopeRows, companyDomains)
 	if !ok {
 		return
+	}
+	// Filter out any domain explicitly marked out-of-scope on this task (e.g. OOS
+	// entries mentioned in a HackerOne program table like bpsgameserver.com).
+	if as := s.m.Assets(); as != nil {
+		filtered := roots[:0]
+		for _, r := range roots {
+			if allowed, aerr := as.TaskAllowsHostAuthorized(taskID, r); aerr != nil || allowed {
+				filtered = append(filtered, r)
+			}
+		}
+		roots = filtered
+		if len(roots) == 0 {
+			return
+		}
 	}
 	marker := "recon_auto_dispatch_task_" + t.ID
 	if v, _, _ := s.m.pg.GetSetting(marker); v == "true" {

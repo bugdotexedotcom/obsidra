@@ -134,6 +134,8 @@ func TestHostPolicyHeadersAndRateLimit(t *testing.T) {
 
 	req, _ := http.NewRequest(http.MethodGet, "https://wallet-backend-sandbox.apps.sandbox.nwb.youniqx.com/v1/me", nil)
 	req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/126.0")
+	// Simulate a worker writing the literal placeholder from the policy prompt.
+	req.Header.Set("X-HackerOne", "researcher")
 	tr.applyHostPolicyHeaders(req.URL.Hostname(), req)
 
 	if got := req.Header.Get("X-HackerOne"); got != "bugdotexe" {

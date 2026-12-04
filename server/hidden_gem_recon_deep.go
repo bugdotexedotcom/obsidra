@@ -649,6 +649,87 @@ func queryOTXAndHackerTargetPassiveDNS(ctx context.Context, client *http.Client,
 	return out
 }
 
+// queryCertSpotterIssuances pulls hostnames from CertSpotter's free CT API
+// (api.certspotter.com/v1/issuances?domain=...&include_subdomains=true&expand=dns_names).
+func queryCertSpotterIssuances(ctx context.Context, client *http.Client, rootDomain string) []string {
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	u := "https://api.certspotter.com/v1/issuances?domain=" + url.QueryEscape(rootDomain) + "&include_subdomains=true&expand=dns_names"
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	var entries []map[string]any
+	if json.Unmarshal(raw, &entries) != nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	for _, e := range entries {
+		names, _ := e["dns_names"].([]any)
+		for _, n := range names {
+			h, ok := n.(string)
+			if !ok {
+				continue
+			}
+			h = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(h), "*."))
+			if h == "" || seen[h] || strings.ContainsAny(h, " ") {
+				continue
+			}
+			seen[h] = true
+			out = append(out, h)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// queryRapidDNS scrapes the public RapidDNS HTML search (zero-key).
+func queryRapidDNS(ctx context.Context, client *http.Client, rootDomain string) []string {
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	u := "https://rapiddns.io/subdomain/" + url.PathEscape(rootDomain) + "?full=1"
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	re := regexp.MustCompile(`(?i)([a-z0-9][a-z0-9._-]*\.` + regexp.QuoteMeta(rootDomain) + `)`)
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range re.FindAllString(string(raw), 1500) {
+		h := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(m), "*."))
+		if h == "" || seen[h] || strings.HasPrefix(h, ".") {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	if len(out) > 200 {
+		out = out[:200]
+	}
+	return out
+}
+
 func (s *Server) reconActionEstatePivot(ctx context.Context, taskID int64, rootDomain, targetURL string) (map[string]any, error) {
 	rootLow := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rootDomain), "*."))
 	if rootLow == "" && strings.TrimSpace(targetURL) != "" {
@@ -745,8 +826,23 @@ func (s *Server) reconActionEstatePivot(ctx context.Context, taskID int64, rootD
 		}
 	}
 
-	// 4. Zero-key OTX + HackerTarget passive DNS historical union.
+	// 4. Zero-key OTX + HackerTarget + CertSpotter CT + RapidDNS passive DNS union.
 	passiveSubs := queryOTXAndHackerTargetPassiveDNS(ctx, directClient, rootLow)
+	seenPassive := map[string]bool{}
+	for _, h := range passiveSubs {
+		seenPassive[h] = true
+	}
+	for _, h := range append(queryCertSpotterIssuances(ctx, directClient, rootLow), queryRapidDNS(ctx, directClient, rootLow)...) {
+		h = strings.ToLower(strings.TrimSpace(h))
+		if h != "" && !seenPassive[h] {
+			seenPassive[h] = true
+			passiveSubs = append(passiveSubs, h)
+		}
+	}
+	sort.Strings(passiveSubs)
+	if len(passiveSubs) > 300 {
+		passiveSubs = passiveSubs[:300]
+	}
 
 	return map[string]any{
 		"action":           "estate_pivot",
