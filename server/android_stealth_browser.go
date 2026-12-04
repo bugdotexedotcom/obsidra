@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -368,16 +370,36 @@ func waitForAndroidChromeDevToolsSocket(ctx context.Context, serial string) (str
 	if sock := findChromeDevToolsSocket(); sock != "" {
 		return sock, nil
 	}
-	// Fresh cloud phones show Chrome's First-Run Experience ("Welcome to Chrome"),
-	// which blocks @chrome_devtools_remote until dismissed. Write chrome-command-line
-	// + set-debug-app (zero-root) so Chrome skips FRE cleanly on every pad in the fleet.
-	_, _ = runADBOnSerial(ctx, serial, "shell", "sh", "-c",
-		`echo "chrome --disable-fre --no-first-run --no-default-browser-check" > /data/local/tmp/chrome-command-line && chmod 644 /data/local/tmp/chrome-command-line && am set-debug-app --persistent com.android.chrome && am force-stop com.android.chrome`)
-	_, _ = runADBOnSerial(ctx, serial, "shell", "am", "start", "-n", "com.android.chrome/com.google.android.apps.chrome.Main", "-d", "about:blank")
-	deadline := time.Now().Add(20 * time.Second)
+	// Ensure Chrome is launched cleanly and wake the screen.
+	_, _ = runADBOnSerial(ctx, serial, "shell", "input keyevent KEYCODE_WAKEUP")
+	_, _ = runADBOnSerial(ctx, serial, "shell", "wm dismiss-keyguard")
+	// Write chrome-command-line + set-debug-app as separate adb shell calls (never
+	// nested `sh -c`, which adb strips quotes from) for userdebug/older Chrome builds.
+	_, _ = runADBOnSerial(ctx, serial, "shell", `echo "chrome --disable-fre --no-first-run --no-default-browser-check" > /data/local/tmp/chrome-command-line`)
+	_, _ = runADBOnSerial(ctx, serial, "shell", "chmod 644 /data/local/tmp/chrome-command-line")
+	_, _ = runADBOnSerial(ctx, serial, "shell", "am set-debug-app --persistent com.android.chrome")
+	_, _ = runADBOnSerial(ctx, serial, "shell", "am start -n com.android.chrome/com.google.android.apps.chrome.Main -d about:blank")
+
+	// Poll up to 25s; if Chrome is stuck on its First-Run Experience (FirstRunActivity:
+	// "Stay signed out" / "Use without an account" -> "No thanks" / "Accept & continue"),
+	// automatically dismiss FRE via uiautomator + input tap so every fresh cloud pad
+	// exposes @chrome_devtools_remote permanently on first use.
+	freAttempts := 0
+	deadline := time.Now().Add(25 * time.Second)
 	for time.Now().Before(deadline) {
 		if sock := findChromeDevToolsSocket(); sock != "" {
 			return sock, nil
+		}
+		if freAttempts < 4 {
+			freAttempts++
+			if tapped := dismissAndroidChromeFREStep(ctx, serial); tapped {
+				select {
+				case <-ctx.Done():
+					return "", ctx.Err()
+				case <-time.After(2 * time.Second):
+				}
+				continue
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -385,7 +407,98 @@ func waitForAndroidChromeDevToolsSocket(ctx context.Context, serial string) (str
 		case <-time.After(1 * time.Second):
 		}
 	}
-	return "", errors.New("Android Chrome did not expose @chrome_devtools_remote within 20s (ensure Chrome is installed and unlocked)")
+	return "", errors.New("Android Chrome did not expose @chrome_devtools_remote within 25s (ensure Chrome is installed and unlocked)")
+}
+
+type uiDumpNode struct {
+	ResourceID string       `xml:"resource-id,attr"`
+	Text       string       `xml:"text,attr"`
+	Clickable  string       `xml:"clickable,attr"`
+	Bounds     string       `xml:"bounds,attr"`
+	Children   []uiDumpNode `xml:"node"`
+}
+
+type uiDumpHierarchy struct {
+	Nodes []uiDumpNode `xml:"node"`
+}
+
+var uiBoundsRe = regexp.MustCompile(`\[(\d+),(\d+)\]\[(\d+),(\d+)\]`)
+
+// parseChromeFREButtonCenter finds the highest-priority Chrome First-Run Experience
+// dismissal button ("Stay signed out", "Use without an account", "No thanks",
+// "Accept & continue", "Got it") in a uiautomator XML dump and returns its tap center.
+func parseChromeFREButtonCenter(xmlData string) (x, y int, label string, ok bool) {
+	idx := strings.Index(xmlData, "<hierarchy")
+	if idx < 0 {
+		return 0, 0, "", false
+	}
+	var h uiDumpHierarchy
+	if err := xml.Unmarshal([]byte(xmlData[idx:]), &h); err != nil {
+		return 0, 0, "", false
+	}
+	var clickables []uiDumpNode
+	var walk func([]uiDumpNode)
+	walk = func(nodes []uiDumpNode) {
+		for _, n := range nodes {
+			if strings.EqualFold(n.Clickable, "true") && n.Bounds != "" && (n.ResourceID != "" || n.Text != "") {
+				clickables = append(clickables, n)
+			}
+			if len(n.Children) > 0 {
+				walk(n.Children)
+			}
+		}
+	}
+	walk(h.Nodes)
+	if len(clickables) == 0 {
+		return 0, 0, "", false
+	}
+	priorities := []string{
+		"signin_fre_dismiss_button",
+		"terms_accept",
+		"negative_button",
+		"more_button",
+		"ack_button",
+		"button_secondary",
+		"stay signed out",
+		"use without an account",
+		"no thanks",
+		"accept & continue",
+		"accept and continue",
+		"got it",
+		"skip",
+		"dismiss",
+	}
+	for _, want := range priorities {
+		for _, n := range clickables {
+			ridLow := strings.ToLower(n.ResourceID)
+			txtLow := strings.ToLower(n.Text)
+			if strings.Contains(ridLow, want) || strings.Contains(txtLow, want) {
+				m := uiBoundsRe.FindStringSubmatch(n.Bounds)
+				if len(m) == 5 {
+					x1, _ := strconv.Atoi(m[1])
+					y1, _ := strconv.Atoi(m[2])
+					x2, _ := strconv.Atoi(m[3])
+					y2, _ := strconv.Atoi(m[4])
+					return (x1 + x2) / 2, (y1 + y2) / 2, n.Text, true
+				}
+			}
+		}
+	}
+	return 0, 0, "", false
+}
+
+func dismissAndroidChromeFREStep(ctx context.Context, serial string) bool {
+	_, _ = runADBOnSerial(ctx, serial, "shell", "uiautomator dump /data/local/tmp/obsidra_fre.xml")
+	xmlOut, err := runADBOnSerial(ctx, serial, "shell", "cat /data/local/tmp/obsidra_fre.xml")
+	if err != nil || xmlOut == "" {
+		return false
+	}
+	cx, cy, _, ok := parseChromeFREButtonCenter(xmlOut)
+	if !ok {
+		return false
+	}
+	_, _ = runADBOnSerial(ctx, serial, "shell", fmt.Sprintf("input tap %d %d", cx, cy))
+	return true
 }
 
 // RunAndroidStealthBrowse leases an idle VSPhone cloud device (using its clean

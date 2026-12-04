@@ -142,6 +142,11 @@ RUN chmod +x /usr/local/bin/curl /usr/local/bin/wget \
     && rm -f /tmp/ua-sitecustomize.py \
     && printf '\n# Assessment traffic defaults to a common browser identity (docker/ua/curl).\nuser_agent = Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36\n' >> /etc/wgetrc
 
+# Lightweight runtime utilities used by mobile/web workers (placed BEFORE COPY dist/obsidra so binary deploys stay cached).
+RUN apt-get update && apt-get install -y --no-install-recommends file procps \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir --break-system-packages PySocks
+
 WORKDIR /app
 # Prebuilt binary for the matching architecture (dist/amd64/obsidra or dist/arm64/obsidra)
 COPY dist/${TARGETARCH}/obsidra /app/obsidra
@@ -154,10 +159,6 @@ COPY skills/ /app/skills/
 # Bundled high-signal wordlists for ffuf/subdomain recon; the worker guidance names
 # these paths so content discovery works out of the box.
 COPY wordlists/ /opt/wordlists/
-# Lightweight runtime utilities used by mobile/web workers (placed after heavy layers to preserve build cache).
-RUN apt-get update && apt-get install -y --no-install-recommends file procps \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip3 install --no-cache-dir --break-system-packages PySocks
 # data/ (SQLite + jwt.key) persistence point
 VOLUME ["/app/data"]
 # 8788 is the capture proxy: internal only. Exposing it makes host port-forwarders

@@ -132,3 +132,18 @@ func TestHostSharesOrgRootWithScopeBlocksThirdPartyVendors(t *testing.T) {
 		}
 	}
 }
+
+func TestParseChromeFREButtonCenterMatchesChrome158Steps(t *testing.T) {
+	step0 := `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0"><node><node resource-id="com.android.chrome:id/signin_fre_continue_button" text="Add account to device" clickable="true" bounds="[72,1684][936,1828]" /><node resource-id="com.android.chrome:id/signin_fre_dismiss_button" text="Stay signed out" clickable="true" bounds="[72,1828][936,1972]" /></node></hierarchy>`
+	x, y, label, ok := parseChromeFREButtonCenter(step0)
+	if !ok || x != 504 || y != 1900 || label != "Stay signed out" {
+		t.Fatalf("step0 got (%d,%d,%q,%v), want (504,1900,\"Stay signed out\",true)", x, y, label, ok)
+	}
+
+	step1 := `<hierarchy rotation="0"><node resource-id="com.android.chrome:id/negative_button" text="No thanks" clickable="true" bounds="[301,1719][565,1863]" /><node resource-id="com.android.chrome:id/positive_button" text="Continue" clickable="true" bounds="[589,1719][911,1863]" /></hierarchy>`
+	x2, y2, label2, ok2 := parseChromeFREButtonCenter(step1)
+	if !ok2 || x2 != 433 || y2 != 1791 || label2 != "No thanks" {
+		t.Fatalf("step1 got (%d,%d,%q,%v), want (433,1791,\"No thanks\",true)", x2, y2, label2, ok2)
+	}
+}
