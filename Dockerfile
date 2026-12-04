@@ -145,7 +145,7 @@ RUN chmod +x /usr/local/bin/curl /usr/local/bin/wget \
 # Lightweight runtime utilities used by mobile/web workers (placed BEFORE COPY dist/obsidra so binary deploys stay cached).
 RUN apt-get update && apt-get install -y --no-install-recommends file procps \
     && rm -rf /var/lib/apt/lists/* \
-    && pip3 install --no-cache-dir --break-system-packages PySocks
+    && pip3 install --no-cache-dir --break-system-packages PySocks capstone
 
 WORKDIR /app
 # Prebuilt binary for the matching architecture (dist/amd64/obsidra or dist/arm64/obsidra)

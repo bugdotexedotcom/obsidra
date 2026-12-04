@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -28,6 +29,7 @@ type WildcardHostScore struct {
 	ObjectIDInputs    int      `json:"object_id_inputs"`
 	HasLiveService    bool     `json:"has_live_service,omitempty"`
 	HTTPStatus        int      `json:"http_status,omitempty"`
+	NonStandardPorts  []int    `json:"non_standard_ports,omitempty"`
 	Technologies      []string `json:"technologies,omitempty"`
 	PageTitle         string   `json:"page_title,omitempty"`
 	IntentsSpent      int      `json:"intents_spent,omitempty"`
@@ -68,6 +70,8 @@ var wildcardNoveltyKeywords = []string{
 	"internal", "int", "admin", "portal", "console", "api", "graphql", "auth", "sso", "oauth", "oidc",
 	"test", "gateway", "gw", "rpc", "bff", "partner", "dealer", "merchant", "developer", "pay",
 	"billing", "loan", "crm", "account", "vault", "webhook", "mobile", "v1", "v2", "v3", "v4", "v5", "v6",
+	"legacy", "old", "origin", "backoffice", "ops", "b2b", "corp", "extranet", "intranet",
+	"swagger", "jenkins", "argocd", "grafana", "kibana", "debug", "mgmt",
 }
 
 var wildcardNonProdKeywords = map[string]bool{
@@ -358,6 +362,10 @@ func ScoreWildcardHost(h *WildcardHostScore) int {
 		}
 	}
 
+	if len(h.NonStandardPorts) > 0 && !hasHardTrap {
+		addNov("non_standard_port")
+	}
+
 	h.NoveltyTags = novTags
 	h.TrapTags = trapTags
 
@@ -376,6 +384,10 @@ func ScoreWildcardHost(h *WildcardHostScore) int {
 	if len(novTags) > 0 && !hasHardTrap {
 		score += 28 + minInt(len(novTags), 5)*7
 	}
+	if len(h.NonStandardPorts) > 0 && len(trapTags) == 0 {
+		// Uncontested non-80/443 services (8080/8443/9443/etc.) are prime hidden gems.
+		score += 40 + minInt(len(h.NonStandardPorts), 3)*8
+	}
 	if hasNonProd && len(trapTags) == 0 {
 		score += 22
 	}
@@ -389,8 +401,11 @@ func ScoreWildcardHost(h *WildcardHostScore) int {
 	// Unprobed high-signal host boost: hosts in scope/assets with 0 routes yet MUST
 	// appear in the triage funnel so the planner scouts them instead of fixating on host #1.
 	isUnprobed := h.TotalRoutes == 0 && h.IntentsSpent == 0
-	if isUnprobed && len(trapTags) == 0 && (len(novTags) > 0 || h.IsSecondaryRoot || h.HasLiveService) {
+	if isUnprobed && len(trapTags) == 0 && (len(novTags) > 0 || h.IsSecondaryRoot || h.HasLiveService || len(h.NonStandardPorts) > 0) {
 		floor := 55 + minInt(len(novTags), 4)*10
+		if len(h.NonStandardPorts) > 0 {
+			floor += 35
+		}
 		if hasNonProd {
 			floor += 18
 		}
@@ -580,6 +595,24 @@ WHERE l.task_id = $1 AND a.type IN ('root_domain','subdomain','service')`, taskI
 			}
 			if typ == "service" {
 				cur.HasLiveService = true
+				if rawURL != "" {
+					if u, uerr := url.Parse(rawURL); uerr == nil {
+						if ps := u.Port(); ps != "" {
+							if p, perr := strconv.Atoi(ps); perr == nil && p > 0 && p != 80 && p != 443 {
+								dup := false
+								for _, ep := range cur.NonStandardPorts {
+									if ep == p {
+										dup = true
+										break
+									}
+								}
+								if !dup {
+									cur.NonStandardPorts = append(cur.NonStandardPorts, p)
+								}
+							}
+						}
+					}
+				}
 				if status > 0 && cur.HTTPStatus == 0 {
 					cur.HTTPStatus = status
 				}

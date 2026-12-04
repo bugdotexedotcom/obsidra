@@ -413,7 +413,7 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			continue
 		}
 		// A failed finding write or mobile handoff has nothing to trigger downstream.
-		if e.ToolIsErr && (e.Tool == "report_finding" || e.Tool == "request_mobile_pentest") {
+		if e.ToolIsErr && (e.Tool == "report_finding" || e.Tool == "request_mobile_pentest" || e.Tool == requestDeepReconToolName) {
 			continue
 		}
 		errTag := ""
@@ -429,7 +429,7 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			// Collapse duplicate request_mobile_pentest triggers for the same task
 			// arriving in the same poll window so two mobile-pentest agents never
 			// race over the same cloud device.
-			if strings.EqualFold(e.Tool, "request_mobile_pentest") && e.TaskID > 0 {
+			if (strings.EqualFold(e.Tool, "request_mobile_pentest") || strings.EqualFold(e.Tool, requestDeepReconToolName)) && e.TaskID > 0 {
 				dk := fmt.Sprintf("%s|%s|%d", tr.AgentKey, strings.ToLower(e.Tool), e.TaskID)
 				if dedupToolFire[dk] {
 					continue

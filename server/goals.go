@@ -42,6 +42,9 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 	// A description that names an Android package or an APK/IPA is enough: wake the
 	// mobile lane without making the operator instruct the planner (idempotent per task).
 	go s.maybeAutoDispatchMobile(t)
+	// Wide-scope / wildcard / company tasks automatically wake the dedicated recon_hunter
+	// agent in parallel so exploit workers stay focused on hunting vulnerabilities.
+	go s.maybeAutoDispatchRecon(t)
 }
 
 // seedRestoredGoals materializes goals for a task that came back from a restart without any,
