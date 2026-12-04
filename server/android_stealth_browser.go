@@ -3,6 +3,8 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -318,6 +320,12 @@ const cfg = JSON.parse(process.argv[2]);
 });
 `
 
+func stealthLeaseOwner(taskRef string) string {
+	var b [3]byte
+	_, _ = rand.Read(b[:])
+	return "stealth-" + taskRef + "-" + hex.EncodeToString(b[:])
+}
+
 func validateStealthBrowseURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
@@ -385,8 +393,12 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 	if base == "" {
 		return nil, errors.New("host device agent is not configured for VSPhone cloud devices")
 	}
+	// Lease an ISOLATED idle cloud phone using a unique stealth lease ID so
+	// android_stealth_browse NEVER steals or disconnects a pad currently leased
+	// by mobile_pentest for the same task!
+	leaseOwner := stealthLeaseOwner(taskRef)
 	devReq := mobileDeviceRequest{
-		TaskID:   taskRef,
+		TaskID:   leaseOwner,
 		Prefer:   "cloud",
 		DeviceID: strings.TrimSpace(req.DeviceID),
 		Region:   strings.TrimSpace(req.Region),

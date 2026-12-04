@@ -107,20 +107,28 @@ func (s *Server) toolMobilePipeline() actool.CoreTool {
 				_ = s.m.pg.QueryRowContext(ctx, `SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID)
 			}
 
-			// 1. Auto-declare non-vendor backend hosts extracted from the authorized APK
-			// as dependency scope (skipping any explicitly excluded host), then promote
-			// in-scope mobile API endpoints into canonical_routes + assets.
+			// 1. Auto-declare first-party backend hosts extracted from the authorized APK
+			// as dependency scope. When the task ALREADY has declared web/company scope
+			// (e.g. a HackerOne program), ONLY auto-declare hosts sharing an authorized
+			// root domain — never blindly add unrelated third-party SaaS/vendor hosts
+			// (like js.stripe.com, api.moonpay.com, filscan.io) into bug-bounty scope!
 			declaredHosts := 0
 			promotedRoutes := 0
 			outOfScopeRoutes := 0
+			var skippedThirdParty []string
 			if taskID > 0 && s.m.pg != nil && s.m.Assets() != nil {
 				as := s.m.Assets()
+				existingSuffixes, hasDeclaredScope := s.taskAuthorizedJSHostSuffixes(taskID)
 				for _, host := range rep.CandidateHosts {
 					host = strings.TrimSpace(strings.ToLower(host))
 					if host == "" {
 						continue
 					}
 					if allowed, aerr := as.TaskAllowsHostAuthorized(taskID, host); aerr == nil && allowed {
+						continue
+					}
+					if hasDeclaredScope && len(existingSuffixes) > 0 && !hostSharesOrgRootWithScope(host, existingSuffixes) {
+						skippedThirdParty = append(skippedThirdParty, host)
 						continue
 					}
 					if _, derr := as.AddTaskDependencyScope(taskID, host,
@@ -217,13 +225,41 @@ func (s *Server) toolMobilePipeline() actool.CoreTool {
 			}
 
 			return jsonResult(map[string]any{
-				"report":               rep,
-				"auto_declared_hosts":  declaredHosts,
-				"promoted_routes":      promotedRoutes,
-				"out_of_scope_routes":  outOfScopeRoutes,
-				"js_bundles_analyzed":  jsAnalyzed,
+				"report":                    rep,
+				"auto_declared_hosts":       declaredHosts,
+				"skipped_third_party_hosts": skippedThirdParty,
+				"promoted_routes":           promotedRoutes,
+				"out_of_scope_routes":       outOfScopeRoutes,
+				"js_bundles_analyzed":       jsAnalyzed,
 			})
 		})
+}
+
+// hostSharesOrgRootWithScope reports whether candidate shares a domain suffix or
+// primary brand root (e.g. "plasma" across plasma.to / plasma.org / plasma-one.tech)
+// with an already-declared task scope suffix.
+func hostSharesOrgRootWithScope(candidate string, scopeSuffixes []string) bool {
+	c := strings.ToLower(strings.TrimSpace(candidate))
+	if c == "" {
+		return false
+	}
+	for _, s := range scopeSuffixes {
+		s = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(s), "*."))
+		if s == "" {
+			continue
+		}
+		if c == s || strings.HasSuffix(c, "."+s) {
+			return true
+		}
+		// Extract primary label of scope domain (e.g. "plasma" from "plasma.to",
+		// "lguplus" from "lguplus.co.kr") and allow sibling TLDs / subdomains of
+		// that same brand (>= 5 chars to avoid generic matches).
+		baseLabel := strings.Split(s, ".")[0]
+		if len(baseLabel) >= 5 && strings.Contains(c, baseLabel) {
+			return true
+		}
+	}
+	return false
 }
 
 // toolMobileDoctor performs a 1-call health check across ALL mobile runtimes

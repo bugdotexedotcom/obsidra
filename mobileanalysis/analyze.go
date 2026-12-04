@@ -244,19 +244,33 @@ var vendorDocHosts = []string{
 	"example.com", "example.org",
 	// Mobile attribution, analytics, crash reporting, push, and ad SDKs that
 	// ship inside every commercial APK and must never pollute task scope/routes.
-	"appsflyersdk.com", "appsflyer.com", "adjust.com", "branch.io", "app.link",
+	"appsflyersdk.com", "appsflyer.com", "appsflyer-skadnetwork.com",
+	"adjust.com", "branch.io", "app.link",
 	"amplitude.com", "mixpanel.com", "segment.io", "segment.com", "sentry.io",
 	"bugsnag.com", "crashlytics.com", "app-measurement.com", "doubleclick.net",
 	"googlesyndication.com", "googleadservices.com", "braze.com", "onesignal.com",
 	"datadoghq.com", "newrelic.com", "instabug.com", "urbanairship.com",
 	"clevertap.com", "moengage.com", "kochava.com", "singular.net", "airbridge.io",
 	"adcolony.com", "applovin.com", "unity3d.com", "vungle.com", "pangle-global.com",
+	// Common third-party SDK/docs/payment/analytics/XML-schema/public-RPC hosts
+	// observed polluting bug-bounty task_scope when extracted from mobile APKs.
+	"stripe.com", "posthog.com", "spotlightjs.com", "xmlpull.org", "moonpay.com",
+	"solana.com", "drpc.org", "sumsub.com", "walletconnect.com", "walletconnect.org",
+	"reown.com", "etherscan.io", "sourcify.dev", "intercom.io", "zendesk.com",
+	"twilio.com", "plaid.com", "recaptcha.net", "hcaptcha.com", "cloudflareinsights.com",
+	"facebook.com", "fbcdn.net", "twitter.com", "x.com", "youtube.com", "youtu.be",
+	"ietf.org", "rfc-editor.org", "openssl.org", "gnu.org", "creativecommons.org",
 }
 
 // isVendorDocHost reports whether host belongs to framework/vendor documentation or
 // analytics boilerplate rather than the application's own backends.
 func isVendorDocHost(host string) bool {
 	h := strings.ToLower(strings.TrimPrefix(host, "www."))
+	for _, pref := range []string{"docs.", "maven.", "repo.", "schemas."} {
+		if strings.HasPrefix(h, pref) {
+			return true
+		}
+	}
 	for _, v := range vendorDocHosts {
 		if h == v || strings.HasSuffix(h, "."+v) {
 			return true

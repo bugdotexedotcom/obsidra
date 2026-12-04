@@ -59,8 +59,10 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 				}
 				app = mobileTargetFromText(t.Description + "\n" + t.Goal)
 			}
-			if app == "" {
-				return actool.Errorf("no mobile target in this task; pass app=<package or APK path/URL>"), nil
+			// Allow connecting a device without an app argument when the caller explicitly
+			// targets a device_id or cloud pool (e.g. reconnecting a cloud pad mid-session).
+			if app == "" && strings.TrimSpace(a.DeviceID) == "" && strings.ToLower(strings.TrimSpace(a.Prefer)) != "cloud" {
+				return actool.Errorf("no mobile target in this task; pass app=<package or APK path/URL> or device_id=<pad_id>"), nil
 			}
 			// Root-based bootstrap (system CA + frida-server) is a deliberate escalation, NOT the
 			// default: rooting the device or leaving root-owned artifacts in /data/local/tmp trips

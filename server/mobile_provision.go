@@ -122,12 +122,12 @@ func (s *Server) ensureMobileDeviceWithCapability(ctx context.Context, appRef, t
 		return nil, nil
 	}
 	ref := strings.TrimSpace(appRef)
-	if ref == "" {
-		return nil, fmt.Errorf("no mobile target to provision")
-	}
 	pref := strings.ToLower(strings.TrimSpace(opts.Prefer))
 	if pref == "" {
 		pref = s.mobileDevicePreference()
+	}
+	if ref == "" && strings.TrimSpace(opts.DeviceID) == "" && pref != "cloud" {
+		return nil, fmt.Errorf("no mobile target to provision")
 	}
 	req := mobileDeviceRequest{
 		TaskID:         strings.TrimSpace(taskID),
@@ -139,6 +139,8 @@ func (s *Server) ensureMobileDeviceWithCapability(ctx context.Context, appRef, t
 	var localArtifact string
 	lower := strings.ToLower(ref)
 	switch {
+	case ref == "":
+		// Bare device connect (no APK/package install requested).
 	case strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://"):
 		if !isAllowedMobileArtifactURL(ref) {
 			return nil, fmt.Errorf("only .apk/.xapk/.apks URLs can be provisioned automatically, got %q", ref)

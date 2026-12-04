@@ -84,6 +84,14 @@ func TestIsVendorDocHostFiltersMobileAnalyticsAndAdSDKs(t *testing.T) {
 		"app-measurement.com",
 		"googleads.g.doubleclick.net",
 		"sdk.iad-01.braze.com",
+		"appsflyer-skadnetwork.com",
+		"js.stripe.com",
+		"docs.privy.io",
+		"docs.sentry.io",
+		"maven.sumsub.com",
+		"us-assets.i.posthog.com",
+		"xmlpull.org",
+		"api.moonpay.com",
 	} {
 		if !isVendorDocHost(noise) {
 			t.Errorf("isVendorDocHost(%q) = false, want true", noise)

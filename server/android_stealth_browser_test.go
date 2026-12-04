@@ -110,3 +110,25 @@ func TestFinalizeAndroidStealthResultFlagsChromeErrorPages(t *testing.T) {
 		t.Fatalf("expected chrome-error page to fail, got ok=%v err=%v", r.OK, err)
 	}
 }
+
+func TestStealthLeaseOwnerIsolatesFromMobilePentestTaskID(t *testing.T) {
+	a := stealthLeaseOwner("3")
+	b := stealthLeaseOwner("3")
+	if a == "3" || !strings.HasPrefix(a, "stealth-3-") || a == b {
+		t.Fatalf("stealthLeaseOwner must produce unique isolated lease owners, got a=%q b=%q", a, b)
+	}
+}
+
+func TestHostSharesOrgRootWithScopeBlocksThirdPartyVendors(t *testing.T) {
+	scope := []string{"plasma.to", "lguplus.co.kr"}
+	for _, allow := range []string{"api.plasma.to", "www.plasma.org", "pay-biz-bff.prod-use1.plasma-one.tech", "groot-gw.account.lguplus.com"} {
+		if !hostSharesOrgRootWithScope(allow, scope) {
+			t.Errorf("expected %q to match org scope %v", allow, scope)
+		}
+	}
+	for _, deny := range []string{"js.stripe.com", "api.moonpay.com", "www.ruyabank.ae", "filscan.io", "aiot-rpc-usa.aqara.com"} {
+		if hostSharesOrgRootWithScope(deny, scope) {
+			t.Errorf("expected third-party host %q to be blocked from auto-declaration", deny)
+		}
+	}
+}

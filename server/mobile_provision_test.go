@@ -273,3 +273,33 @@ func TestEnsureMobileDeviceFallsBackWhenRequestedRegionUnavailable(t *testing.T)
 		t.Fatalf("expected [US, \"\"], got %v", seenRegions)
 	}
 }
+
+func TestEnsureMobileDeviceAllowsBareDeviceIDReconnect(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg, dir: t.TempDir()}}
+	var got mobileDeviceRequest
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&got)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":          true,
+			"serial":      "localhost:51796",
+			"device_type": "cloud_real",
+			"device_id":   "ATP5CJ511QD2Q1KJ",
+		})
+	}))
+	defer srv.Close()
+	if err := f.pg.SetSetting(settingMobileDeviceAgentURL, srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = f.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingMobileDeviceAgentURL) })
+
+	dev, err := s.ensureMobileDeviceWithCapability(context.Background(), "", "3", mobileEnsureOptions{
+		DeviceID: "ATP5CJ511QD2Q1KJ",
+	})
+	if err != nil {
+		t.Fatalf("bare device_id reconnect failed: %v", err)
+	}
+	if dev.Serial != "localhost:51796" || got.DeviceID != "ATP5CJ511QD2Q1KJ" || got.APK != "" || got.Package != "" {
+		t.Fatalf("unexpected reconnect: dev=%+v req=%+v", dev, got)
+	}
+}
