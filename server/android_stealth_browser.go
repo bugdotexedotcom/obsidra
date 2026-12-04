@@ -347,22 +347,37 @@ func runADBOnSerial(ctx context.Context, serial string, args ...string) (string,
 
 func waitForAndroidChromeDevToolsSocket(ctx context.Context, serial string) (string, error) {
 	// Launch real Android Chrome so `@chrome_devtools_remote` is listening.
-	_, _ = runADBOnSerial(ctx, serial, "shell", "am", "start", "-a", "android.intent.action.VIEW", "-d", "about:blank", "com.android.chrome")
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
+	findChromeDevToolsSocket := func() string {
 		out, err := runADBOnSerial(ctx, serial, "shell", "cat", "/proc/net/unix")
-		if err == nil {
-			for _, line := range strings.Split(out, "\n") {
-				if strings.Contains(line, "chrome_devtools_remote") {
-					fields := strings.Fields(line)
-					if len(fields) > 0 {
-						sock := strings.TrimPrefix(fields[len(fields)-1], "@")
-						if sock != "" {
-							return sock, nil
-						}
+		if err != nil {
+			return ""
+		}
+		for _, line := range strings.Split(out, "\n") {
+			if strings.Contains(line, "chrome_devtools_remote") {
+				fields := strings.Fields(line)
+				if len(fields) > 0 {
+					if sock := strings.TrimPrefix(fields[len(fields)-1], "@"); sock != "" {
+						return sock
 					}
 				}
 			}
+		}
+		return ""
+	}
+	// Fast path: if Chrome already exposes @chrome_devtools_remote, reuse it immediately.
+	if sock := findChromeDevToolsSocket(); sock != "" {
+		return sock, nil
+	}
+	// Fresh cloud phones show Chrome's First-Run Experience ("Welcome to Chrome"),
+	// which blocks @chrome_devtools_remote until dismissed. Write chrome-command-line
+	// + set-debug-app (zero-root) so Chrome skips FRE cleanly on every pad in the fleet.
+	_, _ = runADBOnSerial(ctx, serial, "shell", "sh", "-c",
+		`echo "chrome --disable-fre --no-first-run --no-default-browser-check" > /data/local/tmp/chrome-command-line && chmod 644 /data/local/tmp/chrome-command-line && am set-debug-app --persistent com.android.chrome && am force-stop com.android.chrome`)
+	_, _ = runADBOnSerial(ctx, serial, "shell", "am", "start", "-n", "com.android.chrome/com.google.android.apps.chrome.Main", "-d", "about:blank")
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		if sock := findChromeDevToolsSocket(); sock != "" {
+			return sock, nil
 		}
 		select {
 		case <-ctx.Done():
@@ -370,7 +385,7 @@ func waitForAndroidChromeDevToolsSocket(ctx context.Context, serial string) (str
 		case <-time.After(1 * time.Second):
 		}
 	}
-	return "", errors.New("Android Chrome did not expose @chrome_devtools_remote within 15s (ensure Chrome is installed and unlocked)")
+	return "", errors.New("Android Chrome did not expose @chrome_devtools_remote within 20s (ensure Chrome is installed and unlocked)")
 }
 
 // RunAndroidStealthBrowse leases an idle VSPhone cloud device (using its clean
