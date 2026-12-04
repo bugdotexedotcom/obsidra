@@ -405,6 +405,27 @@ func intentAssetIDs(intent *db.Node) []int64 {
 	return p.AssetIDs
 }
 
+// filterAuthorizedIntentAssets applies the task scope gate fail-closed: an
+// authorization error or an explicit denial excludes the asset so foreign hosts
+// never leak into the worker prompt or AddAutoScope.
+func filterAuthorizedIntentAssets(assets []*db.Asset, allowFn func(host string) (bool, error)) []*db.Asset {
+	usable := assets[:0:0]
+	for _, a := range assets {
+		if a == nil {
+			continue
+		}
+		host := a.ScopeHost()
+		if host != "" && allowFn != nil {
+			allowed, err := allowFn(host)
+			if err != nil || !allowed {
+				continue
+			}
+		}
+		usable = append(usable, a)
+	}
+	return usable
+}
+
 func renderIntentTask(intent *db.Node) string {
 	base := fmt.Sprintf("\n\n[The intent you were given (your only task this time: do only this one, produce only facts, stop when done)]:\n%s\nintent id: %d (pass it when writing back with record_fact / report_finding)", string(intent.Payload), intent.ID)
 	var p map[string]any
@@ -556,17 +577,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 				// queued before that check (or payloads edited by hand) still reach a worker.
 				// A foreign anchor must never be shown as a target, never probed, and never
 				// used to widen this task's scope.
-				usable := assets[:0:0]
-				for _, a := range assets {
-					host := a.ScopeHost()
-					if host != "" {
-						if allowed, scopeErr := as.TaskAllowsHostAuthorized(taskID, host); scopeErr == nil && !allowed {
-							log.Printf("[scope] intent %d: skipping asset %d (%s) outside task %d authorized scope", intent.ID, a.ID, host, taskID)
-							continue
-						}
+				usable := filterAuthorizedIntentAssets(assets, func(host string) (bool, error) {
+					allowed, scopeErr := as.TaskAllowsHostAuthorized(taskID, host)
+					if scopeErr != nil {
+						log.Printf("[scope] intent %d: failing closed on scope check error for %s: %v", intent.ID, host, scopeErr)
+					} else if !allowed {
+						log.Printf("[scope] intent %d: skipping host %s outside task %d authorized scope", intent.ID, host, taskID)
 					}
-					usable = append(usable, a)
-				}
+					return allowed, scopeErr
+				})
 				if len(usable) > 0 {
 					if b, err := json.Marshal(usable); err == nil {
 						sysBody += "\n\nTarget assets corresponding to this intent's asset_ids:\n" + string(b)

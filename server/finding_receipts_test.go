@@ -31,7 +31,7 @@ func TestArtifactReceiptVerifiesArtifactDependentCommand(t *testing.T) {
 	receipt, err := executeArtifactReceipt(context.Background(), srv.Client(),
 		srv.URL+"/app.apk",
 		`grep -q "I want to believe" "$ARTIFACT_FILE" && cat "$ARTIFACT_FILE"`,
-		"the decrypted secret is I want to believe", 30*time.Second)
+		"the decrypted secret is I want to believe", 30*time.Second, nil)
 	// The expected text is not in the artifact, only the claim; this run must fail on the
 	// real artifact, which is the point: the command must print what it claims.
 	if err == nil {
@@ -42,7 +42,7 @@ func TestArtifactReceiptVerifiesArtifactDependentCommand(t *testing.T) {
 	receipt, err = executeArtifactReceipt(context.Background(), srv.Client(),
 		srv.URL+"/app.apk",
 		`test "$(head -n1 "$ARTIFACT_FILE")" = "I want to believe" && printf '%s\n' "verified: $(head -n1 "$ARTIFACT_FILE")"`,
-		"verified: I want to believe", 30*time.Second)
+		"verified: I want to believe", 30*time.Second, nil)
 	if err != nil {
 		t.Fatalf("artifact-dependent command was refused: %v", err)
 	}
@@ -65,7 +65,7 @@ func TestArtifactReceiptRefusesEchoOnlyCommand(t *testing.T) {
 	_, err := executeArtifactReceipt(context.Background(), srv.Client(),
 		srv.URL+"/app.apk",
 		`printf 'the secret is I want to believe\n'`,
-		"the secret is I want to believe", 30*time.Second)
+		"the secret is I want to believe", 30*time.Second, nil)
 	if err == nil {
 		t.Fatal("an echo-only command passed the mutation control")
 	}
@@ -79,7 +79,7 @@ func TestArtifactReceiptRequiresExpectedOutput(t *testing.T) {
 	srv := artifactServer(t, "unrelated bytes\n")
 	_, err := executeArtifactReceipt(context.Background(), srv.Client(),
 		srv.URL+"/app.apk",
-		`cat "$ARTIFACT_FILE"`, "a claim that is not there", 30*time.Second)
+		`cat "$ARTIFACT_FILE"`, "a claim that is not there", 30*time.Second, nil)
 	if err == nil {
 		t.Fatal("a command that never produced the claim passed")
 	}
@@ -98,8 +98,29 @@ func TestArtifactReceiptRefusesOffOriginRedirect(t *testing.T) {
 	t.Cleanup(redirect.Close)
 	_, err := executeArtifactReceipt(context.Background(), redirect.Client(),
 		redirect.URL+"/app.apk",
-		`cat "$ARTIFACT_FILE"`, "I want to believe", 30*time.Second)
+		`cat "$ARTIFACT_FILE"`, "I want to believe", 30*time.Second, nil)
 	if err == nil {
 		t.Fatal("an off-origin artifact redirect was followed")
+	}
+}
+
+// The receipt command is written by the reviewer model and executed by the host.
+// Before this guard it inherited os.Environ(): the server's own LLM keys, Postgres
+// DSN and master-key path were readable by model-authored bash. This is the same
+// executor class as the agent shell, so it must be tested the same way.
+func TestReceiptCommandDoesNotInheritServerSecrets(t *testing.T) {
+	const marker = "I want to believe"
+	srv := artifactServer(t, marker+"\n")
+	receipt, err := executeArtifactReceipt(context.Background(), srv.Client(),
+		srv.URL+"/app.apk",
+		`cat "$ARTIFACT_FILE"; env`,
+		marker, 30*time.Second, nil)
+	if err != nil {
+		t.Fatalf("artifact-dependent command was refused: %v", err)
+	}
+	for _, secret := range []string{"ANTHROPIC_API_KEY=", "OPENAI_API_KEY=", "OBSIDRA_PG_DSN=", "OBSIDRA_MASTER_KEY", "GPG_KEY="} {
+		if strings.Contains(receipt.OriginalOutput, secret) {
+			t.Fatalf("receipt command inherited server secret %q", secret)
+		}
 	}
 }

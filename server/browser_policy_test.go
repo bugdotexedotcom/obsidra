@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"obsidra/agent"
 	"obsidra/browser"
 	"obsidra/db"
 )
@@ -179,5 +180,88 @@ func TestBrowserApprovalFlowWiringAgainstLiveStore(t *testing.T) {
 	}
 	if status, awaiting := leaseRow(t); status != "active" || awaiting != "" {
 		t.Fatalf("lease after rejection = (%s, %s), want active", status, awaiting)
+	}
+}
+
+func TestBrowserActionAuthorizerResolvesActiveTaskLease(t *testing.T) {
+	key := []byte("unit-test-hmac-key-material-0099")
+	leaseState := map[int64]browser.LeaseState{
+		77: {Found: true, Status: db.BrowserLeaseStatusActive},
+	}
+	var enqueued int64
+	flow, err := browser.NewApprovalFlow(browser.ApprovalFlowDeps{
+		LoadLease: func(leaseID int64) (browser.LeaseState, error) {
+			return leaseState[leaseID], nil
+		},
+		AwaitApproval: func(leaseID int64, operationID string) error {
+			st := leaseState[leaseID]
+			st.Status = db.BrowserLeaseStatusAwaitingApproval
+			st.AwaitingOperation = operationID
+			leaseState[leaseID] = st
+			return nil
+		},
+		ClearApproval: func(leaseID int64, _ string) error {
+			st := leaseState[leaseID]
+			st.Status = db.BrowserLeaseStatusActive
+			st.AwaitingOperation = ""
+			leaseState[leaseID] = st
+			return nil
+		},
+		BlockLease: func(leaseID int64, _ string) error {
+			st := leaseState[leaseID]
+			st.Status = db.BrowserLeaseStatusBlocked
+			leaseState[leaseID] = st
+			return nil
+		},
+		ConsumeApproval: func(int64, string) error { return nil },
+		EnqueueApproval: func(_ context.Context, _ string, _ string, _ json.RawMessage) (int64, error) {
+			enqueued++
+			return enqueued, nil
+		},
+		ApprovalStatus: func(int64) (string, error) { return "pending", nil },
+		Key:            key,
+	})
+	if err != nil {
+		t.Fatalf("NewApprovalFlow: %v", err)
+	}
+
+	authorize := browserActionAuthorizerWithLookup(
+		flow,
+		func(leaseID int64) (int64, error) {
+			if leaseID == 77 {
+				return 42, nil
+			}
+			return 99, nil
+		},
+		func(taskID, intentID int64) (int64, error) {
+			if taskID == 42 && intentID == 9 {
+				return 77, nil
+			}
+			return 0, nil
+		},
+	)
+
+	// Without task context, a lease-less MCP call must still deny fail-closed.
+	if dec := authorize(context.Background(), "browser_evaluate", json.RawMessage(`{"function":"1+1"}`)); dec.Allowed || dec.Outcome != browser.OutcomeDenied {
+		t.Fatalf("no-task lease-less call = %+v, want fail-closed denial", dec)
+	}
+
+	// Inside a task run with NO active lease, it must still deny fail-closed.
+	noLeaseCtx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: 43, IntentID: 1})
+	if dec := authorize(noLeaseCtx, "browser_evaluate", json.RawMessage(`{"function":"1+1"}`)); dec.Allowed || dec.Outcome != browser.OutcomeDenied {
+		t.Fatalf("task without active lease = %+v, want fail-closed denial", dec)
+	}
+
+	// Inside a task run WITH an active lease, standard Playwright MCP args (no lease_id)
+	// must bind to the task/intent's active lease instead of failing with "no lease".
+	taskCtx := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: 42, IntentID: 9})
+	dec := authorize(taskCtx, "browser_evaluate", json.RawMessage(`{"function":"document.domain"}`))
+	if dec.Outcome != browser.OutcomeApprovalRequired || dec.OperationID == "" {
+		t.Fatalf("active-lease task call = %+v, want APPROVAL_REQUIRED bound to lease 77", dec)
+	}
+
+	// Explicit foreign lease_id must still be rejected.
+	if foreign := authorize(taskCtx, "browser_evaluate", json.RawMessage(`{"function":"1","lease_id":88}`)); foreign.Allowed || foreign.Outcome != browser.OutcomeDenied || !strings.Contains(foreign.Message, "another task") {
+		t.Fatalf("foreign explicit lease = %+v, want another-task denial", foreign)
 	}
 }

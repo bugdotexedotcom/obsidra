@@ -440,3 +440,22 @@ func TestNestedBrowserSensitiveCallDeniedInEveryPermissionModeIncludingDeferred(
 		t.Fatalf("authorized deferred call backend calls = %v, want exactly browser_evaluate", calls)
 	}
 }
+
+func TestBrowserSensitiveCallFilterNoLeaseGuidanceUsesValidOpenAction(t *testing.T) {
+	prior := CurrentAuthorizeBrowserAction()
+	t.Cleanup(func() { SetAuthorizeBrowserAction(prior) })
+	SetAuthorizeBrowserAction(func(context.Context, string, json.RawMessage) browser.ActionDecision {
+		return browser.ActionDenied("browser action has no lease; sensitive browser actions are only available through a held lease")
+	})
+
+	verdict := BrowserSensitiveCallFilter()(t.Context(), "browser", "browser_evaluate", json.RawMessage(`{"function":"1+1"}`))
+	if verdict.Allowed || !verdict.Sensitive {
+		t.Fatalf("no-lease verdict = %+v, want denied sensitive", verdict)
+	}
+	if strings.Contains(verdict.Reason, `action="acquire"`) {
+		t.Fatalf("no-lease guidance must not recommend nonexistent action=acquire: %q", verdict.Reason)
+	}
+	if !strings.Contains(verdict.Reason, `browser_session(action="open"`) {
+		t.Fatalf("no-lease guidance must recommend browser_session(action=\"open\"...): %q", verdict.Reason)
+	}
+}

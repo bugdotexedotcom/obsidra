@@ -23,7 +23,7 @@ guessing credentials:
 the host and role. Registration creates a disposable inbox, saves the account to
 the shared registry under this task, and ` + "`verify`" + `/` + "`email_check`" + ` confirm
 the link. Respect the 60s per-target cooldown and the 8-accounts-per-target cap,
-never bulk-register, and drive the account through ` + "`browser_session`" + ` (acquire a
+never bulk-register, and drive the account through ` + "`browser_session`" + ` (call ` + "`browser_session(action=\"open\")`" + ` to open a
 lease BEFORE calling browser_evaluate/browser_fill_form) or the recorded traffic
 tools. If register reports "rate limited", wait the stated retry-after and retry
 once; if it reports a provider status or a malformed response, record the blocked

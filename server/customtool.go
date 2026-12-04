@@ -170,6 +170,10 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	testID := strconv.FormatInt(time.Now().UnixNano(), 10)
 	testRoot := filepath.Join(s.m.dir, "customtool-test", testID)
 	_ = os.MkdirAll(testRoot, 0o700)
+	// A per-test root is needed for isolation, but it must not outlive the test:
+	// the uid is derived from the path, so a leak strands a permanently orphaned
+	// uid-owned tree on every Test click.
+	defer os.RemoveAll(testRoot)
 	sb := agent.SandboxIdentityForCustomTool(s.m.dir, testRoot)
 	sb.Prepare()
 	sb.Own(filepath.Join(testRoot, ".tools"))

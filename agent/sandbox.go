@@ -93,8 +93,6 @@ func SandboxIdentityForCustomTool(dataDir, rootDir string) SandboxIdentity {
 	h := fnv.New32a()
 	_, _ = h.Write([]byte(rootDir))
 	uid := sandboxToolUIDBase + int(h.Sum32()%sandboxToolUIDSpan)
-	toolDir := filepath.Join(dataDir, "customtool-test")
-	_ = toolDir
 	return SandboxIdentity{
 		UID:     uid,
 		GID:     uid,
@@ -169,6 +167,32 @@ func PrepareSessionRunDir(dataDir, sessionID, dir string) {
 	_ = os.MkdirAll(dir, 0o700)
 	_ = os.Chmod(dir, 0o700)
 	_ = os.Chown(dir, id.UID, id.GID)
+}
+
+// HardenSkillsDir makes the skills tree root-owned and world-readable but not
+// world-writable, so a sandboxed agent can load skills yet cannot poison a later
+// task. Only meaningful on a uid-enforcing filesystem (named volumes, Linux binds).
+func HardenSkillsDir(dir string) {
+	if dir == "" || sandboxDisabledByEnv() || os.Geteuid() != 0 {
+		return
+	}
+	if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
+		return
+	}
+	_ = os.Chown(dir, 0, 0)
+	_ = os.Chmod(dir, 0o755)
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.Type()&os.ModeSymlink != 0 {
+			return nil
+		}
+		_ = os.Chown(p, 0, 0)
+		if d.IsDir() {
+			_ = os.Chmod(p, 0o755)
+		} else {
+			_ = os.Chmod(p, 0o644)
+		}
+		return nil
+	})
 }
 
 // HardenDataDirLayout removes cross-task and control-plane reads that the old

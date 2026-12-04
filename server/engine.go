@@ -516,6 +516,20 @@ func transitionIntentState(store *db.ExplorationStore, intentID int64, expected,
 	return nil
 }
 
+func shouldMarkCoverageForSettlement(state string) bool {
+	return strings.TrimSpace(state) == "done"
+}
+
+func intentInputIDOf(payload json.RawMessage) int64 {
+	var p struct {
+		InputID int64 `json:"input_id"`
+	}
+	if json.Unmarshal(payload, &p) != nil || p.InputID <= 0 {
+		return 0
+	}
+	return p.InputID
+}
+
 // settleIntentTerminal persists a terminal state through the compare-and-set and
 // only then records its reason. SetIntentBlockedReason changes the state to
 // blocked as a side effect; calling it first made every exhausted/blocked
@@ -524,16 +538,20 @@ func settleIntentTerminal(store *db.ExplorationStore, intentID int64, state, rea
 	if err := transitionIntentState(store, intentID, "running", state); err != nil {
 		return err
 	}
-	// Coverage ledger: mark the intent's vulnerability class against every canonical
-	// input on the routes it was anchored to, so the untested-input backlog the planner
-	// dispatches from shrinks with real work instead of staying at 100% forever. Best
-	// effort: a ledger miss must never fail the intent settlement.
-	if store != nil && store.DB() != nil {
+	// Coverage ledger: mark tested_classes ONLY on completed ("done") intents so
+	// blocked, timed-out, stopped, or no-write exhausted runs never falsely hide
+	// untested parameters. When the intent targets a specific input_id, mark only
+	// that parameter rather than every input on the route.
+	if shouldMarkCoverageForSettlement(state) && store != nil && store.DB() != nil {
 		if node, nerr := store.GetNode(intentID); nerr == nil && node != nil {
 			class := intentClassOf(node.Payload)
 			taskID, terr := store.TaskID()
 			if class != "" && terr == nil && taskID > 0 {
-				if _, merr := store.DB().MarkInputsTestedForIntent(context.Background(), taskID, intentID, class); merr != nil {
+				if inputID := intentInputIDOf(node.Payload); inputID > 0 {
+					if _, merr := store.DB().MarkInputTested(context.Background(), taskID, inputID, class); merr != nil {
+						log.Printf("[coverage] mark input %d tested for intent %d: %v", inputID, intentID, merr)
+					}
+				} else if _, merr := store.DB().MarkInputsTestedForIntent(context.Background(), taskID, intentID, class); merr != nil {
 					log.Printf("[coverage] mark inputs tested for intent %d: %v", intentID, merr)
 				}
 			}
@@ -687,7 +705,9 @@ type writeGate struct {
 // worker calls (Bash, WebFetch, MCP tools, traffic, search) is a probe: it cost budget
 // without putting a fact, asset or finding in the graph.
 var writeTools = map[string]bool{
-	"report_finding": true, "record_fact": true, "upsert_asset": true,
+	"report_finding": true, "record_fact": true, "upsert_asset": true, "insert_assets": true,
+	"record_capability": true, "propose_hypothesis": true, "upsert_hypothesis": true,
+	"record_coverage": true, "update_finding_escalation": true, "record_learning": true,
 	"add_hint": true, "add_task_hint": true, "set_goals": true,
 	"prove_goal": true, "goal_met": true, "add_task_scope": true,
 	"bind_finding_traffic": true, "update_finding_report": true,

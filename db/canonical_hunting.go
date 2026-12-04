@@ -493,14 +493,23 @@ RETURNING id`,
 	if err != nil {
 		return 0, err
 	}
-	// A lead filed already terminal (a refuted/blocked direction) takes its
-	// coordinates out of the backlog immediately, the same as a close.
-	if state == "refuted" || state == "blocked" {
+	// A lead filed already refuted takes its coordinates out of the backlog
+	// immediately; blocked leads (WAF/auth/rate-limit/budget) must NOT mark
+	// coordinates tested so temporary blockers never suppress retries.
+	if shouldMarkHypothesisCoordinatesTested(state) {
 		h.ID = id
 		h.VulnClass = strings.TrimSpace(h.VulnClass)
 		d.markHypothesisCoordinatesTested(ctx, h)
 	}
 	return id, nil
+}
+
+// shouldMarkHypothesisCoordinatesTested reports whether a hypothesis state proves
+// the direction was actually tested and disproven. Only "refuted" qualifies:
+// "blocked" means WAF, auth expiry, rate limiting, tool errors, or budget stopped
+// testing before the direction was exercised.
+func shouldMarkHypothesisCoordinatesTested(state string) bool {
+	return strings.TrimSpace(state) == "refuted"
 }
 
 // blockingTerminalCauses classify a closed hypothesis as blocked (could not test)
@@ -561,7 +570,9 @@ WHERE id=$1 AND state NOT IN ('refuted','blocked')`, id, state, utf8Clean(closeR
 	if err != nil {
 		return Hypothesis{}, err
 	}
-	d.markHypothesisCoordinatesTested(ctx, h)
+	if shouldMarkHypothesisCoordinatesTested(h.State) {
+		d.markHypothesisCoordinatesTested(ctx, h)
+	}
 	return h, nil
 }
 
@@ -936,6 +947,29 @@ ORDER BY id DESC LIMIT 1000`, taskID)
 		}
 	}
 	return synced, nil
+}
+
+// MarkInputTested records one intent's vulnerability class against a single
+// specific canonical input (when the intent targeted input_id directly), so
+// testing one parameter does not falsely mark unrelated parameters on the route.
+func (d *DB) MarkInputTested(ctx context.Context, taskID, inputID int64, class string) (int, error) {
+	if d == nil || taskID <= 0 || inputID <= 0 {
+		return 0, nil
+	}
+	class = NormalizeIntentClass(class)
+	if class == "" {
+		return 0, nil
+	}
+	res, err := d.ExecContext(ctx, `
+UPDATE canonical_inputs
+SET tested_classes = (SELECT array(SELECT DISTINCT c FROM unnest(tested_classes || ARRAY[$3]::text[]) AS c)),
+    last_seen_at = now()
+WHERE task_id = $1 AND id = $2 AND NOT ($3 = ANY(tested_classes))`, taskID, inputID, class)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
 }
 
 // MarkInputsTestedForIntent records one intent's vulnerability class against every

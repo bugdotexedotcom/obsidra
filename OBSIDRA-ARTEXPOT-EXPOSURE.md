@@ -140,3 +140,57 @@ DENIED /app/data/.keys/jwt.key  master.key  /root/.obsidra/vault  /app/data/tran
   proven at the executor level (the custom-tool command path runs the identical
   `actool.NewBash()` under a `ToolContext` carrying the sandbox markers) but not yet
   observed in a real task transcript.
+
+## Correction: the "systematic audit" was not systematic
+
+`ef2ef14` claimed "systematic audit of every process-spawn site with model-authored
+content". It audited one file. Re-enumerating the spawn sites found a third executor,
+and it is the one that is unambiguously reachable by a target.
+
+`record_artifact_receipt` is a **model-callable agent tool** (`server/orchestration.go:92`).
+Its `command` argument is authored by the reviewer model, and the host ran it with:
+
+```go
+cmd := exec.CommandContext(ctx, "bash", "-lc", command)
+cmd.Env = append(os.Environ(), "ARTIFACT_FILE=...")   // full server env, as root
+```
+
+That is the same defect as the custom-tool runner, on a route a target can steer. A
+prompt-injected artifact can make the reviewer's "proof command" read
+`/app/data/.keys/jwt.key` or the provider keys into the recorded receipt output, which
+flows back into the model context and the evidence store.
+
+Fixed the same way as the other two: `actool.ChildEnv(sandboxEnv)` plus
+`actool.ApplyToCommand`, with `sandboxEnv` built from the finding's own task
+(`SandboxIdentityForTask`), and the staging dir/files handed to that uid
+(`OwnSandboxPath`) so the sandboxed command can still read what it must test.
+
+Red/green, run **inside the deployed container** (which really holds the secrets):
+
+```
+red   (os.Environ)   FAIL  receipt command inherited server secret "ANTHROPIC_API_KEY="
+green (ChildEnv)     PASS
+control              env | grep -c '^\(ANTHROPIC_API_KEY\|OPENAI_API_KEY\|OBSIDRA_PG_DSN\|OBSIDRA_MASTER_KEY\|GPG_KEY\)=' → 4
+```
+
+## Two regressions this commit set introduced
+
+1. **`./skills:/app/skills:ro` broke the server's own skill writes.** Live:
+   `POST /api/skills` → `HTTP 500 mkdir /app/skills/…: read-only file system`, which
+   also breaks `PUT /api/skills/{name}/files/...` and the Auto agent's
+   `create_skill`/`update_skill`. The "nothing broke" evidence never exercised the
+   write paths that had just been frozen. The mount is writable again; the tree is
+   hardened root-owned 0755 (`HardenSkillsDir`) so sandboxed agents can load skills but
+   not poison them. That enforcement needs a uid-honouring filesystem, so it is
+   advisory on macOS dev bind mounts — the same caveat that motivated named volumes.
+2. **Every custom-tool Test click stranded a directory and an orphan uid.** The per-test
+   root is `customtool-test/<unixnano>` and the uid is derived from that path, so each
+   click created a tree owned by a uid that is never reused. Three had already
+   accumulated. Now removed with `defer os.RemoveAll(testRoot)`; verified a test leaves
+   the directory count unchanged.
+
+## Re-verified after correction
+
+Race-clean (`go test -race ./agent/ ./requestpolicy/`), `go build`/`go vet` clean,
+37/37 root + 16/16 SDK + 19/19 python, skill create 201, custom-tool script runs
+(`output=1`, dirs before=after), receipt executor red/green as above.

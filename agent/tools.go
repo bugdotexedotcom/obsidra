@@ -653,8 +653,8 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				"note":                "Dispatched intents per vulnerability class this task. A diverse portfolio finds more bugs: when dispatching new intents, prefer classes in recommended_untested_classes or never_attempted whose priors fit the target over re-dispatching the same class.",
 			}
 			if t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
-				if routes, _, _, rerr := t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 150); rerr == nil && len(routes) > 0 {
-					if recs := RecommendUntestedClasses(routes, classCounts); len(recs) > 0 {
+				if routes, inputs, _, rerr := t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 150); rerr == nil && len(routes) > 0 {
+					if recs := RecommendUntestedClassesForSurface(routes, inputs, classCounts); len(recs) > 0 {
 						classCov["recommended_untested_classes"] = recs
 					}
 				}

@@ -76,3 +76,42 @@ func TestRecommendUntestedClassesMatchesObservedSignals(t *testing.T) {
 		}
 	}
 }
+
+func TestRecommendUntestedClassesForSurfaceDoesNotSuppressGloballyAcrossHosts(t *testing.T) {
+	routes := []db.CanonicalRoute{
+		{ID: 1, Authority: "auth-us.target.com", Method: "GET", PathTemplate: "/oauth/authorize"},
+		{ID: 2, Authority: "auth-eu.target.com", Method: "GET", PathTemplate: "/oauth/authorize"},
+		{ID: 3, Authority: "pay.target.com", Method: "POST", PathTemplate: "/v1/billing/redeem"},
+		{ID: 4, Authority: "promo.target.com", Method: "POST", PathTemplate: "/v1/coupon/claim"},
+	}
+	inputs := []db.CanonicalInput{
+		{ID: 10, RouteID: 1, ParamName: "redirect_uri", TestedClasses: []string{"oauth-oidc"}},
+		{ID: 11, RouteID: 2, ParamName: "redirect_uri", TestedClasses: nil},
+		{ID: 12, RouteID: 3, ParamName: "code", TestedClasses: []string{"race-condition"}},
+		{ID: 13, RouteID: 4, ParamName: "code", TestedClasses: nil},
+	}
+	// One dispatched oauth-oidc and one race-condition globally must NOT suppress
+	// recommendations when another host/route still has untested inputs for those classes.
+	dispatched := map[string]int{"oauth-oidc": 1, "race-condition": 1}
+	recs := RecommendUntestedClassesForSurface(routes, inputs, dispatched)
+	got := map[string]bool{}
+	for _, r := range recs {
+		got[r["class"]] = true
+	}
+	if !got["oauth-oidc"] {
+		t.Fatalf("oauth-oidc must remain recommended while auth-eu.target.com input is untested; got %v", recs)
+	}
+	if !got["race-condition"] {
+		t.Fatalf("race-condition must remain recommended while promo.target.com input is untested; got %v", recs)
+	}
+
+	// Once all matching inputs carry the class, it must drop off.
+	inputs[1].TestedClasses = []string{"oauth-oidc"}
+	inputs[3].TestedClasses = []string{"race-condition"}
+	recsDone := RecommendUntestedClassesForSurface(routes, inputs, dispatched)
+	for _, r := range recsDone {
+		if r["class"] == "oauth-oidc" || r["class"] == "race-condition" {
+			t.Fatalf("fully tested class %q must not stay recommended; got %v", r["class"], recsDone)
+		}
+	}
+}

@@ -103,9 +103,13 @@ services:
       # filesystems: the per-task uid sandbox is enforced by the kernel.
       - obsidra-data:/app/data
       - obsidra-home:/root/.obsidra
-      # Skills are content, not secrets: keep them editable on the host but
-      # mount read-only so a target cannot poison later tasks.
-      - ./skills:/app/skills:ro
+      # Skills are content, not secrets and are written by the server's own API
+      # (POST /api/skills, the Auto agent's create_skill), so this mount must stay
+      # writable - a :ro mount made those routes fail with EROFS. Agent shells still
+      # cannot poison it: skills are hardened to root-owned 0755 and agents run as
+      # per-task uids. That enforcement needs a uid-honouring filesystem, so on
+      # macOS dev bind mounts it is advisory only (see EGRESS-HYGIENE.md).
+      - ./skills:/app/skills
       # Obscura launches one browser container per lease through the host Docker
       # daemon. Agent commands run as per-task uids with no supplementary groups
       # and cannot open this root:root 0660 socket.

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -196,19 +197,30 @@ func routeWorkerSkillsBlock(intent *db.Node) string {
 }
 
 // RecommendUntestedClasses inspects observed canonical routes for a task and returns
-// modern high-EV bug-bounty classes that fit observed target signals yet have 0
-// dispatched intents so far.
+// modern high-EV bug-bounty classes that fit observed target signals yet have not
+// been covered across matching routes/hosts.
 func RecommendUntestedClasses(routes []db.CanonicalRoute, dispatched map[string]int) []map[string]string {
+	return RecommendUntestedClassesForSurface(routes, nil, dispatched)
+}
+
+// RecommendUntestedClassesForSurface checks per-route canonical input tested_classes
+// (when present) and distinct matching hosts (when inputs are absent), so dispatching
+// a class once on one host never suppresses recommendations for untouched hosts/routes.
+func RecommendUntestedClassesForSurface(routes []db.CanonicalRoute, inputs []db.CanonicalInput, dispatched map[string]int) []map[string]string {
 	if len(routes) == 0 {
 		return nil
 	}
-	hasOAuth := false
-	hasGraphQL := false
-	hasMutatingState := false
-	hasJSONWrite := false
-	hasUpload := false
-	hasCDNOrProxy := false
-	hasRedirectParam := false
+	inputsByRoute := map[int64][]db.CanonicalInput{}
+	for _, in := range inputs {
+		if in.RouteID > 0 {
+			inputsByRoute[in.RouteID] = append(inputsByRoute[in.RouteID], in)
+		}
+	}
+
+	matchedRoutes := map[string][]db.CanonicalRoute{}
+	recordMatch := func(class string, r db.CanonicalRoute) {
+		matchedRoutes[class] = append(matchedRoutes[class], r)
+	}
 
 	for _, r := range routes {
 		p := strings.ToLower(r.PathTemplate)
@@ -217,64 +229,101 @@ func RecommendUntestedClasses(routes []db.CanonicalRoute, dispatched map[string]
 		ct := strings.ToLower(r.ContentType)
 
 		if strings.Contains(p, "oauth") || strings.Contains(p, "authorize") || strings.Contains(p, "callback") || strings.Contains(p, "sso") || strings.Contains(p, "oidc") || strings.Contains(a, "auth") {
-			hasOAuth = true
+			recordMatch("oauth-oidc", r)
 		}
 		if strings.Contains(p, "graphql") || strings.Contains(ct, "graphql") {
-			hasGraphQL = true
+			recordMatch("graphql", r)
 		}
 		if (m == "POST" || m == "PUT" || m == "PATCH") &&
 			(strings.Contains(p, "transfer") || strings.Contains(p, "redeem") || strings.Contains(p, "coupon") ||
 				strings.Contains(p, "billing") || strings.Contains(p, "credit") || strings.Contains(p, "checkout") ||
 				strings.Contains(p, "invite") || strings.Contains(p, "enrol") || strings.Contains(p, "claim") || strings.Contains(p, "order")) {
-			hasMutatingState = true
+			recordMatch("race-condition", r)
 		}
 		if (m == "PUT" || m == "PATCH" || m == "POST") &&
 			(strings.Contains(p, "profile") || strings.Contains(p, "account") || strings.Contains(p, "user") ||
 				strings.Contains(p, "member") || strings.Contains(p, "org") || strings.Contains(p, "team") || strings.Contains(p, "settings")) {
-			hasJSONWrite = true
+			recordMatch("mass-assignment", r)
 		}
 		if strings.Contains(p, "upload") || strings.Contains(p, "import") || strings.Contains(p, "avatar") || strings.Contains(p, "attachment") || strings.Contains(ct, "multipart") {
-			hasUpload = true
+			recordMatch("file-upload", r)
 		}
 		if strings.Contains(a, "cdn") || strings.Contains(a, "cloudfront") || strings.Contains(a, "vercel") || strings.Contains(a, "fastly") || strings.Contains(p, "/static") || strings.Contains(p, "/assets") {
-			hasCDNOrProxy = true
+			recordMatch("cache-poisoning", r)
 		}
 		if strings.Contains(p, "redirect") || strings.Contains(p, "return") || strings.Contains(p, "next") || strings.Contains(p, "login") {
-			hasRedirectParam = true
+			recordMatch("open-redirect", r)
 		}
+	}
+
+	inputHasClass := func(in db.CanonicalInput, class string) bool {
+		for _, tc := range in.TestedClasses {
+			if db.NormalizeIntentClass(tc) == class {
+				return true
+			}
+		}
+		return false
+	}
+
+	hasUntestedSurface := func(class string, rs []db.CanonicalRoute) (bool, int) {
+		if len(rs) == 0 {
+			return false, 0
+		}
+		// When canonical inputs exist for matching routes, trust per-input tested_classes.
+		sawInputs := false
+		untestedInputs := 0
+		hosts := map[string]bool{}
+		for _, r := range rs {
+			if h := strings.ToLower(strings.TrimSpace(r.Authority)); h != "" {
+				hosts[h] = true
+			}
+			if ins := inputsByRoute[r.ID]; len(ins) > 0 {
+				sawInputs = true
+				for _, in := range ins {
+					if !inputHasClass(in, class) {
+						untestedInputs++
+					}
+				}
+			}
+		}
+		if sawInputs {
+			return untestedInputs > 0, untestedInputs
+		}
+		// Without canonical inputs, require at least one dispatch per distinct matching host.
+		targetCount := len(hosts)
+		if targetCount < 1 {
+			targetCount = 1
+		}
+		rem := targetCount - dispatched[class]
+		return rem > 0, rem
 	}
 
 	var recs []map[string]string
 	add := func(class, reason string) {
-		if dispatched[class] > 0 {
-			return
+		rs := matchedRoutes[class]
+		if ok, rem := hasUntestedSurface(class, rs); ok {
+			if rem > 1 && dispatched[class] > 0 {
+				reason = fmt.Sprintf("%s (%d matching routes/inputs still untested for %s)", reason, rem, class)
+			}
+			recs = append(recs, map[string]string{"class": class, "reason": reason})
 		}
-		recs = append(recs, map[string]string{"class": class, "reason": reason})
 	}
-	if hasOAuth {
-		add("oauth-oidc", "OAuth/OIDC/SSO routes observed; test redirect_uri bypass, state/PKCE omission, audience/client confusion, and account-linking takeover.")
-	}
-	if hasMutatingState {
-		add("race-condition", "State-mutating workflow routes observed (transfer/billing/coupon/invite/enrol/claim); test single-packet parallel TOCTOU double-spend or duplicate grant.")
-	}
-	if hasGraphQL {
-		add("graphql", "GraphQL endpoint observed; test introspection/field suggestion, batching rate-limit bypass, and nested field-level authorization (BOLA/BFLA).")
-	}
-	if hasJSONWrite {
-		add("mass-assignment", "Account/org/settings write endpoints observed; test injecting privileged JSON fields (role, is_admin, plan, org_id, verified, balance).")
-	}
-	if hasCDNOrProxy {
-		add("cache-poisoning", "CDN/proxy-backed hosts observed; test unkeyed headers (X-Forwarded-Host, X-Original-URL) and web cache deception path delimiters (/me.css, /me;a.js).")
-	}
-	if hasUpload {
-		add("file-upload", "Upload/import routes observed; test polyglot/SVG/HTML XSS, path traversal in filename, SSRF via remote import URL, and storage ACL bypass.")
-	}
-	if hasRedirectParam {
-		add("open-redirect", "Login/redirect routes observed; test open redirect chaining with OAuth redirect_uri or token leakage via Referer.")
-	}
+	add("oauth-oidc", "OAuth/OIDC/SSO routes observed; test redirect_uri bypass, state/PKCE omission, audience/client confusion, and account-linking takeover.")
+	add("race-condition", "State-mutating workflow routes observed (transfer/billing/coupon/invite/enrol/claim); test single-packet parallel TOCTOU double-spend or duplicate grant.")
+	add("graphql", "GraphQL endpoint observed; test introspection/field suggestion, batching rate-limit bypass, and nested field-level authorization (BOLA/BFLA).")
+	add("mass-assignment", "Account/org/settings write endpoints observed; test injecting privileged JSON fields (role, is_admin, plan, org_id, verified, balance).")
+	add("cache-poisoning", "CDN/proxy-backed hosts observed; test unkeyed headers (X-Forwarded-Host, X-Original-URL) and web cache deception path delimiters (/me.css, /me;a.js).")
+	add("file-upload", "Upload/import routes observed; test polyglot/SVG/HTML XSS, path traversal in filename, SSRF via remote import URL, and storage ACL bypass.")
+	add("open-redirect", "Login/redirect routes observed; test open redirect chaining with OAuth redirect_uri or token leakage via Referer.")
 	if len(routes) >= 10 {
-		add("cors", "Multi-endpoint API surface observed; test reflected Origin/null/subdomain-prefix CORS with Access-Control-Allow-Credentials: true on authenticated JSON routes.")
-		add("request-smuggling", "Multi-tier web surface observed; test HTTP/1.1 CL.TE/TE.CL and H2.CL desync or front-end/back-end path normalization mismatches (..;/, %2f).")
+		for _, broad := range []struct{ class, reason string }{
+			{"cors", "Multi-endpoint API surface observed; test reflected Origin/null/subdomain-prefix CORS with Access-Control-Allow-Credentials: true on authenticated JSON routes."},
+			{"request-smuggling", "Multi-tier web surface observed; test HTTP/1.1 CL.TE/TE.CL and H2.CL desync or front-end/back-end path normalization mismatches (..;/, %2f)."},
+		} {
+			if dispatched[broad.class] == 0 {
+				recs = append(recs, map[string]string{"class": broad.class, "reason": broad.reason})
+			}
+		}
 	}
 	return recs
 }

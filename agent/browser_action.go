@@ -77,7 +77,7 @@ func BrowserSensitiveCallFilter() mcphttp.SensitiveCallFilter {
 		reason := fmt.Sprintf("browser tool %s was not authorized: %s", tool, decision.Message)
 		if strings.Contains(strings.ToLower(decision.Message), "no lease") ||
 			strings.Contains(strings.ToLower(decision.Message), "lease is released") {
-			reason += ` — call browser_session(action="acquire") first to open an active browser lease instead of launching raw Chromium via Bash`
+			reason += ` — call browser_session(action="open", url="<target-url>") first to open an active browser lease instead of launching raw Chromium via Bash`
 		}
 		if decision.Outcome == browser.OutcomeApprovalRequired {
 			reason = fmt.Sprintf("APPROVAL_REQUIRED: browser tool %s needs explicit approval (operation %s); the call was not sent",

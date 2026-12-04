@@ -173,6 +173,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	// Make the data tree private to the server before any agent can run: the
 	// per-task sandbox uids can only read their own task/session directory.
 	agent.HardenDataDirLayout(dataDir)
+	agent.HardenSkillsDir(skillDir)
 	s := &Server{m: m, engine: NewEngine(m), ctx: ctx, skillDir: skillDir, jwtKey: key, jumpKey: jumpEncKey(key), chatBusy: map[string]bool{},
 		chatCancel: map[string]context.CancelCauseFunc{}, triggerQ: map[string][]triggeredRun{},
 		triggerActive: map[string]int{}, triggerCfg: map[string]triggerBehavior{},

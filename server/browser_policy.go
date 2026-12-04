@@ -279,6 +279,30 @@ func wireBrowserPolicy(m *Manager) {
 // task context (chat sessions) keep naming a lease explicitly, and the
 // human approving sees the tool input either way.
 func browserActionAuthorizer(pg *pgdb.DB, flow *browser.ApprovalFlow) agent.BrowserActionAuthorizer {
+	lookupTaskOwner := func(leaseID int64) (int64, error) {
+		var leaseTask int64
+		err := pg.QueryRow(`SELECT task_id FROM browser_leases WHERE id=$1`, leaseID).Scan(&leaseTask)
+		return leaseTask, err
+	}
+	lookupActiveLease := func(taskID, intentID int64) (int64, error) {
+		var leaseID int64
+		err := pg.QueryRow(`SELECT id FROM browser_leases
+WHERE task_id=$1 AND status IN ('active','awaiting_approval','degraded','blocked')
+ORDER BY (CASE WHEN $2 > 0 AND intent_id = $2 THEN 0 ELSE 1 END), id DESC
+LIMIT 1`, taskID, intentID).Scan(&leaseID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, nil
+		}
+		return leaseID, err
+	}
+	return browserActionAuthorizerWithLookup(flow, lookupTaskOwner, lookupActiveLease)
+}
+
+func browserActionAuthorizerWithLookup(
+	flow *browser.ApprovalFlow,
+	lookupTaskOwner func(leaseID int64) (int64, error),
+	lookupActiveLease func(taskID, intentID int64) (int64, error),
+) agent.BrowserActionAuthorizer {
 	return func(ctx context.Context, action string, metadata json.RawMessage) browser.ActionDecision {
 		var hint struct {
 			LeaseID int64 `json:"lease_id"`
@@ -286,13 +310,21 @@ func browserActionAuthorizer(pg *pgdb.DB, flow *browser.ApprovalFlow) agent.Brow
 		if len(metadata) > 0 {
 			_ = json.Unmarshal(metadata, &hint)
 		}
+		ri := agent.RunInfoFrom(ctx)
 		if hint.LeaseID > 0 {
-			if taskID := agent.RunInfoFrom(ctx).TaskID; taskID > 0 {
-				var leaseTask int64
-				err := pg.QueryRow(`SELECT task_id FROM browser_leases WHERE id=$1`, hint.LeaseID).Scan(&leaseTask)
-				if err != nil || leaseTask != taskID {
+			if ri.TaskID > 0 && lookupTaskOwner != nil {
+				leaseTask, err := lookupTaskOwner(hint.LeaseID)
+				if err != nil || leaseTask != ri.TaskID {
 					return browser.ActionDenied("browser lease " + strconv.FormatInt(hint.LeaseID, 10) + " belongs to another task")
 				}
+			}
+		} else if ri.TaskID > 0 && lookupActiveLease != nil {
+			// Standard Playwright MCP tools (browser_evaluate, browser_fill_form,
+			// browser_type, etc.) do not accept a lease_id argument in their schema.
+			// Bind them automatically to the task/intent's active held lease when
+			// one exists; fail closed when the task holds no active lease.
+			if activeLeaseID, err := lookupActiveLease(ri.TaskID, ri.IntentID); err == nil && activeLeaseID > 0 {
+				hint.LeaseID = activeLeaseID
 			}
 		}
 		return flow.Authorize(ctx, hint.LeaseID, action, metadata)

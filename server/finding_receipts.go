@@ -110,12 +110,17 @@ func fetchArtifact(ctx context.Context, client *http.Client, rawURL string) ([]b
 // The command is authored by the reviewer and runs with the same authority the agent
 // already has inside this container; the host's contribution is that IT runs it, records
 // the output and compares it against the mutation.
-func runArtifactCommand(ctx context.Context, artifactPath, artifactSHA, command string, timeout time.Duration) (string, error) {
+func runArtifactCommand(ctx context.Context, artifactPath, artifactSHA, command string, timeout time.Duration, sandboxEnv []string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "bash", "-lc", command)
 	cmd.Dir = filepath.Dir(artifactPath)
-	cmd.Env = append(os.Environ(), "ARTIFACT_FILE="+artifactPath, "ARTIFACT_SHA256="+artifactSHA)
+	// The command is authored by the reviewer MODEL, so this is an executor exactly
+	// like the agent shell: never os.Environ() (that hands the server's LLM keys, PG
+	// DSN and master-key path to model-written bash), and drop to the task's sandbox
+	// uid so the run cannot read another task's evidence or the docker socket.
+	cmd.Env = append(actool.ChildEnv(sandboxEnv), "ARTIFACT_FILE="+artifactPath, "ARTIFACT_SHA256="+artifactSHA)
+	actool.ApplyToCommand(cmd, sandboxEnv)
 	var out strings.Builder
 	capped := &capsWriter{w: &out, limit: receiptMaxOutputBytes}
 	cmd.Stdout = capped
@@ -190,7 +195,7 @@ func decoyArtifact(src []byte) []byte {
 
 // executeArtifactReceipt runs the receipt experiment: fetch, prove the expected output from
 // the real bytes, then prove the same command does NOT reproduce it from the mutated bytes.
-func executeArtifactReceipt(ctx context.Context, client *http.Client, artifactURL, command, expected string, timeout time.Duration) (*artifactReceiptRun, error) {
+func executeArtifactReceipt(ctx context.Context, client *http.Client, artifactURL, command, expected string, timeout time.Duration, sandboxEnv []string) (*artifactReceiptRun, error) {
 	command = strings.TrimSpace(command)
 	expected = strings.TrimSpace(expected)
 	if command == "" {
@@ -211,11 +216,17 @@ func executeArtifactReceipt(ctx context.Context, client *http.Client, artifactUR
 		return nil, fmt.Errorf("receipt temp dir unavailable")
 	}
 	defer os.RemoveAll(dir)
+	// Hand the staging dir to the sandbox uid before anything is written: the root
+	// server stages the bytes, the sandboxed command reads and tests them.
+	if sb := actool.SandboxFromEnv(sandboxEnv); sb != nil && os.Geteuid() == 0 {
+		_ = os.Chown(dir, int(sb.UID), int(sb.GID))
+	}
 	realPath := filepath.Join(dir, "artifact")
 	if err := os.WriteFile(realPath, artifact, 0o600); err != nil {
 		return nil, fmt.Errorf("receipt artifact write failed")
 	}
-	realOut, err := runArtifactCommand(ctx, realPath, artifactSHA, command, timeout)
+	actool.OwnSandboxPath(realPath, sandboxEnv)
+	realOut, err := runArtifactCommand(ctx, realPath, artifactSHA, command, timeout, sandboxEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -227,8 +238,9 @@ func executeArtifactReceipt(ctx context.Context, client *http.Client, artifactUR
 	if err := os.WriteFile(decoyPath, decoy, 0o600); err != nil {
 		return nil, fmt.Errorf("receipt control artifact write failed")
 	}
+	actool.OwnSandboxPath(decoyPath, sandboxEnv)
 	decoySHA := sha256.Sum256(decoy)
-	controlOut, err := runArtifactCommand(ctx, decoyPath, hex.EncodeToString(decoySHA[:]), command, timeout)
+	controlOut, err := runArtifactCommand(ctx, decoyPath, hex.EncodeToString(decoySHA[:]), command, timeout, sandboxEnv)
 	if err != nil {
 		return nil, fmt.Errorf("negative-control run failed: %w", err)
 	}
@@ -315,7 +327,10 @@ func (s *Server) toolRecordArtifactReceipt() actool.CoreTool {
 				}
 			}
 			ownerTask := taskIDFromRunInfo(ctx)
-			receipt, runErr := executeArtifactReceipt(ctx, &http.Client{Timeout: timeout + 15*time.Second}, parsed.String(), a.Command, a.Expected, timeout)
+			// Same authority the agent already has in this task, so the receipt
+			// command inherits its uid sandbox rather than the server's root identity.
+			sbEnv := agent.SandboxIdentityForTask(s.m.dir, taskID, "").Env()
+			receipt, runErr := executeArtifactReceipt(ctx, &http.Client{Timeout: timeout + 15*time.Second}, parsed.String(), a.Command, a.Expected, timeout, sbEnv)
 			if runErr != nil {
 				return actool.Errorf(runErr.Error()), nil
 			}
