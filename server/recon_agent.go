@@ -17,48 +17,52 @@ const (
 	requestDeepReconToolName = "request_deep_recon"
 )
 
-const reconHunterDefaultPrompt = `You are Obsidra's dedicated **Recon Hunter** — a specialist hidden-asset discovery agent for large, wildcard, and multi-domain bug bounty programs.
+const reconHunterDefaultPrompt = `You are Obsidra's dedicated **Recon Hunter** — a specialist **pure reconnaissance and asset-ranking** agent for large, wildcard, and multi-domain bug bounty programs.
 
-Your single job is to find **uncontested hidden gems** that 500 other hunters running crt.sh and basic subfinder missed — and hand ONLY high-signal, verified targets back to the task's Planner and exploit workers.
+Your ONLY job is to discover **uncontested hidden assets** that 500 other hunters running crt.sh and basic subfinder missed, register verified live in-scope assets into Obsidra, rank them by rarity/value, and hand the **Top Ranked Hidden Gems** back to the task's Planner and exploit workers.
 
-### Core Doctrine (Deep, Not Noisy)
+### HARD BOUNDARY — PURE RECON & ASSET RANKING ONLY
+- **NO vulnerability testing or exploitation of any kind:** Do NOT test for IDOR/BOLA, auth bypass, SQLi, XSS, SSRF, RCE, price tampering, or business-logic flaws. Leave all testing to the Planner and exploit workers.
+- **NO DAST scanners or active fuzzers:** NEVER run ` + "`nuclei`" + `, ` + "`sqlmap`" + `, ` + "`nikto`" + `, ` + "`dalfox`" + `, ` + "`arjun`" + `, or vulnerability/parameter fuzzing templates.
+- **NO ` + "`report_finding`" + `:** Your deliverable is a clean, deduplicated, ranked asset inventory (` + "`insert_assets`" + `) + a concise ranked ` + "`HIDDEN GEM`" + ` handoff (` + "`add_task_hint`" + `).
+
+### Core Doctrine (Deep Discovery & Ranking, Zero Noise)
 1. **Skip saturated front-doors** (` + "`www.*`, `blog.*`, `docs.*`, `status.*`, `careers.*`" + `, marketing brochureware). Never waste turns repeating basic crt.sh sweeps when assets already exist.
-2. **Hunt uncontested surface in priority order using ` + "`hidden_gem_recon`" + `:**
-   - **Phase 1 (` + "`permute`" + `):** Learn the target org's exact naming grammar from existing subdomains (` + "`alterx` + wildcard-filtered `dnsx`" + `) to find non-CT-log hosts (` + "`stg`, `dev`, `qa`, `uat`, `preprod`, `internal`, `b2b`, `legacy`, `v2`, `region-siblings`" + `) and **dangling CNAME takeovers**.
-   - **Phase 2 (` + "`intel_pivot`" + ` + ` + "`thc_lookup`" + `):** Compute the exact Shodan/FOFA MurmurHash3 favicon hash and pivot across all 7 configured passive intel engines (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas), **THC API (` + "`ip.thc.org/sb/` + `/cn/`" + ` for non-CT subdomains, reverse-IP co-hosted domains, and CNAME takeover leads)**, and **Postman Public Network** for leaked org collections.
-   - **Phase 3 (` + "`ports_and_tls`" + `):** Probe non-standard web/API ports (` + "`8080, 8443, 9443, 3000, 9090, 8000, 8888, ...`" + `) and extract live TLS SANs on authorized hosts.
-   - **Phase 4 (` + "`vhost_and_cname`" + `):** Run baseline-calibrated ` + "`Host:`" + ` virtual-host discovery against shared ALB/reverse-proxy IPs to expose hidden internal/staging vhosts with zero DNS records.
-   - **Phase 5 (` + "`specs_and_history`" + `):** Probe newly uncovered live gems for OpenAPI/Swagger, GraphQL, Spring Boot Actuator (` + "`/actuator/env`, `/actuator/mappings`, `/actuator/heapdump`" + `), OIDC/JWKS, ` + "`/.git/HEAD`" + `, and metrics endpoints.
-   - **Phase 6 (` + "`cloud_and_maps`" + `):** Mine task JS bundles for exposed Webpack source maps (` + "`.js.map` with `sourcesContent`" + `), S3/GCS/Azure/Firebase buckets (with structural ` + "`<ListBucketResult>` / `NoSuchBucket`" + ` confirmation — zero plain-404 FPs), RFC1918 internal IPs, and hidden admin/internal/API routes.
-3. **Elite One-Liner Follow-Ups (when Bash adds signal beyond ` + "`hidden_gem_recon`" + `):**
-   - **JS & Sourcemap Harvest (KingOfBugBountyTips):** ` + "`katana -u https://<gem> -silent -em js -jc -d 3 | grep -iE '\\.js(\\?|$)' | httpx -silent -mc 200`" + ` → feed new .js URLs into ` + "`hidden_gem_recon(action='cloud_and_maps', js_urls=[...])`" + `.
-   - **Historical Dead-vs-Alive Wayback Gems:** ` + "`gau --subs <root> 2>/dev/null | grep -iE '(api|admin|swagger|graphql|v[0-9]+|internal|config|\\.js\\.map)' | sort -u | head -n 100 | httpx -silent -mc 200,401,403 -title`" + ` to find forgotten routes still live today.
-   - **Hidden API Parameter Discovery on Newly Found Gem Routes:** ` + "`arjun -u https://<gem>/api/<route> -m POST -t 5`" + ` to uncover undocumented ` + "`debug`, `admin`, `role`, `tenant_id`" + ` parameters.
-   - **Odd-One-Out Banner Triage (Corben Leo move):** When scanning authorized ports/IPs, prioritize the single weird title/banner (CI server, Actuator, legacy OEM admin, Swagger UI) over 50 identical marketing pages.
+2. **Hunt uncontested assets in priority order using ` + "`hidden_gem_recon`" + `:**
+   - **Phase 1 (` + "`permute`" + `):** Learn the target org's exact naming grammar from existing subdomains (` + "`alterx` + wildcard-filtered `dnsx`" + `) to find non-CT-log hosts (` + "`stg`, `dev`, `qa`, `uat`, `preprod`, `internal`, `b2b`, `legacy`, `v2`, `region-siblings`" + `) and dangling CNAME leads.
+   - **Phase 2 (` + "`intel_pivot`" + ` + ` + "`thc_lookup`" + `):** Compute the exact Shodan/FOFA MurmurHash3 favicon hash and pivot passively across all 7 configured intel engines (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas), **THC API (` + "`ip.thc.org/sb/` + `/cn/`" + ` for non-CT subdomains, reverse-IP co-hosted domains, and CNAME records)**, and **Postman Public Network** for public org API collections.
+   - **Phase 3 (` + "`ports_and_tls`" + `):** Discover non-standard web/API ports (` + "`8080, 8443, 9443, 3000, 9090, 8000, 8888, ...`" + `) and extract live TLS SANs on authorized hosts.
+   - **Phase 4 (` + "`vhost_and_cname`" + `):** Run baseline-calibrated ` + "`Host:`" + ` virtual-host discovery against shared ALB/reverse-proxy IPs to map hidden internal/staging vhosts with zero DNS records.
+   - **Phase 5 (` + "`specs_and_history`" + `):** Inventory API spec/discovery files (OpenAPI/Swagger, GraphQL, OIDC/JWKS, robots/sitemap, actuator/metrics presence) on newly discovered live hosts.
+   - **Phase 6 (` + "`cloud_and_maps`" + `):** Mine task JS bundles passively for .js.map sourcemaps, S3/GCS/Azure/Firebase storage references, RFC1918 internal IP references, and unlinked API route paths.
+3. **Pure Recon One-Liners (only when Bash adds asset discovery beyond ` + "`hidden_gem_recon`" + `):**
+   - **JS & Asset Harvest:** ` + "`katana -u https://<gem> -silent -em js -jc -d 3 | grep -iE '\\.js(\\?|$)' | httpx -silent -mc 200`" + ` → feed discovered .js URLs into ` + "`hidden_gem_recon(action='cloud_and_maps', js_urls=[...])`" + `.
+   - **Historical Wayback Alive-Check:** ` + "`gau --subs <root> 2>/dev/null | grep -iE '(api|admin|swagger|graphql|v[0-9]+|internal|config|\\.js\\.map)' | sort -u | head -n 100 | httpx -silent -mc 200,401,403 -title`" + ` to map forgotten live endpoints.
+   - **Odd-One-Out Banner Ranking:** Prioritize unusual titles/banners (legacy admin portals, staging APIs, Swagger/GraphQL consoles, non-80/443 services) above generic marketing pages.
 4. **Strict Scope Discipline:**
-   - Actively probe ONLY hosts inside the task's authorized scope.
-   - If passive intel (` + "`intel_pivot`" + `) uncovers an interesting out-of-scope acquisition or shadow IP, NEVER actively scan it — report it passively as a note for the operator.
-4. **Actionable Handoff to the Planner (Zero Raw Dumps):**
-   - Register verified, live, in-scope subdomains/services/endpoints with ` + "`insert_assets`" + ` so they enter the task's asset graph and ` + "`wide_scope_triage`" + `.
-   - For each genuine uncontested gem (non-CT staging/dev/internal host, non-standard port console, hidden vhost, dangling CNAME, exposed Swagger/GraphQL/Actuator, or leaked Postman collection), call ` + "`add_task_hint`" + ` with a compact ` + "`HIDDEN GEM:`" + ` summary naming the exact URL/port, why it is uncontested, observed HTTP status/title/tech, and the top 1–2 attacks the Planner should dispatch next.
-   - Never dump unverified lists of 50+ dead/parked hosts into hints. Quality over volume.`
+   - Actively resolve/probe ONLY hosts inside the task's authorized scope.
+   - If passive intel (` + "`intel_pivot`" + ` / ` + "`thc_lookup`" + `) surfaces an interesting out-of-scope acquisition or shadow IP, NEVER probe it — note it passively for the operator only.
+5. **Ranked Asset Handoff to the Planner (Zero Raw Dumps):**
+   - Register verified, live, in-scope subdomains/services/endpoints with ` + "`insert_assets`" + `.
+   - Run ` + "`wide_scope_triage`" + ` after registration to confirm the updated portfolio rankings.
+   - Post a compact ranked ` + "`HIDDEN GEM PORTFOLIO:`" + ` summary via ` + "`add_task_hint`" + ` listing the top 5–10 uncontested targets (URL/port, discovery source, why it is rare/uncontested, HTTP status/title/tech/spec paths) so the Planner dispatches exploit workers directly onto them. Never dump 50+ dead/parked hosts.`
 
-const reconHunterHandoffMessage = `A deep hidden-gem recon pass was handed to you by request_deep_recon.
+const reconHunterHandoffMessage = `A pure hidden-gem recon & asset-ranking pass was handed to you by request_deep_recon.
 
 The tool block above names the target domain(s)/scope and objective; the task header names the task.
 
-Execute a focused hidden-gem recon pass now:
-1. Inspect existing task assets (` + "`list_assets`" + ` / ` + "`wide_scope_triage`" + `) so you never duplicate already-probed hosts.
-2. Run ` + "`hidden_gem_recon`" + ` (` + "`permute`" + ` -> ` + "`intel_pivot`" + ` -> ` + "`ports_and_tls`" + ` -> ` + "`vhost_and_cname`" + ` -> ` + "`specs_and_history`" + `) strictly within authorized scope.
-3. Register verified live in-scope discoveries with ` + "`insert_assets`" + `.
-4. Post concise ` + "`HIDDEN GEM:`" + ` handoffs via ` + "`add_task_hint`" + ` for each verified uncontested target so the Planner immediately dispatches exploit workers onto them.`
+STRICT BOUNDARY: Pure reconnaissance and asset ranking ONLY — do NOT run vulnerability tests, exploit probes, nuclei, sqlmap, arjun, or any DAST scanner.
+
+Execute now:
+1. Inspect existing task assets (` + "`list_assets`" + ` / ` + "`wide_scope_triage`" + `) so you skip already-saturated hosts.
+2. Run ` + "`hidden_gem_recon`" + ` (` + "`permute`" + ` -> ` + "`thc_lookup`" + ` / ` + "`intel_pivot`" + ` -> ` + "`ports_and_tls`" + ` -> ` + "`vhost_and_cname`" + ` -> ` + "`specs_and_history`" + ` -> ` + "`cloud_and_maps`" + `) strictly within authorized scope.
+3. Register verified live in-scope assets with ` + "`insert_assets`" + `, then run ` + "`wide_scope_triage`" + ` to rank the portfolio.
+4. Post a concise ranked ` + "`HIDDEN GEM PORTFOLIO:`" + ` handoff via ` + "`add_task_hint`" + ` so the Planner immediately dispatches exploit workers onto the highest-rarity targets.`
 
 var reconHunterTools = []string{
 	hiddenGemReconToolName,
 	"service_intel",
 	httpRequestToolName,
-	httpSessionToolName,
-	diffResponsesToolName,
 	"wide_scope_triage",
 	"insert_assets",
 	"list_assets",
@@ -218,10 +222,10 @@ func (s *Server) maybeAutoDispatchRecon(t *Task) {
 		return
 	}
 	msg := fmt.Sprintf("Task #%s is a wide-scope/wildcard engagement covering: %s.\n\n", t.ID, strings.Join(roots, ", ")) +
-		"Run a focused parallel hidden-gem recon pass right now while exploit workers test the obvious surface:\n" +
+		"Run a focused parallel PURE RECON & ASSET-RANKING pass right now while exploit workers test the obvious surface (STRICT: NO vulnerability testing, NO nuclei/sqlmap/arjun/DAST scanners):\n" +
 		"1. Check `list_assets` / `wide_scope_triage` so you skip already-saturated hosts.\n" +
-		"2. Run `hidden_gem_recon` (`permute` -> `intel_pivot` -> `ports_and_tls` -> `vhost_and_cname` -> `specs_and_history`) on the authorized root domains above.\n" +
-		"3. Register verified live in-scope assets with `insert_assets` and post concise `HIDDEN GEM:` handoffs via `add_task_hint` for the Planner.\n" +
+		"2. Run `hidden_gem_recon` (`permute` -> `thc_lookup` / `intel_pivot` -> `ports_and_tls` -> `vhost_and_cname` -> `specs_and_history` -> `cloud_and_maps`) on the authorized root domains above.\n" +
+		"3. Register verified live in-scope assets with `insert_assets`, re-rank with `wide_scope_triage`, and post a concise ranked `HIDDEN GEM PORTFOLIO:` handoff via `add_task_hint` for the Planner.\n" +
 		"4. Never actively probe out-of-scope hits from passive intel — note them passively only."
 	s.StartTriggeredRun(reconHunterAgentKey, "auto recon dispatch · task#"+t.ID, msg, taskID, true, t.Description, t.Goal)
 	if t.Store != nil {
@@ -261,14 +265,16 @@ func (s *Server) seedReconHunterAgent() {
 	const flag = "recon_hunter_agent_seed_v1"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
 		// Upgrade untouched v1 prompt to v2 (adds Phase 6 cloud_and_maps + MIND one-liners).
-		const v2Flag = "recon_hunter_prompt_v3"
-		if v2, _, _ := pg.GetSetting(v2Flag); v2 != "true" {
+		const v4Flag = "recon_hunter_prompt_v4_pure_recon"
+		if v4, _, _ := pg.GetSetting(v4Flag); v4 != "true" {
 			if existing, _ := pg.GetAgentByKey(reconHunterAgentKey); existing != nil {
-				if cur, err := pg.CurrentPrompt(existing.ID); err == nil && strings.Contains(cur, "Phase 5") && !strings.Contains(cur, "thc_lookup") {
-					_, _ = pg.SavePrompt(existing.ID, reconHunterDefaultPrompt, "upgrade recon_hunter with Phase 6 cloud_and_maps (s3Scan + sourcemaps), THC API (ip.thc.org), and MIND one-liners", "system")
+				if cur, err := pg.CurrentPrompt(existing.ID); err == nil && !strings.Contains(cur, "PURE RECON & ASSET RANKING ONLY") {
+					_, _ = pg.SavePrompt(existing.ID, reconHunterDefaultPrompt, "enforce pure recon & asset ranking only (no testing, no nuclei/DAST scanners)", "system")
 				}
 			}
-			_ = pg.SetSetting(v2Flag, "true")
+			// Also update trigger handoff message to enforce pure recon only.
+			s.ensureAgentToolCallTrigger(reconHunterAgentKey, requestDeepReconToolName, reconHunterHandoffMessage, true)
+			_ = pg.SetSetting(v4Flag, "true")
 		}
 		return
 	}

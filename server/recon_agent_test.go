@@ -44,4 +44,11 @@ func TestSeedReconHunterAgentIdempotent(t *testing.T) {
 	if err != nil || prompt == "" {
 		t.Fatalf("recon_hunter prompt missing: err=%v", err)
 	}
+	for _, forbid := range []string{"report_finding", httpSessionToolName, diffResponsesToolName} {
+		for _, bound := range reconHunterTools {
+			if bound == forbid {
+				t.Fatalf("recon_hunter must be pure recon & ranking only; forbidden tool %q was bound", forbid)
+			}
+		}
+	}
 }
