@@ -628,7 +628,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 12
+const toolSchemaRefreshVersion = 13
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {
@@ -642,7 +642,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	if current >= toolSchemaRefreshVersion {
 		return
 	}
-	tools := append(s.orchestrationTools(), s.platformTools()...)
+	tools := append(append(s.orchestrationTools(), s.platformTools()...), s.browserTools()...)
 	for _, t := range tools {
 		schema, _ := json.Marshal(t.InputSchema())
 		if err := s.m.pg.RefreshToolDefaults(t.Name(), t.Description(), schema); err != nil {
@@ -661,7 +661,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	//     closed-hypothesis guard, and upsert_hypothesis gained vuln_class/route_id/
 	//     input_id/terminal_cause. Old seeded schemas would hide the parameters from the
 	//     model, leaving the guard with no inputs.
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "add_intent": true, "upsert_hypothesis": true}
+	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "add_intent": true, "upsert_hypothesis": true, "obsidra_test_account": true}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
 			continue

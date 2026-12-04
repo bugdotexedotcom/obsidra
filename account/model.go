@@ -18,58 +18,69 @@ import (
 // a json.Marshal cannot leak Password or ProviderToken. The vault persists
 // secrets through an internal type, not through Account's JSON form.
 type Account struct {
-	ID                string    `json:"id"`
-	Host              string    `json:"host"`
-	Role              string    `json:"role"`
-	Email             string    `json:"email"`
-	Password          string    `json:"password"`
-	Status            string    `json:"status"`
-	Provider          string    `json:"provider"`
-	ProviderAccountID string    `json:"provider_account_id"`
-	ProviderToken     string    `json:"provider_token"`
-	VerificationError string    `json:"verification_error"`
-	TaskID            int64     `json:"task_id"`
-	CreatedBy         string    `json:"created_by"`
-	LeaseOwner        string    `json:"lease_owner"`
-	LeaseExpiresAt    time.Time `json:"lease_expires_at"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ID                 string    `json:"id"`
+	Host               string    `json:"host"`
+	Role               string    `json:"role"`
+	Email              string    `json:"email"`
+	Password           string    `json:"password"`
+	Status             string    `json:"status"`
+	Provider           string    `json:"provider"`
+	ProviderAccountID  string    `json:"provider_account_id"`
+	ProviderToken      string    `json:"provider_token"`
+	SessionCookie      string    `json:"session_cookie,omitempty"`
+	SessionAuthHeader  string    `json:"session_auth_header,omitempty"`
+	SessionCSRFToken   string    `json:"session_csrf_token,omitempty"`
+	SessionLoginRecipe string    `json:"session_login_recipe,omitempty"`
+	SessionVerifiedAt  time.Time `json:"session_verified_at,omitempty"`
+	VerificationError  string    `json:"verification_error"`
+	TaskID             int64     `json:"task_id"`
+	CreatedBy          string    `json:"created_by"`
+	LeaseOwner         string    `json:"lease_owner"`
+	LeaseExpiresAt     time.Time `json:"lease_expires_at"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
 }
 
 // PublicAccount is Account with the secrets structurally removed; it is the
 // only shape Vault.List and Vault.Acquire return.
 type PublicAccount struct {
-	ID                string    `json:"id"`
-	Host              string    `json:"host"`
-	Role              string    `json:"role"`
-	Email             string    `json:"email"`
-	Status            string    `json:"status"`
-	Provider          string    `json:"provider"`
-	VerificationError string    `json:"verification_error"`
-	TaskID            int64     `json:"task_id"`
-	CreatedBy         string    `json:"created_by"`
-	LeaseOwner        string    `json:"lease_owner"`
-	LeaseExpiresAt    time.Time `json:"lease_expires_at"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ID                 string    `json:"id"`
+	Host               string    `json:"host"`
+	Role               string    `json:"role"`
+	Email              string    `json:"email"`
+	Status             string    `json:"status"`
+	Provider           string    `json:"provider"`
+	HasLiveSession     bool      `json:"has_live_session,omitempty"`
+	SessionLoginRecipe string    `json:"session_login_recipe,omitempty"`
+	SessionVerifiedAt  time.Time `json:"session_verified_at,omitempty"`
+	VerificationError  string    `json:"verification_error"`
+	TaskID             int64     `json:"task_id"`
+	CreatedBy          string    `json:"created_by"`
+	LeaseOwner         string    `json:"lease_owner"`
+	LeaseExpiresAt     time.Time `json:"lease_expires_at"`
+	CreatedAt          time.Time `json:"created_at"`
+	UpdatedAt          time.Time `json:"updated_at"`
 }
 
 // Public strips the secret fields for list and display surfaces.
 func (a Account) Public() PublicAccount {
 	return PublicAccount{
-		ID:                a.ID,
-		Host:              a.Host,
-		Role:              a.Role,
-		Email:             a.Email,
-		Status:            a.Status,
-		Provider:          a.Provider,
-		VerificationError: a.VerificationError,
-		TaskID:            a.TaskID,
-		CreatedBy:         a.CreatedBy,
-		LeaseOwner:        a.LeaseOwner,
-		LeaseExpiresAt:    a.LeaseExpiresAt,
-		CreatedAt:         a.CreatedAt,
-		UpdatedAt:         a.UpdatedAt,
+		ID:                 a.ID,
+		Host:               a.Host,
+		Role:               a.Role,
+		Email:              a.Email,
+		Status:             a.Status,
+		Provider:           a.Provider,
+		HasLiveSession:     strings.TrimSpace(a.SessionCookie) != "" || strings.TrimSpace(a.SessionAuthHeader) != "" || strings.TrimSpace(a.SessionCSRFToken) != "",
+		SessionLoginRecipe: a.SessionLoginRecipe,
+		SessionVerifiedAt:  a.SessionVerifiedAt,
+		VerificationError:  a.VerificationError,
+		TaskID:             a.TaskID,
+		CreatedBy:          a.CreatedBy,
+		LeaseOwner:         a.LeaseOwner,
+		LeaseExpiresAt:     a.LeaseExpiresAt,
+		CreatedAt:          a.CreatedAt,
+		UpdatedAt:          a.UpdatedAt,
 	}
 }
 
@@ -79,21 +90,27 @@ func (a Account) Public() PublicAccount {
 // cannot leak by omission.
 var (
 	accountSecretFields = map[string]bool{
-		"Password":      true,
-		"ProviderToken": true,
+		"Password":          true,
+		"ProviderToken":     true,
+		"SessionCookie":     true,
+		"SessionAuthHeader": true,
+		"SessionCSRFToken":  true,
 	}
 	accountPublicFields = map[string]bool{
 		"ID": true, "Host": true, "Role": true, "Email": true,
 		"Status": true, "Provider": true, "ProviderAccountID": true,
+		"SessionLoginRecipe": true, "SessionVerifiedAt": true,
 		"VerificationError": true, "TaskID": true, "CreatedBy": true,
 		"LeaseOwner": true, "LeaseExpiresAt": true,
 		"CreatedAt": true, "UpdatedAt": true,
 	}
 	publicAccountFields = map[string]bool{
 		"ID": true, "Host": true, "Role": true, "Email": true,
-		"Status": true, "Provider": true, "VerificationError": true,
-		"TaskID": true, "CreatedBy": true, "LeaseOwner": true,
-		"LeaseExpiresAt": true, "CreatedAt": true, "UpdatedAt": true,
+		"Status": true, "Provider": true,
+		"HasLiveSession": true, "SessionLoginRecipe": true, "SessionVerifiedAt": true,
+		"VerificationError": true, "TaskID": true, "CreatedBy": true,
+		"LeaseOwner": true, "LeaseExpiresAt": true,
+		"CreatedAt": true, "UpdatedAt": true,
 	}
 	noSecretFields = map[string]bool{}
 )

@@ -1136,7 +1136,8 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 			}
 		}
 		bodyParams := extractRequestBodyParams(reqHead, reqBody)
-		if (status == 401 || status == 403) && len(keys) == 0 && len(bodyParams) == 0 {
+		headerParams := extractSecurityRequestHeaders(reqHead)
+		if (status == 401 || status == 403) && len(keys) == 0 && len(bodyParams) == 0 && len(headerParams) == 0 {
 			authOnlyPerHost[host]++
 			if authOnlyPerHost[host] > maxUnparameterizedAuthWallPerHost {
 				continue // blanket 401/403 catch-all middleware on unparameterized wordlist paths
@@ -1164,7 +1165,7 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 			paramSeen[key][pk] = true
 			e.Params = append(e.Params, map[string]any{"name": name, "location": "query"})
 		}
-		for _, bp := range bodyParams {
+		for _, bp := range append(bodyParams, headerParams...) {
 			pk := bp.name + "|" + bp.location
 			if paramSeen[key][pk] {
 				continue
@@ -1201,9 +1202,54 @@ type capturedBodyParam struct {
 	location string
 }
 
+var (
+	multipartFieldNameRe = regexp.MustCompile(`(?i)content-disposition\s*:[^\r\n]*\bname="([^"\r\n]{1,80})"`)
+	securityHeaderNames  = map[string]bool{
+		"x-tenant-id": true, "x-org-id": true, "x-organization-id": true,
+		"x-account-id": true, "x-workspace-id": true, "x-project-id": true,
+		"x-user-id": true, "x-role": true, "x-api-key": true, "x-api-token": true,
+		"x-auth-token": true, "x-forwarded-host": true, "x-original-url": true,
+		"x-rewrite-url": true, "x-csrf-token": true, "x-xsrf-token": true,
+		"x-custom-ip-authorization": true, "x-forwarded-user": true,
+	}
+)
+
+// extractSecurityRequestHeaders mines security-relevant custom header names
+// (never values) such as tenant/org/account/API-key/routing headers so header-based
+// BOLA, tenant confusion, and proxy-override surfaces enter canonical_inputs.
+func extractSecurityRequestHeaders(reqHead string) []capturedBodyParam {
+	if reqHead == "" {
+		return nil
+	}
+	var out []capturedBodyParam
+	seen := map[string]bool{}
+	for _, line := range strings.Split(reqHead, "\n") {
+		rawKey, _, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		name := sanitizeCapturedText(strings.TrimSpace(rawKey))
+		if name == "" {
+			continue
+		}
+		low := strings.ToLower(name)
+		isCustomTenantHeader := strings.HasPrefix(low, "x-") &&
+			(strings.HasSuffix(low, "-id") || strings.Contains(low, "tenant") || strings.Contains(low, "org") || strings.Contains(low, "account"))
+		if !securityHeaderNames[low] && !isCustomTenantHeader {
+			continue
+		}
+		if seen[low] {
+			continue
+		}
+		seen[low] = true
+		out = append(out, capturedBodyParam{name: name, location: "header"})
+	}
+	return out
+}
+
 // extractRequestBodyParams mines parameter names and locations (never values) from
-// captured JSON and URL-encoded form request bodies so POST/PUT/PATCH surface enters
-// the endpoint parameter inventory alongside URL query parameters.
+// captured JSON, GraphQL, URL-encoded form, and multipart request bodies so
+// POST/PUT/PATCH surface enters canonical_inputs alongside URL query parameters.
 func extractRequestBodyParams(reqHead string, reqBody []byte) []capturedBodyParam {
 	if len(reqBody) == 0 || len(reqBody) > 256<<10 {
 		return nil
@@ -1221,6 +1267,26 @@ func extractRequestBodyParams(reqHead string, reqBody []byte) []capturedBodyPara
 	case ct == "application/json" || strings.HasSuffix(ct, "+json"):
 		var obj map[string]any
 		if json.Unmarshal(reqBody, &obj) == nil && len(obj) > 0 {
+			// Detect GraphQL payload ({query, operationName?, variables?}) and record
+			// operation-scoped GraphQL argument names as graphql_arg inputs.
+			if _, hasQ := obj["query"].(string); hasQ {
+				opName, _ := obj["operationName"].(string)
+				opName = sanitizeCapturedText(strings.TrimSpace(opName))
+				if vars, ok := obj["variables"].(map[string]any); ok && len(vars) > 0 {
+					for vk := range vars {
+						vname := sanitizeCapturedText(strings.TrimSpace(vk))
+						if vname == "" {
+							continue
+						}
+						if opName != "" {
+							vname = opName + "." + vname
+						}
+						out = append(out, capturedBodyParam{name: vname, location: "graphql_arg"})
+					}
+				} else if opName != "" {
+					out = append(out, capturedBodyParam{name: opName, location: "graphql_arg"})
+				}
+			}
 			flattenJSONParamKeys("", obj, 0, &out)
 		}
 	case ct == "application/x-www-form-urlencoded":
@@ -1228,6 +1294,17 @@ func extractRequestBodyParams(reqHead string, reqBody []byte) []capturedBodyPara
 			for k := range vals {
 				if name := sanitizeCapturedText(strings.TrimSpace(k)); name != "" {
 					out = append(out, capturedBodyParam{name: name, location: "form"})
+				}
+			}
+		}
+	case ct == "multipart/form-data":
+		seen := map[string]bool{}
+		for _, m := range multipartFieldNameRe.FindAllSubmatch(reqBody, 40) {
+			if len(m) == 2 {
+				name := sanitizeCapturedText(strings.TrimSpace(string(m[1])))
+				if name != "" && !seen[name] {
+					seen[name] = true
+					out = append(out, capturedBodyParam{name: name, location: "multipart"})
 				}
 			}
 		}

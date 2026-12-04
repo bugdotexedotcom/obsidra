@@ -12,7 +12,15 @@ Before solving a CAPTCHA (2captcha), renting a phone number (grizzly-sms), or
 registering a new account, ALWAYS call ` + "`obsidra_test_account`" + ` with action=list
 (or action=lease) for the host first. If this task already has a live account for
 the needed role, lease and reuse it instead of re-solving Turnstile/reCAPTCHA or
-registering duplicate accounts.
+registering duplicate accounts. Whenever you log in and obtain working cookies,
+a Bearer JWT, or a CSRF token, immediately persist them with
+` + "`obsidra_test_account(action=\"save_session\", id=..., session_cookie=..., session_auth_header=..., session_csrf_token=..., session_login_recipe=...)`" + `
+so later workers reuse the live session directly via ` + "`action=get, reveal=true`" + `
+instead of re-authenticating. When using ` + "`browser_session`" + ` for dual-account
+work, pass distinct ` + "`profile_slot`" + ` values (` + "`account-a`" + `, ` + "`account-b`" + `,
+` + "`unauth`" + `) so cookies and localStorage never collide; if a strict WAF/Cloudflare
+wall blocks login over MITM TLS, open with ` + "`proxy_policy=\"direct\"`" + ` to log in,
+checkpoint/save the session, and switch back to ` + "`capture-proxy`" + `.
 
 ### Account-Mutation Exclusivity & Sacrificial Account B Disruptive Tail
 

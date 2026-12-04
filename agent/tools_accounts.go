@@ -34,7 +34,11 @@ const (
 
 var accountToolActions = []string{
 	"plan", "register", "import", "list", "get", "verify", "confirm", "delete",
-	"email_check", "lease", "renew_lease", "release_lease", "lease_status",
+	"email_check", "lease", "renew_lease", "release_lease", "lease_status", "save_session",
+}
+
+type accountSessionSaver interface {
+	SaveSession(id, owner, cookie, authHeader, csrfToken, loginRecipe string, verifiedAt time.Time) (account.PublicAccount, error)
 }
 
 // accountVault is the vault boundary used by the tool. The concrete account
@@ -209,6 +213,10 @@ type accountToolInput struct {
 	TimeoutSeconds        int64           `json:"timeout_seconds"`
 	PollIntervalMS        int64           `json:"poll_interval_ms"`
 	Recipe                json.RawMessage `json:"recipe"`
+	SessionCookie         string          `json:"session_cookie"`
+	SessionAuthHeader     string          `json:"session_auth_header"`
+	SessionCSRFToken      string          `json:"session_csrf_token"`
+	SessionLoginRecipe    string          `json:"session_login_recipe"`
 }
 
 // obsidraTestAccount constructs only the handler. Vault paths, provider
@@ -324,6 +332,10 @@ func newObsidraTestAccountTool(deps accountToolDependencies) actool.CoreTool {
 		"slots":                   intp("Maximum account IDs selected by lease when no IDs are supplied; defaults to 1."),
 		"lease_ttl_s":             intp("Lease TTL in seconds; defaults to 300."),
 		"ttl_seconds":             intp("Alias for lease_ttl_s."),
+		"session_cookie":          str("save_session only: live Cookie header for authenticated session reuse across workers (stored redacted in vault)"),
+		"session_auth_header":     str("save_session only: live Authorization header e.g. Bearer <jwt> (stored redacted in vault)"),
+		"session_csrf_token":      str("save_session only: live CSRF header/token value (stored redacted in vault)"),
+		"session_login_recipe":    str("save_session only: short non-secret login/refresh recipe note so later workers can refresh expired sessions"),
 		"subject_contains":        str("Optional exact substring filter for verification message subjects."),
 		"link_regex":              str("Full-URL verification-link allowlist regex, passed unchanged to account.ExtractVerification."),
 		"otp_regex":               str("Optional regex a one-time code must match; use it when a mail carries several numbers (order id vs code)."),
@@ -466,6 +478,8 @@ func (r *accountToolRuntime) dispatch(ctx context.Context, in accountToolInput) 
 		return r.release(in)
 	case "lease_status":
 		return r.leaseStatus(in)
+	case "save_session":
+		return r.saveSession(in)
 	default:
 		return accountToolError("unknown action")
 	}
@@ -1614,14 +1628,60 @@ func newAccountToolRecord(host, role, provider string) (account.Account, error) 
 	}, nil
 }
 
+func (r *accountToolRuntime) saveSession(in accountToolInput) (actool.Result, error) {
+	if strings.TrimSpace(in.ID) == "" {
+		return accountToolError("account id is required")
+	}
+	if strings.TrimSpace(in.SessionCookie) == "" && strings.TrimSpace(in.SessionAuthHeader) == "" &&
+		strings.TrimSpace(in.SessionCSRFToken) == "" && strings.TrimSpace(in.SessionLoginRecipe) == "" {
+		return accountToolError("save_session requires at least one of session_cookie, session_auth_header, session_csrf_token, or session_login_recipe")
+	}
+	vault, err := r.getVault()
+	if err != nil {
+		return accountToolError("account vault is unavailable")
+	}
+	saver, ok := vault.(accountSessionSaver)
+	if !ok {
+		return accountToolError("session persistence is unavailable on this vault")
+	}
+	pub, err := saver.SaveSession(
+		in.ID, in.Owner,
+		strings.TrimSpace(in.SessionCookie),
+		strings.TrimSpace(in.SessionAuthHeader),
+		strings.TrimSpace(in.SessionCSRFToken),
+		strings.TrimSpace(in.SessionLoginRecipe),
+		r.deps.now(),
+	)
+	if err != nil {
+		return accountToolVaultError(err)
+	}
+	return accountToolJSON(map[string]any{"account": pub})
+}
+
 func accountToolReveal(record account.Account) map[string]any {
-	return map[string]any{
+	out := map[string]any{
 		"id": record.ID, "host": record.Host, "role": record.Role, "email": record.Email,
 		"password": record.Password, "status": record.Status, "provider": record.Provider,
 		"provider_account_id": record.ProviderAccountID, "provider_token": record.ProviderToken,
 		"verification_error": record.VerificationError, "lease_owner": record.LeaseOwner,
 		"lease_expires_at": record.LeaseExpiresAt, "created_at": record.CreatedAt, "updated_at": record.UpdatedAt,
 	}
+	if record.SessionCookie != "" {
+		out["session_cookie"] = record.SessionCookie
+	}
+	if record.SessionAuthHeader != "" {
+		out["session_auth_header"] = record.SessionAuthHeader
+	}
+	if record.SessionCSRFToken != "" {
+		out["session_csrf_token"] = record.SessionCSRFToken
+	}
+	if record.SessionLoginRecipe != "" {
+		out["session_login_recipe"] = record.SessionLoginRecipe
+	}
+	if !record.SessionVerifiedAt.IsZero() {
+		out["session_verified_at"] = record.SessionVerifiedAt
+	}
+	return out
 }
 
 func accountToolFilterHost(records []account.PublicAccount, host string) []account.PublicAccount {

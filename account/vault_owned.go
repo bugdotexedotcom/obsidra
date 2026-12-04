@@ -128,3 +128,49 @@ func (v *Vault) DeleteOwned(id, owner string) error {
 	accounts = append(accounts[:i], accounts[i+1:]...)
 	return v.store(accounts)
 }
+
+// SaveSession updates an account's live replayable session jar (cookie header,
+// Authorization/Bearer header, CSRF token, and non-secret login/refresh recipe)
+// while holding the vault lock and honoring active lease ownership. Existing
+// credentials and lease metadata are never clobbered.
+func (v *Vault) SaveSession(id, owner, cookie, authHeader, csrfToken, loginRecipe string, verifiedAt time.Time) (PublicAccount, error) {
+	unlock, err := v.lock()
+	if err != nil {
+		return PublicAccount{}, err
+	}
+	defer unlock()
+	accounts, err := v.load()
+	if err != nil {
+		return PublicAccount{}, err
+	}
+	i := indexOf(accounts, id)
+	if i < 0 {
+		return PublicAccount{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	}
+	now := time.Now()
+	if err := checkLeaseMutation(accounts[i], owner, now); err != nil {
+		return PublicAccount{}, err
+	}
+	if cookie != "" {
+		accounts[i].SessionCookie = cookie
+	}
+	if authHeader != "" {
+		accounts[i].SessionAuthHeader = authHeader
+	}
+	if csrfToken != "" {
+		accounts[i].SessionCSRFToken = csrfToken
+	}
+	if loginRecipe != "" {
+		accounts[i].SessionLoginRecipe = loginRecipe
+	}
+	if !verifiedAt.IsZero() {
+		accounts[i].SessionVerifiedAt = verifiedAt.UTC()
+	} else {
+		accounts[i].SessionVerifiedAt = now.UTC()
+	}
+	accounts[i].UpdatedAt = now
+	if err := v.store(accounts); err != nil {
+		return PublicAccount{}, err
+	}
+	return accounts[i].Public(), nil
+}

@@ -66,10 +66,29 @@ func mineSurface(ctx context.Context, pageURL string, maxBundles int,
 	summary.ScriptsScanned = len(scripts)
 	groups := map[string][]string{}
 	specGroups := map[string][]jsroute.RouteSpec{}
-	for _, script := range scripts {
-		if summary.BundlesFetched >= maxBundles {
-			break
+
+	type queueItem struct {
+		url   string
+		depth int
+	}
+	queue := make([]queueItem, 0, len(scripts))
+	queued := map[string]bool{}
+	enqueue := func(raw string, depth int) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || queued[raw] {
+			return
 		}
+		queued[raw] = true
+		queue = append(queue, queueItem{url: raw, depth: depth})
+	}
+	for _, s := range scripts {
+		enqueue(s, 0)
+	}
+
+	for len(queue) > 0 && summary.BundlesFetched < maxBundles {
+		item := queue[0]
+		queue = queue[1:]
+		script := item.url
 		u, perr := url.Parse(script)
 		if perr != nil || u.Host == "" {
 			continue
@@ -84,13 +103,37 @@ func mineSurface(ctx context.Context, pageURL string, maxBundles int,
 			summary.Skipped = append(summary.Skipped, script+" (fetch failed)")
 			continue
 		}
-		if !strings.Contains(strings.ToLower(sct), "javascript") && !strings.Contains(strings.ToLower(sct), "json") &&
-			!strings.HasSuffix(strings.ToLower(u.Path), ".js") {
+		lowCT := strings.ToLower(sct)
+		lowPath := strings.ToLower(u.Path)
+		isMap := strings.HasSuffix(lowPath, ".map")
+		isJSON := strings.Contains(lowCT, "json") || strings.HasSuffix(lowPath, ".json")
+		isJS := strings.Contains(lowCT, "javascript") || strings.HasSuffix(lowPath, ".js") || strings.HasSuffix(lowPath, ".mjs")
+		if !isJS && !isJSON && !isMap {
 			summary.Skipped = append(summary.Skipped, script+" (not javascript)")
 			continue
 		}
 		summary.BundlesFetched++
-		specs := jsroute.ExtractRouteSpecs(sbody, host, u.Path)
+
+		var specs []jsroute.RouteSpec
+		if isMap {
+			specs = jsroute.ExtractSourceMapContentRoutes(sbody, host, u.Path)
+		} else if isJSON {
+			specs = jsroute.ExtractOpenAPIRouteSpecs(sbody, host)
+			if len(specs) == 0 {
+				specs = jsroute.ExtractGraphQLIntrospectionRoutes(sbody, script)
+			}
+			if len(specs) == 0 {
+				specs = jsroute.ExtractRouteSpecs(sbody, host, u.Path)
+			}
+		} else {
+			specs = jsroute.ExtractRouteSpecs(sbody, host, u.Path)
+			// Recurse 1 hop into lazy webpack/Vite/Next.js chunks and sourceMappingURLs.
+			if item.depth < 1 {
+				for _, child := range jsroute.ExtractLazyChunkAndMapURLs(sbody, script) {
+					enqueue(child, item.depth+1)
+				}
+			}
+		}
 		if len(specs) == 0 {
 			summary.Skipped = append(summary.Skipped, script+" (no routes)")
 			continue

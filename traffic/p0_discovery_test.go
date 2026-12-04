@@ -250,3 +250,62 @@ func TestCapturedEndpointsSkips404And500FuzzMissesAndDoesNotPercentEncodeTemplat
 		t.Fatalf("got endpoints = %+v, want only http://api.example.com/property/edinburgh-flat/{id}", got)
 	}
 }
+
+func TestCapturedEndpointsExtractsSecurityHeadersGraphQLArgsAndMultipartFields(t *testing.T) {
+	tr, _ := openTraffic(t)
+
+	// 1. Custom tenant/auth header on GET route.
+	tr.record(newFlow("api.example.com", "GET", "/v2/orders", nil, []byte(`{"orders":[]}`), func(f *mproxy.Flow) {
+		f.Request.Header.Set("X-Tenant-ID", "tenant-42")
+		f.Request.Header.Set("X-API-Key", "secret-key-should-not-leak")
+		f.Request.Header.Set("User-Agent", "Mozilla/5.0")
+	}))
+
+	// 2. GraphQL POST with operationName + variables.
+	gqlBody := []byte(`{"operationName":"updateInvoice","query":"mutation updateInvoice($invoiceId: ID!, $amount: Int!) { updateInvoice(id:$invoiceId, amount:$amount) { ok } }","variables":{"invoiceId":"inv_9","amount":1}}`)
+	tr.record(newFlow("api.example.com", "POST", "/graphql", gqlBody, []byte(`{"data":{"updateInvoice":{"ok":true}}}`), func(f *mproxy.Flow) {
+		f.Request.Header.Set("Content-Type", "application/json")
+	}))
+
+	// 3. Multipart upload with form-data field names.
+	mpBody := []byte("--bound123\r\nContent-Disposition: form-data; name=\"target_folder\"\r\n\r\n../etc\r\n--bound123\r\nContent-Disposition: form-data; name=\"avatar\"; filename=\"a.svg\"\r\nContent-Type: image/svg+xml\r\n\r\n<svg/>\r\n--bound123--\r\n")
+	tr.record(newFlow("api.example.com", "POST", "/v2/upload", mpBody, []byte(`{"ok":true}`), func(f *mproxy.Flow) {
+		f.Request.Header.Set("Content-Type", "multipart/form-data; boundary=bound123")
+	}))
+
+	got, err := tr.CapturedEndpoints(context.Background(), time.Now().Add(-time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	byKey := map[string]CapturedEndpoint{}
+	for _, e := range got {
+		byKey[e.Method+" "+e.URL] = e
+	}
+	hasParam := func(ep CapturedEndpoint, name, loc string) bool {
+		for _, p := range ep.Params {
+			pn, _ := p["name"].(string)
+			if strings.EqualFold(pn, name) && p["location"] == loc {
+				return true
+			}
+		}
+		return false
+	}
+
+	orders := byKey["GET http://api.example.com/v2/orders"]
+	if !hasParam(orders, "X-Tenant-ID", "header") || !hasParam(orders, "X-API-Key", "header") {
+		t.Fatalf("GET /v2/orders missing security headers: %+v", orders.Params)
+	}
+	if hasParam(orders, "User-Agent", "header") {
+		t.Fatalf("ordinary User-Agent header must not pollute header inputs: %+v", orders.Params)
+	}
+
+	gql := byKey["POST http://api.example.com/graphql"]
+	if !hasParam(gql, "updateInvoice.invoiceId", "graphql_arg") || !hasParam(gql, "updateInvoice.amount", "graphql_arg") {
+		t.Fatalf("POST /graphql missing graphql_arg inputs: %+v", gql.Params)
+	}
+
+	up := byKey["POST http://api.example.com/v2/upload"]
+	if !hasParam(up, "target_folder", "multipart") || !hasParam(up, "avatar", "multipart") {
+		t.Fatalf("POST /v2/upload missing multipart field inputs: %+v", up.Params)
+	}
+}

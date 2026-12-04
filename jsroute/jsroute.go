@@ -62,6 +62,12 @@ func ExtractRouteSpecs(js []byte, defaultHost, bundlePath string) []RouteSpec {
 				spec.Params = append(spec.Params, map[string]any{"name": qk, "location": "query"})
 			}
 		}
+		for _, bk := range inferCallSiteBodyParams(js, idx[1], method) {
+			if !paramSeen[key]["json_path|"+bk] {
+				paramSeen[key]["json_path|"+bk] = true
+				spec.Params = append(spec.Params, map[string]any{"name": bk, "location": "json_path"})
+			}
+		}
 	}
 
 	out := make([]RouteSpec, 0, len(byKey))

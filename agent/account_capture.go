@@ -70,6 +70,7 @@ func collectAccountSecrets(raw []byte) []string {
 				lower := strings.ToLower(key)
 				if text, ok := child.(string); ok && text != "" &&
 					(lower == "password" || lower == "provider_token" ||
+						lower == "session_cookie" || lower == "session_auth_header" || lower == "session_csrf_token" ||
 						(parent == "verification" && (lower == "value" || lower == "link"))) {
 					seen[text] = true
 				}

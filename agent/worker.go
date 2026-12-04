@@ -627,6 +627,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if recallBlock := BuildWorkerPreLaunchRecallBlock(ctx, taskID, intent, usableAssets, w.huntMemory, w.learningStore, closedHyps); recallBlock != "" {
 		sysBody += recallBlock
 	}
+	if ts != nil && ts.DB() != nil && taskID > 0 {
+		var ip struct {
+			Summary string `json:"summary"`
+		}
+		_ = json.Unmarshal(intent.Payload, &ip)
+		if jsBlock := loadWorkerJSDossier(ctx, ts.DB(), taskID, usableAssets, ip.Summary); jsBlock != "" {
+			sysBody += jsBlock
+		}
+	}
 	sysBody += "\n\nStart executing this intent above: do only it, produce only facts, assets, finding, then stop when done."
 	system, boundary := deferredSystem(sysBody, def)
 	settle := wrapupSettlement("worker", []string{"Bash"})

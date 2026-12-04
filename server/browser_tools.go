@@ -517,11 +517,13 @@ type browserSessionArgs struct {
 	Action   string            `json:"action"`
 	Engine   string            `json:"engine"`
 	LeaseID  int64             `json:"lease_id"`
-	URL      string            `json:"url"`
-	Download bool              `json:"download"`
-	Fill     map[string]string `json:"fill"`
-	Token    string            `json:"token"`
-	HAR      string            `json:"har"`
+	URL         string            `json:"url"`
+	Download    bool              `json:"download"`
+	Fill        map[string]string `json:"fill"`
+	Token       string            `json:"token"`
+	HAR         string            `json:"har"`
+	ProfileSlot string            `json:"profile_slot"`
+	ProxyPolicy string            `json:"proxy_policy"`
 }
 
 // browserTools builds the synchronous browser session host tool.
@@ -540,9 +542,11 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			"Returns lease, checkpoint and artifact pointers only; never page content, secrets or raw bodies. "+
 			"Only engines registered on this deployment can start; omit engine for the default, and an open error names the available engines when the requested one is missing.",
 		objSchema(map[string]any{
-			"action":   map[string]any{"type": "string", "enum": []string{"open", "navigate", "audit_identity", "checkpoint", "screenshot", "har", "pause", "resume", "close", "status"}, "description": "which operation to run"},
-			"engine":   map[string]any{"type": "string", "description": "open only: engine to hold; omit for the deployment default. Only engines registered on this deployment can start, and the open error lists them when the requested one is missing."},
-			"lease_id": map[string]any{"type": "integer", "description": "the lease to operate on, as returned by open (required for every action except open); it must belong to the current task"},
+			"action":       map[string]any{"type": "string", "enum": []string{"open", "navigate", "audit_identity", "checkpoint", "screenshot", "har", "pause", "resume", "close", "status"}, "description": "which operation to run"},
+			"engine":       map[string]any{"type": "string", "description": "open only: engine to hold; omit for the deployment default (obscura-cdp). Generic aliases like playwright/chrome auto-resolve to the registered default."},
+			"profile_slot": map[string]any{"type": "string", "description": "open only: optional isolated profile slot (e.g. account-a, account-b, unauth) so Account A, Account B, and unauthenticated flows keep separate concurrent cookie/storage jars"},
+			"proxy_policy": map[string]any{"type": "string", "enum": []string{"capture-proxy", "direct"}, "description": "open only: default capture-proxy when recording is active; use direct for normal-TLS login on strict bot/Cloudflare walls, then checkpoint and switch to capture-proxy"},
+			"lease_id":     map[string]any{"type": "integer", "description": "the lease to operate on, as returned by open (required for every action except open); it must belong to the current task"},
 			"url":      map[string]any{"type": "string", "description": "navigate only: the http or https target"},
 			"download": map[string]any{"type": "boolean", "description": "navigate only: the request is a file download, which always requires explicit approval"},
 			"fill":     map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "navigate only: form fields to fill after the page loads (selector -> value); a sensitive action that requires explicit approval"},
@@ -571,7 +575,7 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			}
 			switch action {
 			case "open":
-				return s.browserSessionOpen(ctx, runInfo, args.Engine, stack)
+				return s.browserSessionOpen(ctx, runInfo, args, stack)
 			case "navigate":
 				return s.browserSessionNavigate(ctx, runInfo, args, stack)
 			case "audit_identity":
@@ -633,22 +637,110 @@ func (s *Server) seedBrowserTools() {
 
 // --- open ---------------------------------------------------------------------
 
-func (s *Server) browserSessionOpen(ctx context.Context, runInfo agent.RunInfo, engineArg string, stack *browserSessionStack) (actool.Result, error) {
-	engine := strings.TrimSpace(engineArg)
-	if engine == "" {
-		engine = browserSessionDefaultEngine
+// resolveBrowserSessionEngine resolves an open request's engine argument.
+// Generic browser aliases (playwright, playwright-mcp, chrome, chromium,
+// browser, camoufox, default) fall back to the deployment's registered default
+// engine instead of failing when only obscura-cdp is deployed.
+func resolveBrowserSessionEngine(engineArg string, isRegistered func(string) bool, available []string) (engine, note string, ok bool) {
+	req := strings.TrimSpace(engineArg)
+	if req == "" {
+		if isRegistered(browserSessionDefaultEngine) {
+			return browserSessionDefaultEngine, "", true
+		}
+		if len(available) > 0 && isRegistered(available[0]) {
+			return available[0], "", true
+		}
+		return "", "", false
 	}
-	if _, registered := stack.engineNamed(engine); !registered {
+	if isRegistered(req) {
+		return req, "", true
+	}
+	switch strings.ToLower(req) {
+	case "playwright", "playwright-mcp", "chrome", "chromium", "browser", "camoufox", "default":
+		if isRegistered(browserSessionDefaultEngine) {
+			return browserSessionDefaultEngine, fmt.Sprintf("requested engine %q resolved to deployment default %q", req, browserSessionDefaultEngine), true
+		}
+		if len(available) > 0 && isRegistered(available[0]) {
+			return available[0], fmt.Sprintf("requested engine %q resolved to registered engine %q", req, available[0]), true
+		}
+	}
+	return "", "", false
+}
+
+func sanitizeBrowserProfileSlot(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	prevDash := false
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '_' {
+			b.WriteRune(r)
+			prevDash = false
+		} else if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+		if b.Len() >= 32 {
+			break
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
+func browserSessionProfilePath(browserDir, engine, profileSlot string) string {
+	slot := sanitizeBrowserProfileSlot(profileSlot)
+	if slot == "" {
+		return filepath.Join(browserDir, "profiles", engine)
+	}
+	return filepath.Join(browserDir, "profiles", engine, slot)
+}
+
+func resolveBrowserProxyPolicy(requested string, captureActive bool) (string, error) {
+	p := strings.ToLower(strings.TrimSpace(requested))
+	switch p {
+	case "":
+		if captureActive {
+			return "capture-proxy", nil
+		}
+		return "direct", nil
+	case "direct":
+		return "direct", nil
+	case "capture-proxy":
+		if !captureActive {
+			return "direct", nil
+		}
+		return "capture-proxy", nil
+	default:
+		return "", fmt.Errorf("proxy_policy must be capture-proxy or direct, got %q", requested)
+	}
+}
+
+func (s *Server) browserSessionOpen(ctx context.Context, runInfo agent.RunInfo, args browserSessionArgs, stack *browserSessionStack) (actool.Result, error) {
+	available := stack.engineNames()
+	engine, _, registered := resolveBrowserSessionEngine(args.Engine, func(name string) bool {
+		_, ok := stack.engineNamed(name)
+		return ok
+	}, available)
+	if !registered {
+		req := strings.TrimSpace(args.Engine)
+		if req == "" {
+			req = browserSessionDefaultEngine
+		}
 		return browserSessionError("open",
-			"engine "+engine+" is not registered on this deployment; available engines: "+strings.Join(stack.engineNames(), ", ")), nil
+			"engine "+req+" is not registered on this deployment; available engines: "+strings.Join(available, ", ")), nil
+	}
+	proxyPolicy, perr := resolveBrowserProxyPolicy(args.ProxyPolicy, s.m.Traffic() != nil)
+	if perr != nil {
+		return browserSessionError("open", perr.Error()), nil
 	}
 	browserDir := filepath.Join(s.m.dir, "data", "protected", "tasks", strconv.FormatInt(runInfo.TaskID, 10), "browser")
-	profile := filepath.Join(browserDir, "profiles", engine)
+	profile := browserSessionProfilePath(browserDir, engine, args.ProfileSlot)
 
-	// Derive the task's live lease for this engine when one exists (the
-	// deterministic profile path makes the (task, engine, profile) pair the
-	// task's single browser lease for the engine); terminal rows free the
-	// pair for a fresh acquire.
+	// Derive the task's live lease for this (engine, profile) slot when one exists;
+	// terminal rows free the slot for a fresh acquire. Different profile_slot values
+	// (e.g. account-a, account-b, unauth) get distinct isolated cookie/storage profiles.
 	if row, found, err := s.m.browserLeaseRowWhere(
 		`WHERE task_id=$1 AND engine=$2 AND profile_path=$3 AND status NOT IN ('expired','released','failed') ORDER BY id DESC LIMIT 1`,
 		runInfo.TaskID, engine, profile); err != nil {
@@ -658,10 +750,6 @@ func (s *Server) browserSessionOpen(ctx context.Context, runInfo agent.RunInfo, 
 	}
 
 	leases := s.m.PG().BrowserLeases()
-	proxyPolicy := "direct"
-	if s.m.Traffic() != nil {
-		proxyPolicy = "capture-proxy"
-	}
 	lease, err := leases.Acquire(pgdb.BrowserLease{
 		TaskID:       runInfo.TaskID,
 		IntentID:     positiveIDPtr(runInfo.IntentID),

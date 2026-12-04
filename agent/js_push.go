@@ -1,0 +1,163 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/url"
+	"path"
+	"strings"
+
+	"obsidra/db"
+)
+
+const maxWorkerJSDossierChars = 1600
+
+// JSDossierEntry summarizes one first-party analyzed JavaScript bundle for
+// launch-time push-injection so workers immediately exploit deep_re dossiers,
+// sinks, and unpacked source-map modules instead of re-curling minified JS.
+type JSDossierEntry struct {
+	FileID        int64
+	URL           string
+	DeepRESummary string
+	Sinks         []string
+	SecretKinds   []string
+}
+
+// RenderWorkerJSDossierBlock formats first-party JS analysis dossiers with
+// direct js_read/js_search pointers for worker launch context.
+func RenderWorkerJSDossierBlock(entries []JSDossierEntry) string {
+	if len(entries) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("\n\n### First-party JS intelligence (pre-loaded; inspect via js_read(file_id=...) or js_search instead of curling minified bundles)\n")
+	for _, e := range entries {
+		name := e.URL
+		if u, err := url.Parse(e.URL); err == nil && u.Path != "" {
+			name = u.Hostname() + "/" + path.Base(u.Path)
+		}
+		var details []string
+		if s := strings.TrimSpace(e.DeepRESummary); s != "" {
+			details = append(details, "deep_re: "+clipChainStr(s, 180))
+		}
+		if len(e.Sinks) > 0 {
+			sinks := e.Sinks
+			if len(sinks) > 4 {
+				sinks = sinks[:4]
+			}
+			details = append(details, "sinks: "+strings.Join(sinks, ", "))
+		}
+		if len(e.SecretKinds) > 0 {
+			details = append(details, "secrets: "+strings.Join(e.SecretKinds, ", "))
+		}
+		line := fmt.Sprintf("- [file_id=%d] %s — %s\n", e.FileID, name, strings.Join(details, " | "))
+		if b.Len()+len(line) > maxWorkerJSDossierChars {
+			b.WriteString("- ...(truncated; call js_inventory / js_search for remaining bundles)\n")
+			break
+		}
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
+// loadWorkerJSDossier queries the highest-signal analyzed first-party JS bundles
+// (prioritizing deep_re dossiers, sinks, and secret findings) for the task's target hosts.
+func loadWorkerJSDossier(ctx context.Context, pg *db.DB, taskID int64, assets []*db.Asset, intentSummary string) string {
+	if pg == nil || taskID <= 0 {
+		return ""
+	}
+	hostSet := map[string]bool{}
+	for _, a := range assets {
+		if a != nil {
+			if h := strings.ToLower(strings.TrimSpace(a.ScopeHost())); h != "" {
+				hostSet[h] = true
+			}
+		}
+	}
+	for _, h := range extractDiscoveryClaimHosts(intentSummary) {
+		hostSet[strings.ToLower(h)] = true
+	}
+
+	rows, err := pg.QueryContext(ctx, `
+SELECT f.id, f.url, r.sinks, r.secret_findings, r.metadata
+FROM js_files f
+JOIN js_analysis_records r ON r.file_id = f.id
+WHERE f.task_id = $1
+  AND coalesce(r.metadata->>'classification', '') NOT IN ('vendor', 'waf_bot')
+  AND (
+    coalesce(r.metadata->>'deep_re_summary', '') <> ''
+    OR jsonb_array_length(coalesce(r.sinks, '[]'::jsonb)) > 0
+    OR jsonb_array_length(coalesce(r.secret_findings, '[]'::jsonb)) > 0
+  )
+ORDER BY (CASE WHEN coalesce(r.metadata->>'deep_re_summary', '') <> '' THEN 0 ELSE 1 END), f.id DESC
+LIMIT 20`, taskID)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+
+	var matched, fallback []JSDossierEntry
+	for rows.Next() {
+		var fid int64
+		var rawURL string
+		var sinksRaw, secretsRaw, metaRaw []byte
+		if err := rows.Scan(&fid, &rawURL, &sinksRaw, &secretsRaw, &metaRaw); err != nil {
+			continue
+		}
+		var meta map[string]any
+		_ = json.Unmarshal(metaRaw, &meta)
+		deepSummary, _ := meta["deep_re_summary"].(string)
+
+		var rawSinks []map[string]any
+		_ = json.Unmarshal(sinksRaw, &rawSinks)
+		var sinks []string
+		seenSink := map[string]bool{}
+		for _, sk := range rawSinks {
+			k, _ := sk["kind"].(string)
+			lbl, _ := sk["label"].(string)
+			entry := k
+			if lbl != "" && lbl != k {
+				entry = k + ": " + clipChainStr(lbl, 50)
+			}
+			if entry != "" && !seenSink[entry] {
+				seenSink[entry] = true
+				sinks = append(sinks, entry)
+			}
+		}
+
+		var rawSec []map[string]any
+		_ = json.Unmarshal(secretsRaw, &rawSec)
+		var secKinds []string
+		seenSec := map[string]bool{}
+		for _, sec := range rawSec {
+			if k, _ := sec["kind"].(string); k != "" && !seenSec[k] {
+				seenSec[k] = true
+				secKinds = append(secKinds, k)
+			}
+		}
+
+		e := JSDossierEntry{
+			FileID:        fid,
+			URL:           rawURL,
+			DeepRESummary: deepSummary,
+			Sinks:         sinks,
+			SecretKinds:   secKinds,
+		}
+		if len(hostSet) > 0 {
+			if u, perr := url.Parse(rawURL); perr == nil && hostSet[strings.ToLower(u.Hostname())] {
+				matched = append(matched, e)
+				continue
+			}
+		}
+		fallback = append(fallback, e)
+	}
+	chosen := matched
+	if len(chosen) == 0 {
+		chosen = fallback
+	}
+	if len(chosen) > 6 {
+		chosen = chosen[:6]
+	}
+	return RenderWorkerJSDossierBlock(chosen)
+}
