@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -316,5 +317,32 @@ func TestListWildcardHostPortfolioSurfacesUnprobedAndCollapsesClones(t *testing.
 	}
 	if !foundCluster {
 		t.Fatalf("expected collapsed developerdemo*.acme.com cluster, got %v", p.CollapsedClusters)
+	}
+}
+
+func TestDeleteCriticalSystemDirPatternAllowsTmpAndBlocksSystemPaths(t *testing.T) {
+	re := regexp.MustCompile(deleteCriticalSystemDirPattern)
+	allowed := []string{
+		`rm -f /tmp/o.$$`,
+		`rm -f /app/data/tasks/2/i320/out.html`,
+		`rm "/tmp/probe.json"`,
+	}
+	for _, cmd := range allowed {
+		if re.MatchString(cmd) {
+			t.Fatalf("ordinary temp/workspace rm should NOT be blocked: %q", cmd)
+		}
+	}
+	blocked := []string{
+		`rm -f /`,
+		`rm -f /*`,
+		`rm -f / ; echo done`,
+		`rm -f /etc/passwd`,
+		`rm /usr/bin/curl`,
+		`rm -f /root/.ssh/authorized_keys`,
+	}
+	for _, cmd := range blocked {
+		if !re.MatchString(cmd) {
+			t.Fatalf("critical system path rm MUST be blocked: %q", cmd)
+		}
 	}
 }

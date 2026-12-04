@@ -20,7 +20,8 @@ type wafBreakerState struct {
 
 const (
 	wafBreakerBaseDelay   = 2 * time.Second
-	wafBreakerMaxDelay    = 60 * time.Second
+	wafBreakerMaxBackoff  = 12 * time.Second
+	wafBreakerMaxDelay    = 30 * time.Second
 	wafBreakerResetWindow = 90 * time.Second
 )
 
@@ -86,16 +87,17 @@ func (b *WAFBreaker) ObserveResponse(host string, statusCode int, hdr http.Heade
 	st.consecutive++
 	st.lastSignal = now
 
-	// Exponential backoff: 2s, 4s, 8s, 16s, 32s, capped at 60s.
+	// Exponential backoff: 2s, 4s, 8s, capped at wafBreakerMaxBackoff (12s) so
+	// short scout intents are never frozen for 60s/request.
 	shift := st.consecutive - 1
-	if shift > 5 {
-		shift = 5
+	if shift > 3 {
+		shift = 3
 	}
 	delay := wafBreakerBaseDelay << shift
-	if delay > wafBreakerMaxDelay {
-		delay = wafBreakerMaxDelay
+	if delay > wafBreakerMaxBackoff {
+		delay = wafBreakerMaxBackoff
 	}
-	// Honor explicit Retry-After (seconds) when larger, capped at wafBreakerMaxDelay.
+	// Honor explicit Retry-After (seconds) when larger, capped at wafBreakerMaxDelay (30s).
 	if ra := parseRetryAfterSeconds(hdr); ra > delay {
 		if ra > wafBreakerMaxDelay {
 			ra = wafBreakerMaxDelay
@@ -138,8 +140,9 @@ func looksLikeWAFBlock(hdr http.Header) bool {
 	if hdr == nil {
 		return false
 	}
-	// Plain app-level 403 (authz denial) should NOT trip the WAF breaker; only
-	// known WAF / challenge / rate-limit headers do.
+	// Plain app-level 403 (authz denial) — even behind Cloudflare where every
+	// response carries Server: cloudflare + Cf-Ray — must NOT trip the WAF breaker.
+	// Only explicit challenge / mitigation / rate-limit headers count.
 	if hdr.Get("Retry-After") != "" || hdr.Get("Cf-Mitigated") != "" ||
 		hdr.Get("X-Iinfo") != "" || hdr.Get("X-CDN") != "" ||
 		hdr.Get("X-Akamai-Transformed") != "" || hdr.Get("X-DD-Debug") != "" ||
@@ -147,10 +150,9 @@ func looksLikeWAFBlock(hdr http.Header) bool {
 		return true
 	}
 	server := strings.ToLower(hdr.Get("Server"))
-	if strings.Contains(server, "cloudflare") || strings.Contains(server, "akamai") ||
-		strings.Contains(server, "imperva") || strings.Contains(server, "datadome") ||
+	if strings.Contains(server, "imperva") || strings.Contains(server, "datadome") ||
 		strings.Contains(server, "awselb") {
-		return hdr.Get("Cf-Ray") != "" || hdr.Get("X-Amzn-Errortype") != "" || hdr.Get("X-Iinfo") != ""
+		return hdr.Get("X-Amzn-Errortype") != "" || hdr.Get("X-Iinfo") != ""
 	}
 	return false
 }

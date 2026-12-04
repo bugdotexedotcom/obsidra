@@ -18,6 +18,15 @@ func TestWAFBreakerExponentialBackoffRetryAfterAndApp403Distinction(t *testing.T
 	if d := b.ObserveResponse("api.example.com", 403, http.Header{"Content-Type": []string{"application/json"}}); d != 0 {
 		t.Fatalf("plain app 403 should not trip WAF breaker, got cooldown %v", d)
 	}
+	// Ordinary Cloudflare-proxied 403 (Server: cloudflare + Cf-Ray, no Cf-Mitigated)
+	// is an application-level 403 and must NOT freeze workers in a 60s WAF cooldown.
+	if d := b.ObserveResponse("api.example.com", 403, http.Header{
+		"Server":       []string{"cloudflare"},
+		"Cf-Ray":       []string{"8f1234567890abcd-SIN"},
+		"Content-Type": []string{"application/json"},
+	}); d != 0 {
+		t.Fatalf("ordinary Cloudflare-proxied 403 should not trip WAF breaker, got cooldown %v", d)
+	}
 
 	// First 429 trips 2s backoff; second trips 4s; third trips 8s.
 	if d := b.ObserveResponse("api.example.com", 429, nil); d != 2*time.Second {

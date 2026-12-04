@@ -335,6 +335,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV3(); err != nil {
 		return fmt.Errorf("seed intercept rules v3: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV4(); err != nil {
+		return fmt.Errorf("seed intercept rules v4: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -662,7 +665,7 @@ func (d *DB) seedDefaultInterceptRules() error {
 			name:     "[builtin] delete a critical system directory",
 			target:   "tool_input",
 			typ:      "regex",
-			pattern:  `\brm\b[^"'\n]{0,60}["'\s](/|/etc|/bin|/usr|/boot|/var|/lib|/sys|/proc|/dev|/sbin|/root)`,
+			pattern:  deleteCriticalSystemDirPattern,
 			action:   "deny",
 			message:  "deleting a critical system path is blocked",
 			priority: 100,
@@ -903,4 +906,27 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// deleteCriticalSystemDirPattern blocks deleting root (/, /*) or critical Linux
+// system directories while allowing ordinary temp/workspace files like /tmp/o.123
+// or /app/data/tasks/2/file. The v1 pattern lacked a boundary after `/`, so every
+// `rm -f /tmp/...` command tripped the rule.
+const (
+	deleteCriticalSystemDirPatternV1 = `\brm\b[^"'\n]{0,60}["'\s](/|/etc|/bin|/usr|/boot|/var|/lib|/sys|/proc|/dev|/sbin|/root)`
+	deleteCriticalSystemDirPattern   = `\brm\b[^"'\n]{0,60}["'\s](?:/(?:\*|["'\s;|&]|$)|/(?:etc|bin|usr|boot|var|lib|sys|proc|dev|sbin|root)(?:/|["'\s;|&]|$))`
+)
+
+func (d *DB) seedDefaultInterceptRulesV4() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v4"); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+UPDATE intercept_rules
+SET pattern = $2
+WHERE name = '[builtin] delete a critical system directory'
+  AND pattern = $1`, deleteCriticalSystemDirPatternV1, deleteCriticalSystemDirPattern); err != nil {
+		return fmt.Errorf("update critical system dir rule: %w", err)
+	}
+	return d.SetSetting("intercept_default_rules_v4", "done")
 }
