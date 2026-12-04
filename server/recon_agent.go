@@ -253,7 +253,7 @@ func (s *Server) seedReconHunterAgent() {
 			log.Printf("[recon-hunter] seed tool %s: %v", entry.tool.Name(), err)
 			continue
 		}
-		_, _ = pg.Exec(`UPDATE tools SET deferred=false WHERE key=$1 AND system=true`, entry.tool.Name())
+		_, _ = pg.Exec(`UPDATE tools SET description=$2, input_schema=$3, deferred=false WHERE key=$1 AND system=true`, entry.tool.Name(), entry.tool.Description(), schema)
 	}
 
 	const flag = "recon_hunter_agent_seed_v1"
