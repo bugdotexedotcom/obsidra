@@ -1,6 +1,8 @@
 package server
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"net/http"
 	"net/http/httptest"
@@ -130,5 +132,34 @@ func TestParseTHCResponseStripsANSIAndParsesPaginationAndRateLimit(t *testing.T)
 	}
 	if len(p.Hosts) != 2 || p.Hosts[0] != "stg-api.example.test" || p.Hosts[1] != "legacy-admin.example.test" {
 		t.Fatalf("unexpected hosts: %+v", p.Hosts)
+	}
+}
+
+func TestChaosIndexMatchAndZipExtraction(t *testing.T) {
+	entries := []chaosIndexEntry{
+		{Name: "eBay", ProgramURL: "https://hackerone.com/ebay", URL: "https://chaos-data.projectdiscovery.io/ebay.zip", Count: 1200, Platform: "hackerone"},
+		{Name: "Other", ProgramURL: "https://other.test", URL: "https://chaos-data.projectdiscovery.io/other.zip", Count: 50},
+	}
+	matched := matchChaosIndexEntries(entries, "ebay.com", "")
+	if len(matched) != 1 || matched[0].Name != "eBay" {
+		t.Fatalf("expected eBay match, got %+v", matched)
+	}
+
+	// Build a real in-memory Chaos .zip containing target + unrelated domains.
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("ebay.com.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = w.Write([]byte("api-stg.ebay.com\n*.wild.ebay.com\nunrelated.other.net\nadmin.ebay.com\n"))
+	_ = zw.Close()
+
+	hs, err := extractSubdomainsFromChaosZip(buf.Bytes(), "ebay.com", 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hs) != 3 || hs[0] != "admin.ebay.com" || hs[1] != "api-stg.ebay.com" || hs[2] != "wild.ebay.com" {
+		t.Fatalf("unexpected extracted chaos hosts: %+v", hs)
 	}
 }

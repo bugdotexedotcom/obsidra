@@ -1,6 +1,7 @@
 package server
 
 import (
+	"archive/zip"
 	"bufio"
 	"bytes"
 	"context"
@@ -24,6 +25,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	actool "obsidra-sdk/tool"
@@ -771,6 +773,310 @@ func (s *Server) reconActionPortsAndTLS(ctx context.Context, taskID int64, hosts
 	}, nil
 }
 
+// --- ProjectDiscovery Chaos Public Dataset & DNS API (chaos.projectdiscovery.io) ---
+
+type chaosIndexEntry struct {
+	Name        string `json:"name"`
+	ProgramURL  string `json:"program_url"`
+	URL         string `json:"URL"`
+	Count       int    `json:"count"`
+	Change      int    `json:"change"`
+	Platform    string `json:"platform"`
+	Bounty      bool   `json:"bounty"`
+	LastUpdated string `json:"last_updated"`
+}
+
+var (
+	chaosIndexMu      sync.Mutex
+	chaosIndexCache   []chaosIndexEntry
+	chaosIndexFetched time.Time
+	chaosIndexBaseURL = "https://chaos-data.projectdiscovery.io/index.json"
+)
+
+func loadChaosIndex(ctx context.Context, client *http.Client) ([]chaosIndexEntry, error) {
+	chaosIndexMu.Lock()
+	if len(chaosIndexCache) > 0 && time.Since(chaosIndexFetched) < 30*time.Minute {
+		out := append([]chaosIndexEntry(nil), chaosIndexCache...)
+		chaosIndexMu.Unlock()
+		return out, nil
+	}
+	chaosIndexMu.Unlock()
+
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, chaosIndexBaseURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Obsidra-ReconHunter/1.0")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("chaos index HTTP %d", resp.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	var entries []chaosIndexEntry
+	if err := json.Unmarshal(raw, &entries); err != nil {
+		return nil, err
+	}
+	chaosIndexMu.Lock()
+	chaosIndexCache = entries
+	chaosIndexFetched = time.Now()
+	chaosIndexMu.Unlock()
+	return entries, nil
+}
+
+func matchChaosIndexEntries(entries []chaosIndexEntry, rootDomain, programHint string) []chaosIndexEntry {
+	rootLow := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rootDomain), "*."))
+	brand := strings.Split(rootLow, ".")[0]
+	hintLow := strings.ToLower(strings.TrimSpace(programHint))
+	norm := func(s string) string {
+		s = strings.ToLower(strings.TrimSpace(s))
+		var b strings.Builder
+		for _, r := range s {
+			if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
+				b.WriteRune(r)
+			}
+		}
+		return b.String()
+	}
+	normBrand := norm(brand)
+	normHint := norm(hintLow)
+
+	type scored struct {
+		entry chaosIndexEntry
+		score int
+	}
+	var hits []scored
+	for _, e := range entries {
+		if e.URL == "" || e.Count == 0 {
+			continue
+		}
+		nName := norm(e.Name)
+		lowURL := strings.ToLower(e.ProgramURL)
+		lowZip := strings.ToLower(e.URL)
+		sc := 0
+		if normHint != "" && (nName == normHint || strings.Contains(lowURL, hintLow)) {
+			sc += 10
+		}
+		if rootLow != "" && strings.Contains(lowURL, rootLow) {
+			sc += 9
+		}
+		if len(normBrand) >= 3 && (nName == normBrand || strings.Contains(lowZip, "/"+normBrand+".zip")) {
+			sc += 8
+		} else if len(normBrand) >= 4 && (strings.Contains(nName, normBrand) || strings.Contains(lowURL, normBrand)) {
+			sc += 4
+		}
+		if sc > 0 {
+			hits = append(hits, scored{entry: e, score: sc})
+		}
+	}
+	sort.Slice(hits, func(i, j int) bool {
+		if hits[i].score != hits[j].score {
+			return hits[i].score > hits[j].score
+		}
+		return hits[i].entry.Count > hits[j].entry.Count
+	})
+	out := make([]chaosIndexEntry, 0, 3)
+	for i := 0; i < len(hits) && i < 3; i++ {
+		out = append(out, hits[i].entry)
+	}
+	return out
+}
+
+func extractSubdomainsFromChaosZip(zipBytes []byte, rootDomain string, limit int) ([]string, error) {
+	zr, err := zip.NewReader(bytes.NewReader(zipBytes), int64(len(zipBytes)))
+	if err != nil {
+		return nil, err
+	}
+	rootLow := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rootDomain), "*."))
+	if limit <= 0 {
+		limit = 500
+	}
+	seen := map[string]bool{}
+	var hosts []string
+	for _, f := range zr.File {
+		if f.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(f.Name), ".txt") {
+			continue
+		}
+		rc, oerr := f.Open()
+		if oerr != nil {
+			continue
+		}
+		sc := bufio.NewScanner(io.LimitReader(rc, 10<<20))
+		for sc.Scan() {
+			h := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(sc.Text()), "*."), "."))
+			if h == "" || strings.ContainsAny(h, " \t/*") {
+				continue
+			}
+			if rootLow != "" && h != rootLow && !strings.HasSuffix(h, "."+rootLow) {
+				continue
+			}
+			if !seen[h] {
+				seen[h] = true
+				hosts = append(hosts, h)
+				if len(hosts) >= limit {
+					break
+				}
+			}
+		}
+		_ = rc.Close()
+		if len(hosts) >= limit {
+			break
+		}
+	}
+	sort.Strings(hosts)
+	return hosts, nil
+}
+
+func (s *Server) queryChaosAPIOptional(ctx context.Context, client *http.Client, rootDomain string) []string {
+	apiKey := strings.TrimSpace(os.Getenv("PDCP_API_KEY"))
+	if apiKey == "" && s != nil && s.m != nil && s.m.pg != nil {
+		if v, ok, _ := s.m.pg.GetSetting("chaos_api_key"); ok {
+			apiKey = strings.TrimSpace(v)
+		}
+	}
+	if apiKey == "" || rootDomain == "" {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, "https://dns.projectdiscovery.io/dns/"+url.PathEscape(rootDomain)+"/subdomains", nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Authorization", apiKey)
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	var parsed struct {
+		Domain     string   `json:"domain"`
+		Subdomains []string `json:"subdomains"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil {
+		return nil
+	}
+	var out []string
+	for _, sub := range parsed.Subdomains {
+		sub = strings.ToLower(strings.TrimSpace(sub))
+		if sub == "" || strings.Contains(sub, "*") {
+			continue
+		}
+		if sub == rootDomain || strings.HasSuffix(sub, "."+rootDomain) {
+			out = append(out, sub)
+		} else {
+			out = append(out, sub+"."+rootDomain)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *Server) reconActionChaosLookup(ctx context.Context, taskID int64, rootDomain, programHint string) (map[string]any, error) {
+	rootLow := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rootDomain), "*."))
+	if rootLow == "" && strings.TrimSpace(programHint) == "" {
+		return nil, errors.New("root_domain or org_query is required for action=chaos_lookup")
+	}
+	client := &http.Client{Timeout: 20 * time.Second}
+	entries, err := loadChaosIndex(ctx, client)
+	var matchedPrograms []map[string]any
+	seen := map[string]bool{}
+	var allHosts []string
+	if err == nil {
+		for _, m := range matchChaosIndexEntries(entries, rootLow, programHint) {
+			matchedPrograms = append(matchedPrograms, map[string]any{
+				"name": m.Name, "platform": m.Platform, "count": m.Count,
+				"change": m.Change, "last_updated": m.LastUpdated, "program_url": m.ProgramURL,
+			})
+			cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			req, rerr := http.NewRequestWithContext(cctx, http.MethodGet, m.URL, nil)
+			if rerr == nil {
+				if resp, derr := client.Do(req); derr == nil {
+					zipBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 15<<20))
+					_ = resp.Body.Close()
+					if resp.StatusCode == 200 && len(zipBytes) > 0 {
+						if hs, zerr := extractSubdomainsFromChaosZip(zipBytes, rootLow, 500); zerr == nil {
+							for _, h := range hs {
+								if !seen[h] {
+									seen[h] = true
+									allHosts = append(allHosts, h)
+								}
+							}
+						}
+					}
+				}
+			}
+			cancel()
+		}
+	}
+	// Supplement with Chaos live DNS API when chaos_api_key / PDCP_API_KEY is configured.
+	for _, h := range s.queryChaosAPIOptional(ctx, client, rootLow) {
+		if !seen[h] {
+			seen[h] = true
+			allHosts = append(allHosts, h)
+		}
+	}
+	sort.Strings(allHosts)
+
+	// Split authorized in-scope vs passive out-of-scope and tag brand-new hosts not in task assets.
+	known := map[string]bool{}
+	if taskID > 0 && s != nil && s.m != nil && s.m.pg != nil {
+		rows, qerr := s.m.pg.QueryContext(ctx, `
+SELECT DISTINCT lower(COALESCE(a.domain,'')) FROM task_asset_links l
+JOIN assets a ON a.id = l.asset_id WHERE l.task_id = $1 AND a.domain <> ''`, taskID)
+		if qerr == nil {
+			for rows.Next() {
+				var d string
+				if rows.Scan(&d) == nil && d != "" {
+					known[d] = true
+				}
+			}
+			rows.Close()
+		}
+	}
+	var novelInScope, existingInScope, passiveOther []string
+	for _, h := range allHosts {
+		if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
+			if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); aerr == nil && !ok {
+				if len(passiveOther) < 100 {
+					passiveOther = append(passiveOther, h)
+				}
+				continue
+			}
+		}
+		if known[h] {
+			existingInScope = append(existingInScope, h)
+		} else {
+			novelInScope = append(novelInScope, h)
+		}
+	}
+	if len(novelInScope) > 300 {
+		novelInScope = novelInScope[:300]
+	}
+
+	return map[string]any{
+		"action":                     "chaos_lookup",
+		"root_domain":                rootLow,
+		"matched_chaos_programs":     matchedPrograms,
+		"total_matched_subdomains":   len(allHosts),
+		"novel_in_scope_hosts":       novelInScope,
+		"already_known_count":        len(existingInScope),
+		"passive_out_of_scope_hosts": passiveOther,
+	}, nil
+}
+
 // --- THC Subdomain & Reverse-IP Lookup API (ip.thc.org, inspired by dawgyg/thc_recon) ---
 
 type thcParsedPage struct {
@@ -1071,7 +1377,20 @@ func (s *Server) reconActionIntelPivot(ctx context.Context, taskID int64, domain
 		}
 	}
 
-	// 4. Postman Public Network search for leaked org/domain collections & staging APIs.
+	// 4. ProjectDiscovery Chaos Public Dataset (zero-key bug bounty subdomain archive).
+	var chaosNovel []string
+	if domain != "" {
+		if chRes, cerr := s.reconActionChaosLookup(ctx, taskID, domain, orgQuery); cerr == nil {
+			if hs, ok := chRes["novel_in_scope_hosts"].([]string); ok {
+				if len(hs) > 150 {
+					hs = hs[:150]
+				}
+				chaosNovel = hs
+			}
+		}
+	}
+
+	// 5. Postman Public Network search for leaked org/domain collections & staging APIs.
 	pmQuery := strings.TrimSpace(orgQuery)
 	if pmQuery == "" {
 		pmQuery = domain
@@ -1085,6 +1404,7 @@ func (s *Server) reconActionIntelPivot(ctx context.Context, taskID int64, domain
 		"provider_notes":   providerNotes,
 		"thc_subdomains":   thcSB,
 		"thc_cnames":       thcCN,
+		"chaos_novel":      chaosNovel,
 		"postman_public":   postmanHits,
 		"scope_compliance": "Passive intelligence only: verify every discovered host/IP against task scope before active probing.",
 	}
@@ -1292,14 +1612,15 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 		"Deterministic hidden-gem recon engine for wide-scope/wildcard programs (goes beyond crt.sh/subfinder). Actions:\n"+
 			"- permute: pattern-learned alterx + wildcard-filtered dnsx resolution + dangling CNAME takeover detection (finds non-CT staging/dev/internal/v2 hosts)\n"+
 			"- ports_and_tls: naabu non-standard web/API ports (8080,8443,9443,3000,9090,...) + httpx + live TLS SAN extraction\n"+
-			"- intel_pivot: Shodan/FOFA exact MMH3 favicon hash + 7-provider service_intel pivot (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas) + THC API (ip.thc.org) + Postman Public Network\n"+
-			"- thc_lookup: zero-key ip.thc.org /sb/ + /cn/ paginated lookup for root domains or bare IPs (reverse-IP co-hosted domains + CNAME records for takeover hunting)\n"+
+			"- intel_pivot: Shodan/FOFA exact MMH3 favicon hash + 7-provider service_intel pivot (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas) + THC API (ip.thc.org) + ProjectDiscovery Chaos + Postman Public Network\n"+
+			"- thc_lookup: zero-key ip.thc.org /sb/ + /cn/ paginated lookup for root domains or bare IPs (reverse-IP co-hosted domains + CNAME records)\n"+
+			"- chaos_lookup: zero-key ProjectDiscovery Chaos public bug-bounty dataset (chaos-data.projectdiscovery.io) + optional Chaos DNS API, returning novel in-scope subdomains not yet in task assets\n"+
 			"- vhost_and_cname: baseline-calibrated Host: virtual-host discovery on shared ALB/Nginx IPs\n"+
 			"- specs_and_history: soft-404-calibrated probe for OpenAPI/Swagger, GraphQL, Spring Actuator (/actuator/env,/heapdump), OIDC/JWKS, /.git/HEAD, metrics\n"+
-			"- cloud_and_maps: mines task JS bundles for exposed .js.map sourcemaps (sourcesContent), S3/GCS/Azure/Firebase buckets (with structural LIST & NoSuchBucket takeover checks), RFC1918 internal IPs, and hidden admin/API routes",
+			"- cloud_and_maps: mines task JS bundles for exposed .js.map sourcemaps (sourcesContent), S3/GCS/Azure/Firebase buckets (with structural LIST & NoSuchBucket checks), RFC1918 internal IPs, and hidden admin/API routes",
 		objSchema(map[string]any{
-			"action":         map[string]any{"type": "string", "enum": []string{"permute", "ports_and_tls", "intel_pivot", "thc_lookup", "vhost_and_cname", "specs_and_history", "cloud_and_maps"}},
-			"root_domain":    strParam("Target root domain or bare IP (for permute, intel_pivot, thc_lookup, vhost_and_cname)"),
+			"action":         map[string]any{"type": "string", "enum": []string{"permute", "ports_and_tls", "intel_pivot", "thc_lookup", "chaos_lookup", "vhost_and_cname", "specs_and_history", "cloud_and_maps"}},
+			"root_domain":    strParam("Target root domain or bare IP (for permute, intel_pivot, thc_lookup, chaos_lookup, vhost_and_cname)"),
 			"cnames_only":    map[string]any{"type": "boolean", "description": "For thc_lookup: fetch only CNAME records (/cn/)"},
 			"max_pages":      map[string]any{"type": "integer", "description": "For thc_lookup: pages of 100 entries to fetch (default 3, max 5)"},
 			"seeds":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional known subdomains to learn naming grammar from (for permute)"},
@@ -1343,6 +1664,8 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 				res, err = s.reconActionIntelPivot(ctx, taskID, a.RootDomain, a.TargetURL, a.OrgQuery)
 			case "thc_lookup":
 				res, err = s.reconActionTHCLookup(ctx, taskID, a.RootDomain, a.CNAMEsOnly, a.MaxPages)
+			case "chaos_lookup":
+				res, err = s.reconActionChaosLookup(ctx, taskID, a.RootDomain, a.OrgQuery)
 			case "vhost_and_cname":
 				res, err = s.reconActionVhostAndCNAME(ctx, taskID, a.TargetURL, a.RootDomain, a.Prefixes)
 			case "specs_and_history":

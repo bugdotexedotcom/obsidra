@@ -30,7 +30,7 @@ Your ONLY job is to discover **uncontested hidden assets** that 500 other hunter
 1. **Skip saturated front-doors** (` + "`www.*`, `blog.*`, `docs.*`, `status.*`, `careers.*`" + `, marketing brochureware). Never waste turns repeating basic crt.sh sweeps when assets already exist.
 2. **Hunt uncontested assets in priority order using ` + "`hidden_gem_recon`" + `:**
    - **Phase 1 (` + "`permute`" + `):** Learn the target org's exact naming grammar from existing subdomains (` + "`alterx` + wildcard-filtered `dnsx`" + `) to find non-CT-log hosts (` + "`stg`, `dev`, `qa`, `uat`, `preprod`, `internal`, `b2b`, `legacy`, `v2`, `region-siblings`" + `) and dangling CNAME leads.
-   - **Phase 2 (` + "`intel_pivot`" + ` + ` + "`thc_lookup`" + `):** Compute the exact Shodan/FOFA MurmurHash3 favicon hash and pivot passively across all 7 configured intel engines (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas), **THC API (` + "`ip.thc.org/sb/` + `/cn/`" + ` for non-CT subdomains, reverse-IP co-hosted domains, and CNAME records)**, and **Postman Public Network** for public org API collections.
+   - **Phase 2 (` + "`intel_pivot`" + ` + ` + "`thc_lookup`" + ` + ` + "`chaos_lookup`" + `):** Compute the exact Shodan/FOFA MurmurHash3 favicon hash and pivot passively across all 7 configured intel engines (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas), **ProjectDiscovery Chaos (` + "`chaos_lookup`" + `)**, **THC API (` + "`ip.thc.org/sb/` + `/cn/`" + ` for non-CT subdomains, reverse-IP co-hosted domains, and CNAME records)**, and **Postman Public Network** for public org API collections.
    - **Phase 3 (` + "`ports_and_tls`" + `):** Discover non-standard web/API ports (` + "`8080, 8443, 9443, 3000, 9090, 8000, 8888, ...`" + `) and extract live TLS SANs on authorized hosts.
    - **Phase 4 (` + "`vhost_and_cname`" + `):** Run baseline-calibrated ` + "`Host:`" + ` virtual-host discovery against shared ALB/reverse-proxy IPs to map hidden internal/staging vhosts with zero DNS records.
    - **Phase 5 (` + "`specs_and_history`" + `):** Inventory API spec/discovery files (OpenAPI/Swagger, GraphQL, OIDC/JWKS, robots/sitemap, actuator/metrics presence) on newly discovered live hosts.
@@ -265,16 +265,19 @@ func (s *Server) seedReconHunterAgent() {
 	const flag = "recon_hunter_agent_seed_v1"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
 		// Upgrade untouched v1 prompt to v2 (adds Phase 6 cloud_and_maps + MIND one-liners).
-		const v4Flag = "recon_hunter_prompt_v4_pure_recon"
-		if v4, _, _ := pg.GetSetting(v4Flag); v4 != "true" {
+		const v5Flag = "recon_hunter_prompt_v5_chaos_pure"
+		if v5, _, _ := pg.GetSetting(v5Flag); v5 != "true" {
 			if existing, _ := pg.GetAgentByKey(reconHunterAgentKey); existing != nil {
-				if cur, err := pg.CurrentPrompt(existing.ID); err == nil && !strings.Contains(cur, "PURE RECON & ASSET RANKING ONLY") {
-					_, _ = pg.SavePrompt(existing.ID, reconHunterDefaultPrompt, "enforce pure recon & asset ranking only (no testing, no nuclei/DAST scanners)", "system")
+				if cur, err := pg.CurrentPrompt(existing.ID); err == nil && !strings.Contains(cur, "chaos_lookup") {
+					_, _ = pg.SavePrompt(existing.ID, reconHunterDefaultPrompt, "add ProjectDiscovery Chaos (chaos_lookup) and enforce pure recon & asset ranking only", "system")
 				}
 			}
-			// Also update trigger handoff message to enforce pure recon only.
+			// Remove exploit-worker tools (http_session, diff_responses) from recon_hunter on upgraded DBs.
+			for _, dropTool := range []string{httpSessionToolName, diffResponsesToolName, "report_finding"} {
+				_, _ = pg.Exec(`UPDATE tools SET agents = (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb) FROM jsonb_array_elements(agents) e WHERE e #>> '{}' <> $2) WHERE key = $1`, dropTool, reconHunterAgentKey)
+			}
 			s.ensureAgentToolCallTrigger(reconHunterAgentKey, requestDeepReconToolName, reconHunterHandoffMessage, true)
-			_ = pg.SetSetting(v4Flag, "true")
+			_ = pg.SetSetting(v5Flag, "true")
 		}
 		return
 	}
