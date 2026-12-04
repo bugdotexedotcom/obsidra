@@ -147,3 +147,23 @@ func TestParseChromeFREButtonCenterMatchesChrome158Steps(t *testing.T) {
 		t.Fatalf("step1 got (%d,%d,%q,%v), want (433,1791,\"No thanks\",true)", x2, y2, label2, ok2)
 	}
 }
+
+func TestNormalizeCloudRegionMapsISOCodesToVSPhoneNames(t *testing.T) {
+	cases := map[string]string{
+		"UK":             "United Kingdom",
+		"gb":             "United Kingdom",
+		"EU":             "United Kingdom",
+		"KR":             "South Korea",
+		"korea":          "South Korea",
+		"VN":             "Vietnam",
+		"HK":             "Hong Kong",
+		"US":             "United States",
+		"United Kingdom": "United Kingdom",
+		"":               "",
+	}
+	for in, want := range cases {
+		if got := normalizeCloudRegion(in); got != want {
+			t.Errorf("normalizeCloudRegion(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

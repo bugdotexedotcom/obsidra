@@ -134,7 +134,7 @@ func (s *Server) ensureMobileDeviceWithCapability(ctx context.Context, appRef, t
 		Prefer:         pref,
 		DeviceID:       strings.TrimSpace(opts.DeviceID),
 		AndroidVersion: strings.TrimSpace(opts.AndroidVersion),
-		Region:         strings.TrimSpace(opts.Region),
+		Region:         normalizeCloudRegion(opts.Region),
 	}
 	var localArtifact string
 	lower := strings.ToLower(ref)

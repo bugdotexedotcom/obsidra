@@ -503,6 +503,113 @@ func dismissAndroidChromeFREStep(ctx context.Context, serial string) bool {
 	return true
 }
 
+// normalizeCloudRegion maps ISO-2/ISO-3 country codes, cities, and common aliases
+// to the canonical region names reported by VSPhone / device_agent (e.g. "UK" -> "United Kingdom").
+func normalizeCloudRegion(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	switch s {
+	case "uk", "gb", "gbr", "united kingdom", "britain", "great britain", "england", "london", "eu", "europe":
+		return "United Kingdom"
+	case "kr", "kor", "south korea", "korea", "seoul":
+		return "South Korea"
+	case "hk", "hkg", "hong kong", "hongkong":
+		return "Hong Kong"
+	case "vn", "vnm", "vietnam", "viet nam", "hanoi", "hcmc", "ho chi minh":
+		return "Vietnam"
+	case "us", "usa", "united states", "america":
+		return "United States"
+	case "sg", "sgp", "singapore":
+		return "Singapore"
+	case "jp", "jpn", "japan", "tokyo":
+		return "Japan"
+	case "de", "deu", "germany", "frankfurt":
+		return "Germany"
+	case "fr", "fra", "france", "paris":
+		return "France"
+	case "ca", "can", "canada":
+		return "Canada"
+	case "au", "aus", "australia":
+		return "Australia"
+	case "nl", "nld", "netherlands":
+		return "Netherlands"
+	case "tw", "twn", "taiwan":
+		return "Taiwan"
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
+type cloudRegionSummary struct {
+	Region    string   `json:"region"`
+	Total     int      `json:"total"`
+	Idle      int      `json:"idle"`
+	DeviceIDs []string `json:"device_ids"`
+}
+
+func fetchCloudFleetRegions(ctx context.Context, base, token string) []cloudRegionSummary {
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, strings.TrimRight(base, "/")+"/health", nil)
+	if err != nil {
+		return nil
+	}
+	if token != "" {
+		req.Header.Set("X-Obsidra-Device-Token", token)
+	}
+	resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	var h struct {
+		CloudDevices []struct {
+			ID       string `json:"id"`
+			Region   string `json:"region"`
+			LeasedBy string `json:"leased_by"`
+		} `json:"cloud_devices"`
+	}
+	if json.Unmarshal(raw, &h) != nil {
+		return nil
+	}
+	byReg := map[string]*cloudRegionSummary{}
+	for _, d := range h.CloudDevices {
+		r := strings.TrimSpace(d.Region)
+		if r == "" {
+			r = "Unknown"
+		}
+		cur := byReg[r]
+		if cur == nil {
+			cur = &cloudRegionSummary{Region: r}
+			byReg[r] = cur
+		}
+		cur.Total++
+		if strings.TrimSpace(d.LeasedBy) == "" {
+			cur.Idle++
+		}
+		cur.DeviceIDs = append(cur.DeviceIDs, d.ID)
+	}
+	out := make([]cloudRegionSummary, 0, len(byReg))
+	for _, v := range byReg {
+		out = append(out, *v)
+	}
+	return out
+}
+
+func formatCloudRegionSummary(regs []cloudRegionSummary) string {
+	if len(regs) == 0 {
+		return "none"
+	}
+	parts := make([]string, 0, len(regs))
+	for _, r := range regs {
+		parts = append(parts, fmt.Sprintf("%s (%d/%d idle)", r.Region, r.Idle, r.Total))
+	}
+	return strings.Join(parts, ", ")
+}
+
 // RunAndroidStealthBrowse leases an idle VSPhone cloud device (using its clean
 // mobile/ISP IP — NO datacenter proxy!), bridges @chrome_devtools_remote over
 // ADB, drives real Android Chrome via Playwright CDP, and returns rendered DOM,
@@ -527,25 +634,25 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 	// android_stealth_browse NEVER steals or disconnects a pad currently leased
 	// by mobile_pentest for the same task!
 	leaseOwner := stealthLeaseOwner(taskRef)
+	normRegion := normalizeCloudRegion(req.Region)
 	devReq := mobileDeviceRequest{
 		TaskID:   leaseOwner,
 		Prefer:   "cloud",
 		DeviceID: strings.TrimSpace(req.DeviceID),
-		Region:   strings.TrimSpace(req.Region),
+		Region:   normRegion,
 	}
 	out, statusCode, raw, err := callDeviceAgentEnsure(ctx, base, token, devReq)
 	if err != nil {
 		return nil, err
 	}
-	// Region fallback if requested region has no available pads.
+	// If the caller asked for a specific country/region to bypass a geo-block and no
+	// pad matched, NEVER silently fall back to a different country (e.g. Hong Kong) —
+	// report the exact available regions in the fleet so the caller can switch cleanly.
 	if (statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "") &&
-		devReq.Region != "" && devReq.DeviceID == "" &&
-		strings.Contains(strings.ToLower(out.Error+string(raw)), "no available cloud device matching") {
-		devReq.Region = ""
-		out, statusCode, raw, err = callDeviceAgentEnsure(ctx, base, token, devReq)
-		if err != nil {
-			return nil, err
-		}
+		devReq.Region != "" && devReq.DeviceID == "" {
+		regs := fetchCloudFleetRegions(ctx, base, token)
+		return nil, fmt.Errorf("no idle cloud phone in region %q (available cloud fleet regions right now: %s — pass one of these in region= or omit region)",
+			devReq.Region, formatCloudRegionSummary(regs))
 	}
 	if statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "" {
 		msg := strings.TrimSpace(out.Error)
@@ -680,25 +787,42 @@ func (s *Server) mobileStealthBrowseHandler(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) toolAndroidStealthBrowse() actool.CoreTool {
 	return wrTool(androidStealthToolName,
-		"Tier-2 Stealth Browser: open a URL inside REAL Android Chrome on a VSPhone ARM cloud phone (clean mobile/ISP IP, real hardware WebGL/TLS fingerprint, zero navigator.webdriver) via ADB Chrome DevTools Protocol. Use this immediately whenever headless Chromium/curl is blocked by Cloudflare Turnstile, Vercel Security Checkpoint (_vcrcs), DataDome, or Akamai — or to harvest real cf_clearance/session cookies and test mobile web/OAuth flows.",
+		"Tier-2 Anti-WAF & Geo-Switch Stealth Browser: open a URL inside REAL Android Chrome on a VSPhone ARM cloud phone (clean mobile/ISP IP, real hardware WebGL/TLS fingerprint, zero navigator.webdriver) via ADB Chrome DevTools Protocol. Use this whenever headless Chromium/curl hits Cloudflare Turnstile, Vercel Security Checkpoint (_vcrcs), DataDome, Akamai, or a country/geo-block! Pass list_regions=true first to discover all available cloud phone countries & idle device IDs in the fleet (e.g. United Kingdom/UK, South Korea/KR, Vietnam/VN, Hong Kong/HK), then pass region='UK' (or 'United Kingdom', 'KR', 'VN', 'HK', 'EU') or device_id to exit from that exact country without falling back to a blocked country.",
 		objSchema(map[string]any{
-			"url":            strParam("target http:// or https:// URL to open in real Android Chrome"),
-			"wait_ms":        map[string]any{"type": "integer", "description": "milliseconds to wait after load for JS/WAF challenges to settle (default 5000, max 25000)"},
-			"eval_js":        strParam("optional JavaScript expression to evaluate inside the real Android Chrome page after load"),
-			"desktop_mode":   map[string]any{"type": "boolean", "description": "emulate 1366x860 desktop viewport inside real Android Chrome (useful for B2B dashboards)"},
-			"region":         strParam("optional preferred pad region (e.g. HK, KR, VN, UK); falls back automatically if unavailable"),
-			"clear_cookies":  map[string]any{"type": "boolean", "description": "clear existing Android Chrome cookies before navigating"},
-			"screenshot":     map[string]any{"type": "boolean", "description": "capture a PNG screenshot of the loaded page into data/evidence/screenshots/"},
-		}, "url"),
+			"url":           strParam("target http:// or https:// URL to open in real Android Chrome (omit when list_regions=true)"),
+			"list_regions":  map[string]any{"type": "boolean", "description": "if true, returns all available cloud phone countries/regions and idle device IDs without opening a URL"},
+			"region":        strParam("optional cloud device country/region to exit from (accepts ISO codes or full names: UK/United Kingdom, KR/South Korea, VN/Vietnam, HK/Hong Kong, EU, US, SG, JP)"),
+			"device_id":     strParam("optional exact VSPhone cloud device ID from list_regions"),
+			"wait_ms":       map[string]any{"type": "integer", "description": "milliseconds to wait after load for JS/WAF challenges to settle (default 5000, max 25000)"},
+			"eval_js":       strParam("optional JavaScript expression to evaluate inside the real Android Chrome page after load"),
+			"desktop_mode":  map[string]any{"type": "boolean", "description": "emulate 1366x860 desktop viewport inside real Android Chrome (useful for B2B dashboards)"},
+			"clear_cookies": map[string]any{"type": "boolean", "description": "clear existing Android Chrome cookies before navigating"},
+			"screenshot":    map[string]any{"type": "boolean", "description": "capture a PNG screenshot of the loaded page into data/evidence/screenshots/"},
+		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			var req AndroidStealthBrowseRequest
+			var req struct {
+				AndroidStealthBrowseRequest
+				ListRegions bool `json:"list_regions"`
+			}
 			if err := json.Unmarshal(in, &req); err != nil {
 				return actool.Errorf(fmt.Sprintf("invalid input: %v", err)), nil
+			}
+			if req.ListRegions {
+				base, token := s.mobileDeviceAgentConfig()
+				if base == "" {
+					return actool.Errorf("host device agent is not configured for VSPhone cloud devices"), nil
+				}
+				regs := fetchCloudFleetRegions(ctx, base, token)
+				b, _ := json.Marshal(map[string]any{"available_regions": regs})
+				return actool.Text(string(b)), nil
+			}
+			if strings.TrimSpace(req.URL) == "" {
+				return actool.Errorf("url is required unless list_regions=true"), nil
 			}
 			if rc := runctx.From(ctx); rc.TaskID > 0 {
 				req.TaskID = strconv.FormatInt(rc.TaskID, 10)
 			}
-			res, err := s.RunAndroidStealthBrowse(ctx, req)
+			res, err := s.RunAndroidStealthBrowse(ctx, req.AndroidStealthBrowseRequest)
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("android_stealth_browse failed: %v", err)), nil
 			}
@@ -718,6 +842,7 @@ func (s *Server) seedAndroidStealthBrowserTool() {
 		log.Printf("[mobile] seed %s failed: %v", androidStealthToolName, err)
 		return
 	}
+	_, _ = s.m.pg.Exec(`UPDATE tools SET description=$2, schema=$3, deferred=false WHERE key=$1 AND system=true`, tool.Name(), tool.Description(), schema)
 	const flag = "android_stealth_browse_v1"
 	if v, _, _ := s.m.pg.GetSetting(flag); v != "true" {
 		for _, k := range []string{"auto", "worker", "planner", "triager", "pentest", mobilePentestAgentKey} {
