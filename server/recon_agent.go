@@ -119,9 +119,13 @@ func (s *Server) toolRequestDeepRecon() actool.CoreTool {
 		})
 }
 
-// shouldAutoDispatchRecon determines whether a task is a wide-scope / wildcard /
-// multi-domain / company-linked program that benefits from an automatic parallel
-// recon_hunter hidden-gem lane (never fires on single-host labs or APK-only tasks).
+// shouldAutoDispatchRecon determines whether a task is genuinely a wildcard or
+// program-wide multi-domain engagement that warrants an automatic parallel
+// recon_hunter lane.
+//
+// Strictly FALSE for single-domain / non-wildcard targets (even when seed()
+// creates a root_domain row in task_scope for https://example.com) and for
+// company-linked tasks that declare only 1–2 non-wildcard hosts.
 func shouldAutoDispatchRecon(description, goal string, scopeRows []db.TaskScope, companyDomains []string) (rootDomains []string, ok bool) {
 	text := description + "\n" + goal
 	if strings.Contains(strings.ToLower(text), requestDeepReconToolName) {
@@ -138,36 +142,51 @@ func shouldAutoDispatchRecon(description, goal string, scopeRows []db.TaskScope,
 			rootDomains = append(rootDomains, d)
 		}
 	}
-	wildcardOrWide := false
-	for _, sc := range scopeRows {
-		if sc.Kind == "company" {
-			wildcardOrWide = true
-		}
-		if sc.Kind == "root_domain" && sc.Domain != "" {
-			wildcardOrWide = true
-			addRoot(sc.Domain)
-		}
-	}
+	hasWildcard := false
 	for _, cd := range companyDomains {
-		if strings.HasPrefix(strings.TrimSpace(cd), "*.") {
-			wildcardOrWide = true
+		trimmed := strings.TrimSpace(cd)
+		if strings.HasPrefix(trimmed, "*.") {
+			hasWildcard = true
 		}
-		addRoot(cd)
+		addRoot(trimmed)
 	}
 	targets := db.ParseTaskTargets(text)
 	for _, tg := range targets {
 		if tg.Wildcard {
-			wildcardOrWide = true
+			hasWildcard = true
 			addRoot(tg.Host)
 		}
 	}
-	if len(targets) >= 2 {
-		wildcardOrWide = true
-		for _, tg := range targets {
-			addRoot(tg.Host)
+	// Count distinct non-wildcard targets declared across text + company_scope.
+	distinctDeclared := map[string]bool{}
+	for _, cd := range companyDomains {
+		d := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cd), "*."))
+		if d != "" && strings.Contains(d, ".") {
+			distinctDeclared[d] = true
 		}
 	}
-	if !wildcardOrWide || len(rootDomains) == 0 {
+	for _, tg := range targets {
+		d := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(tg.Host), "*."))
+		if d != "" && strings.Contains(d, ".") {
+			distinctDeclared[d] = true
+		}
+	}
+	// Also respect explicit manual wildcard scope rows (value starting with "*."),
+	// but NEVER treat seed()-generated bare root_domain rows as wildcard scope!
+	for _, sc := range scopeRows {
+		if strings.HasPrefix(strings.TrimSpace(sc.Value), "*.") || strings.HasPrefix(strings.TrimSpace(sc.Domain), "*.") {
+			hasWildcard = true
+			addRoot(sc.Domain)
+			addRoot(sc.Value)
+		}
+	}
+	isProgramWide := len(distinctDeclared) >= 3
+	if isProgramWide {
+		for d := range distinctDeclared {
+			addRoot(d)
+		}
+	}
+	if (!hasWildcard && !isProgramWide) || len(rootDomains) == 0 {
 		return nil, false
 	}
 	if len(rootDomains) > 8 {
