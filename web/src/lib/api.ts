@@ -33,6 +33,8 @@ import type {
   ConvTokenSummary,
   CoverageAssetRefs,
   CoverageGraphData,
+  H1Gateway,
+  H1GatewayList,
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -326,6 +328,7 @@ export const api = {
     egressProxies?: string[];
     jumpHost?: string;
     jumpPassword?: string;
+    gatewayId?: string;
     seedFirstIntent?: boolean;
     planHeartbeatSeconds?: number;
     coverageEnabled?: boolean;
@@ -346,6 +349,7 @@ export const api = {
       egress_proxies: input.egressProxies ?? [],
       jump_host: input.jumpHost ?? "",
       jump_password: input.jumpPassword ?? "",
+      gateway_id: input.gatewayId ?? "",
       seed_first_intent: input.seedFirstIntent ?? false,
       plan_heartbeat_seconds: input.planHeartbeatSeconds ?? 0, // 0 = the backend normalizes to the default 600 (10min)
       coverage_enabled: input.coverageEnabled ?? true, // on by default; false = disable the asset coverage feature
@@ -1871,5 +1875,26 @@ export const api = {
     h264StreamUrl: (serial: string) => sseUrl(`/api/mobile/device/h264?serial=${encodeURIComponent(serial)}`),
     screenshotUrl: (serial: string, fmt: "jpeg" | "png" = "jpeg") =>
       sseUrl(`/api/mobile/device/screenshot?serial=${encodeURIComponent(serial)}&format=${fmt}&t=${Date.now()}`),
+  },
+  gateways: {
+    list: (refresh = false) => get<H1GatewayList>(`/gateways${refresh ? "?refresh=1" : ""}`),
+    upsert: (payload: {
+      id?: string;
+      name: string;
+      team_name: string;
+      program_handles?: string[];
+      match_domains?: string[];
+    }) => post<H1Gateway>("/gateways", payload),
+    setEmail: (email: string) => put<{ email: string; imap_ready: boolean }>("/gateways/email", { email }),
+    remove: (id: string) => del<{ deleted: string }>(`/gateways/${encodeURIComponent(id)}`),
+    connect: (id: string, email?: string) =>
+      post<{ ok: boolean; id: string; status: string; warp_trace: string }>(
+        `/gateways/${encodeURIComponent(id)}/connect`,
+        email ? { email } : {},
+      ),
+    submitToken: (id: string, tokenUrl: string) =>
+      post<{ ok: boolean; gateway: H1Gateway }>(`/gateways/${encodeURIComponent(id)}/token`, { token_url: tokenUrl }),
+    disconnect: (id: string) =>
+      post<{ ok: boolean; gateway: H1Gateway }>(`/gateways/${encodeURIComponent(id)}/disconnect`, {}),
   },
 };

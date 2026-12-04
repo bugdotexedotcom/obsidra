@@ -984,6 +984,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/notify/deliveries/{id}/retry", s.notifyRetryDelivery)
 	mux.HandleFunc("POST /api/settings/web-search/test", s.testWebSearch)
 	s.registerMobileCloudRoutes(mux)
+	s.registerH1GatewayRoutes(mux)
 	mux.HandleFunc("GET /api/report", s.getReport)
 	mux.HandleFunc("GET /api/tasks/{id}/review", s.taskReview)
 	mux.HandleFunc("GET /api/tasks/{id}/factory-metrics", s.taskFactoryMetrics)
@@ -1706,6 +1707,7 @@ type createTaskReq struct {
 	EgressProxies         []string `json:"egress_proxies,omitempty"`    // per-task egress proxy pool; omitted = instance-wide pool or direct
 	JumpHost              string   `json:"jump_host,omitempty"`         // mandatory egress: proxy URL or "ssh user@host"
 	JumpPassword          string   `json:"jump_password,omitempty"`     // SSH password; sealed at rest, never returned
+	GatewayID             string   `json:"gateway_id,omitempty"`        // optional HackerOne Gateway id ("auto" default, "none" to disable, or explicit slug like "ebay")
 	PlanHeartbeatSeconds  int      `json:"plan_heartbeat_seconds"`      // planner heartbeat interval (seconds); 0/omitted = default 600 (10min); floor = default = 600, lower values are raised to 600
 	SeedFirstIntent       *bool    `json:"seed_first_intent,omitempty"` // dispatch one seed intent immediately at creation (content = description + goal) so a worker can start without waiting for the first planner round; omitted/null = off by default, using the standard plan-then-execute flow. Only an explicit true enables it (saves the pre-start planner round in CTFs where one work item solves it).
 	AccountIdentity       string   `json:"account_identity,omitempty"`
@@ -1781,6 +1783,14 @@ func (s *Server) createTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	req.JumpHost = strings.TrimSpace(req.JumpHost)
+	if req.JumpHost == "" {
+		if gwProxy, _, gwErr := s.resolveAndEnsureGatewayForTask(r.Context(), req.GatewayID, req.Description, req.Goal); gwErr != nil {
+			writeErr(w, 502, gwErr.Error())
+			return
+		} else if gwProxy != "" {
+			req.JumpHost = gwProxy
+		}
+	}
 	if req.JumpHost != "" {
 		if err := validateJumpHost(req.JumpHost, req.JumpPassword); err != nil {
 			writeErr(w, 400, "invalid jump host: "+err.Error())

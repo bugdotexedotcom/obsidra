@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { H1GatewaysCard } from "@/components/h1-gateways-card";
 import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -642,6 +643,8 @@ export default function SystemSettingsPage() {
             </p>
           </CardContent>
         </Card>
+
+        <H1GatewaysCard />
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>

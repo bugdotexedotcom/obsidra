@@ -594,6 +594,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedProgramIntel()
 	s.seedBrowserTools()
 	s.seedMobileMCP() // mobile-next/mobile-mcp as the device-automation MCP server
+	s.seedDefaultH1Gateways()
 	// task-op + platform tools default-bind to the built-in Auto agent (it exists to
 	// operate the platform). SeedTool applies on first insert; rows already seeded in old DBs are bound by seedAutoDefaultBindings.
 	autoAgents, _ := json.Marshal([]string{"auto"})

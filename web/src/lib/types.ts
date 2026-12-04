@@ -2487,6 +2487,27 @@ export interface MailSettings {
   warning: string; // non-empty when the env/file layer could not be read (key names only)
 }
 
+export interface H1Gateway {
+  id: string;
+  name: string;
+  team_name: string;
+  program_handles?: string[];
+  match_domains?: string[];
+  container_name: string;
+  proxy_url: string;
+  status: "online" | "stopped" | "auth_needed" | "error";
+  warp_trace?: string;
+  last_error?: string;
+  last_checked_at?: number;
+}
+
+export interface H1GatewayList {
+  gateways: H1Gateway[];
+  email: string;
+  imap_ready: boolean;
+  image_ready: boolean;
+}
+
 /**
  * Any subset of the verification-mail settings. `imap_password` is write-only:
  * only send it to change the stored password, and never with a server value.
