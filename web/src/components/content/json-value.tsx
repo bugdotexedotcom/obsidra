@@ -93,13 +93,31 @@ function inlinePreview(value: unknown): string {
 
 function InlineCopyLeaf({ text }: { text: string }) {
   const [copied, setCopied] = React.useState(false);
+  const timerRef = React.useRef<number | null>(null);
+
+  React.useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+      }
+    };
+  }, []);
 
   const onCopy = (e: React.MouseEvent) => {
     e.stopPropagation();
-    void navigator.clipboard?.writeText(text).then(() => {
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1200);
-    });
+    void navigator.clipboard
+      ?.writeText(text)
+      .then(() => {
+        setCopied(true);
+        if (timerRef.current !== null) {
+          window.clearTimeout(timerRef.current);
+        }
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null;
+          setCopied(false);
+        }, 1200);
+      })
+      .catch(() => undefined);
   };
 
   return (

@@ -16,6 +16,20 @@ import (
 // nil, probe_gateway falls back to SurfaceFetch without extra headers.
 var SurfaceFetchHeaders func(ctx context.Context, rawURL string, headers map[string]string) (status int, contentType string, body []byte, respHeaders map[string][]string, err error)
 
+// fetchGatewayProbe executes one gateway probe using SurfaceFetchHeaders when wired,
+// falling back to SurfaceFetch (without custom headers) when SurfaceFetchHeaders is nil.
+func fetchGatewayProbe(ctx context.Context, rawURL string, headers map[string]string) (status int, body []byte, respHeaders map[string][]string, err error) {
+	if SurfaceFetchHeaders != nil {
+		status, _, body, respHeaders, err = SurfaceFetchHeaders(ctx, rawURL, headers)
+		return status, body, respHeaders, err
+	}
+	if SurfaceFetch != nil {
+		status, _, body, err = SurfaceFetch(ctx, rawURL)
+		return status, body, nil, err
+	}
+	return 0, nil, nil, fmt.Errorf("no egress fetcher is configured")
+}
+
 // probeGateway records the access state of bounded host/path probes so a gated surface
 // becomes evidence ("needs subscription", "policy forbids") instead of a bare 404.
 func (t *ToolSet) probeGateway() actool.CoreTool {
@@ -34,7 +48,7 @@ func (t *ToolSet) probeGateway() actool.CoreTool {
 		}, "host", "paths"),
 		ReadOnly: func(json.RawMessage) bool { return false },
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			if SurfaceFetch == nil || SurfaceFetchHeaders == nil {
+			if SurfaceFetchHeaders == nil && SurfaceFetch == nil {
 				return actool.Errorf("probe_gateway is not available: no egress fetcher is configured"), nil
 			}
 			if t.as == nil || t.taskID <= 0 {
@@ -81,7 +95,7 @@ func (t *ToolSet) probeGateway() actool.CoreTool {
 				if _, err := url.Parse(raw); err != nil {
 					continue
 				}
-				status, _, body, respHeaders, err := SurfaceFetchHeaders(ctx, raw, headers)
+				status, body, respHeaders, err := fetchGatewayProbe(ctx, raw, headers)
 				if err != nil {
 					out = append(out, result{URL: raw, State: "error"})
 					continue

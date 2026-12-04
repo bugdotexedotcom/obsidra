@@ -283,3 +283,76 @@ func TestMobileVSPhoneSyncRouteForwardsTokenWithoutLeaking(t *testing.T) {
 		t.Fatalf("sync response leaked token: %s", rec.Body.String())
 	}
 }
+
+func TestMobileCloudBootstrapRejectsInvalidSerial(t *testing.T) {
+	s := &Server{}
+	for _, bad := range []string{
+		"-flag",
+		"--help",
+		"127.0.0.1:5555;id",
+		"serial with space",
+		"$(whoami)",
+	} {
+		body, _ := json.Marshal(map[string]any{"serial": bad})
+		req := httptest.NewRequest(http.MethodPost, "/api/mobile/cloud/bootstrap", strings.NewReader(string(body)))
+		rec := httptest.NewRecorder()
+		s.mobileCloudBootstrap(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("serial %q returned HTTP %d (body=%s), want 400", bad, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestMobileCloudBootstrapReportsAccurateOK(t *testing.T) {
+	prevVerify := mobileBootstrapVerifySerial
+	prevRun := mobileBootstrapRun
+	t.Cleanup(func() {
+		mobileBootstrapVerifySerial = prevVerify
+		mobileBootstrapRun = prevRun
+	})
+
+	mobileBootstrapVerifySerial = func(_ context.Context, serial string) (string, error) {
+		return strings.TrimSpace(serial), nil
+	}
+
+	s := &Server{}
+
+	// Case 1: requested both CA & Frida, bootstrap fails (not rooted) -> ok must be false
+	mobileBootstrapRun = func(*Server, context.Context, string, string, bool, bool, int) *mobileBootstrapResult {
+		return &mobileBootstrapResult{
+			Rooted: false,
+			Notes:  []string{"device adbd is non-root"},
+		}
+	}
+	req := httptest.NewRequest(http.MethodPost, "/api/mobile/cloud/bootstrap", strings.NewReader(`{"serial":"localhost:5555"}`))
+	rec := httptest.NewRecorder()
+	s.mobileCloudBootstrap(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HTTP %d, want 200", rec.Code)
+	}
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if okVal, _ := out["ok"].(bool); okVal {
+		t.Fatalf("failed bootstrap returned ok=true: %s", rec.Body.String())
+	}
+
+	// Case 2: requested only CA, CA succeeds -> ok must be true
+	mobileBootstrapRun = func(*Server, context.Context, string, string, bool, bool, int) *mobileBootstrapResult {
+		return &mobileBootstrapResult{
+			Rooted:      true,
+			CAInstalled: true,
+		}
+	}
+	req2 := httptest.NewRequest(http.MethodPost, "/api/mobile/cloud/bootstrap", strings.NewReader(`{"serial":"localhost:5555","bootstrap_mitm":true,"bootstrap_frida":false}`))
+	rec2 := httptest.NewRecorder()
+	s.mobileCloudBootstrap(rec2, req2)
+	var out2 map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &out2); err != nil {
+		t.Fatal(err)
+	}
+	if okVal, _ := out2["ok"].(bool); !okVal {
+		t.Fatalf("successful CA-only bootstrap returned ok=false: %s", rec2.Body.String())
+	}
+}

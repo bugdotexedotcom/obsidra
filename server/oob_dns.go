@@ -141,6 +141,12 @@ type oobDNS struct {
 // same port so a single reference in the operator's NS record reaches either. An empty addr
 // is a no-op, so the DNS listener stays opt-in.
 func (s *Server) StartOOBDNS(addr string) error {
+	s.oobDNSMu.Lock()
+	defer s.oobDNSMu.Unlock()
+	return s.startOOBDNSLocked(addr)
+}
+
+func (s *Server) startOOBDNSLocked(addr string) error {
 	addr = strings.TrimSpace(addr)
 	if addr == "" {
 		return nil
@@ -162,10 +168,8 @@ func (s *Server) StartOOBDNS(addr string) error {
 	udpSrv := &dns.Server{PacketConn: udpConn, Handler: handler}
 	tcpSrv := &dns.Server{Listener: tcpLn, Handler: handler}
 	run := &oobDNS{udp: udpSrv, tcp: tcpSrv}
-	s.oobDNSMu.Lock()
 	s.oobDNS = run
 	s.oobDNSAddr = bound
-	s.oobDNSMu.Unlock()
 	go func() {
 		if err := udpSrv.ActivateAndServe(); err != nil && !errors.Is(err, net.ErrClosed) {
 			log.Printf("[oob] dns udp listener stopped: %v", err)
@@ -184,9 +188,13 @@ func (s *Server) StartOOBDNS(addr string) error {
 // StopOOBDNS shuts both listeners down. Safe to call when nothing is running.
 func (s *Server) StopOOBDNS() {
 	s.oobDNSMu.Lock()
+	defer s.oobDNSMu.Unlock()
+	s.stopOOBDNSLocked()
+}
+
+func (s *Server) stopOOBDNSLocked() {
 	run := s.oobDNS
 	s.oobDNS = nil
-	s.oobDNSMu.Unlock()
 	if run == nil {
 		return
 	}
@@ -314,12 +322,15 @@ func (s *Server) applyOOBDNSSetting(addr string) (oobDNSSettings, error) {
 	}
 	addr = strings.TrimSpace(addr)
 	prevSetting := s.oobDNSAddrSetting()
-	wasRunning, prevBound := s.OOBDNSStatus()
+
+	s.oobDNSMu.Lock()
+	wasRunning := s.oobDNS != nil
+	prevBound := s.oobDNSAddr
 	if wasRunning {
-		s.StopOOBDNS()
+		s.stopOOBDNSLocked()
 	}
 	if addr != "" {
-		if err := s.StartOOBDNS(addr); err != nil {
+		if err := s.startOOBDNSLocked(addr); err != nil {
 			// Put the old listener back rather than leaving the feature off because a typo
 			// in the new address failed to bind. Restore the address it was ACTUALLY bound
 			// to (it may have come from the boot flag, not the setting).
@@ -328,11 +339,14 @@ func (s *Server) applyOOBDNSSetting(addr string) (oobDNSSettings, error) {
 				restore = prevSetting
 			}
 			if wasRunning && restore != "" {
-				_ = s.StartOOBDNS(restore)
+				_ = s.startOOBDNSLocked(restore)
 			}
+			s.oobDNSMu.Unlock()
 			return oobDNSSettings{}, err
 		}
 	}
+	s.oobDNSMu.Unlock()
+
 	if err := pg.SetSetting(settingOOBDNSAddr, addr); err != nil {
 		return oobDNSSettings{}, err
 	}

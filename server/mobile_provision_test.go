@@ -7,7 +7,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"obsidra/netguard"
 )
 
 // TestEnsureMobileDevicePackage: the platform asks the host agent for a device for a package
@@ -60,6 +63,14 @@ func TestEnsureMobileDeviceDownloadsAPK(t *testing.T) {
 		_, _ = w.Write([]byte("PK-fake-apk"))
 	}))
 	defer apkSrv.Close()
+	prevCheck := mobileProvisionCheckURL
+	mobileProvisionCheckURL = func(raw string) error {
+		if strings.HasPrefix(raw, apkSrv.URL) {
+			return nil
+		}
+		return netguard.CheckURL(raw)
+	}
+	t.Cleanup(func() { mobileProvisionCheckURL = prevCheck })
 	var gotAPK string
 	agentSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req mobileDeviceRequest
@@ -101,5 +112,119 @@ func TestEnsureMobileDeviceUnconfigured(t *testing.T) {
 	dev, err := s.ensureMobileDevice(context.Background(), "com.example.pay", "9003")
 	if err != nil || dev != nil {
 		t.Fatalf("dev=%v err=%v", dev, err)
+	}
+}
+
+func TestDownloadProvisionalAPKBlocksSSRF(t *testing.T) {
+	s := &Server{m: &Manager{dir: t.TempDir()}}
+	for _, raw := range []string{
+		"http://127.0.0.1:8787/app.apk",
+		"http://169.254.169.254/latest/meta-data/app.apk",
+		"http://localhost/app.apk",
+	} {
+		if _, err := s.downloadProvisionalAPK(context.Background(), raw, "task-1"); err == nil {
+			t.Fatalf("downloadProvisionalAPK(%q) succeeded, want SSRF refusal", raw)
+		}
+	}
+}
+
+func TestDownloadProvisionalAPKBlocksRedirectSSRFAndTooManyRedirects(t *testing.T) {
+	// Redirect to internal metadata IP must be rejected before following.
+	var metaHit bool
+	metaSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		metaHit = true
+		_, _ = w.Write([]byte("secret"))
+	}))
+	defer metaSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/to-internal.apk" {
+			http.Redirect(w, r, metaSrv.URL+"/secret.apk", http.StatusFound)
+			return
+		}
+		// Infinite redirect loop to test max-5 cap
+		http.Redirect(w, r, "/loop.apk", http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	prevCheck := mobileProvisionCheckURL
+	t.Cleanup(func() { mobileProvisionCheckURL = prevCheck })
+	mobileProvisionCheckURL = func(raw string) error {
+		if strings.HasPrefix(raw, redirSrv.URL+"/") {
+			return nil
+		}
+		return netguard.CheckURL(raw)
+	}
+
+	s := &Server{m: &Manager{dir: t.TempDir()}}
+	if _, err := s.downloadProvisionalAPK(context.Background(), redirSrv.URL+"/to-internal.apk", "t1"); err == nil {
+		t.Fatal("redirect to internal address must be refused")
+	}
+	if metaHit {
+		t.Fatal("redirect target was contacted despite CheckRedirect guard")
+	}
+	if _, err := s.downloadProvisionalAPK(context.Background(), redirSrv.URL+"/loop.apk", "t2"); err == nil {
+		t.Fatal("redirect loop exceeding max 5 hops must be refused")
+	}
+}
+
+func TestEnsureMobileArtifactURLValidationUsesPathNotQuery(t *testing.T) {
+	if !isAllowedMobileArtifactURL("https://cdn.example.com/builds/app.apk?token=abc") {
+		t.Fatal("valid .apk URL with query string should be accepted")
+	}
+	if !isAllowedMobileArtifactURL("https://cdn.example.com/builds/app.xapk?v=2") {
+		t.Fatal("valid .xapk URL with query string should be accepted")
+	}
+	if !isAllowedMobileArtifactURL("https://cdn.example.com/builds/app.apks?v=2") {
+		t.Fatal("valid .apks URL with query string should be accepted")
+	}
+	if isAllowedMobileArtifactURL("https://cdn.example.com/evil?fake=app.apk") {
+		t.Fatal("query string ending in .apk must NOT bypass path suffix check")
+	}
+	if isAllowedMobileArtifactURL("ftp://cdn.example.com/app.apk") {
+		t.Fatal("non-http(s) URL must be rejected")
+	}
+}
+
+func TestConfineMobileArtifactPathBlocksTraversalAndSymlinkEscape(t *testing.T) {
+	dataDir := t.TempDir()
+	outsideDir := t.TempDir()
+	outsideAPK := filepath.Join(outsideDir, "outside.apk")
+	if err := os.WriteFile(outsideAPK, []byte("apk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	insideDir := filepath.Join(dataDir, "mobile")
+	if err := os.MkdirAll(insideDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	insideAPK := filepath.Join(insideDir, "inside.apk")
+	if err := os.WriteFile(insideAPK, []byte("apk"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(insideDir, "escape.apk")
+	if err := os.Symlink(outsideAPK, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid relative and absolute paths inside dataDir
+	abs, rel, err := confineMobileArtifactPath(dataDir, "mobile/inside.apk")
+	if err != nil || abs != insideAPK || rel != "mobile/inside.apk" {
+		t.Fatalf("valid relative path: abs=%q rel=%q err=%v", abs, rel, err)
+	}
+	abs2, rel2, err := confineMobileArtifactPath(dataDir, insideAPK)
+	if err != nil || abs2 != insideAPK || rel2 != "mobile/inside.apk" {
+		t.Fatalf("valid absolute path: abs=%q rel=%q err=%v", abs2, rel2, err)
+	}
+
+	// Traversal, outside absolute, and symlink escape must all be rejected
+	for _, bad := range []string{
+		"../../etc/evil.apk",
+		outsideAPK,
+		"mobile/escape.apk",
+		escapeLink,
+	} {
+		if _, _, err := confineMobileArtifactPath(dataDir, bad); err == nil {
+			t.Fatalf("path %q escaped dataDir without error", bad)
+		}
 	}
 }

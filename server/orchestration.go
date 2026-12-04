@@ -32,6 +32,19 @@ func jsonResult(v any) (actool.Result, error) {
 // and calling the corresponding tool), reusing exactly the same logic; control tools (spawn/pause) call Manager/Engine directly.
 // Like the traffic tools they are seeded into the tools table and bound per agent (visible only when bound to an orchestration agent).
 
+func defaultDeferredSystemToolNames() []string {
+	return []string{
+		reconRunToolName,
+		wideScopeTriageToolName,
+		jsPipelineToolName,
+		jsDeepAnalyzeToolName,
+		jsDepConfCheckToolName,
+		serviceIntelToolName,
+		programIntelToolName,
+		browserSessionToolName,
+	}
+}
+
 // hostTools is the runtime host-tool provider fed to ToolAugment: traffic tools
 // (gated by capture) + cross-task orchestration tools + user-defined custom tools.
 // The second return is the names of custom tools flagged `deferred` (schema
@@ -49,23 +62,24 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools = append(tools, s.serviceIntelTools()...)
 	tools = append(tools, s.programIntelTools()...)
 	tools = append(tools, s.browserTools()...)
+	deferred := map[string][]string{}
 	custom, err := s.customTools()
 	if err != nil {
 		log.Printf("[custom-tool] failed to load: %v", err)
-		return tools, nil
-	}
-	tools = append(tools, custom...)
-	// deferred custom tools → name -> its bound agent keys. ToolAugment turns a
-	// name into a deferred entry only for agents it's actually bound to (so we don't
-	// advertise a tool the per-agent binding will drop from the callable set).
-	deferred := map[string][]string{}
-	rows, _ := s.m.pg.ListCustomTools()
-	for _, t := range rows {
-		if t.Deferred && t.Enabled {
-			deferred[t.Key] = t.Agents
+	} else {
+		tools = append(tools, custom...)
+		// deferred custom tools → name -> its bound agent keys. ToolAugment turns a
+		// name into a deferred entry only for agents it's actually bound to (so we don't
+		// advertise a tool the per-agent binding will drop from the callable set).
+		if rows, rerr := s.m.pg.ListCustomTools(); rerr == nil {
+			for _, t := range rows {
+				if t.Deferred && t.Enabled {
+					deferred[t.Key] = t.Agents
+				}
+			}
 		}
 	}
-	for key, agents := range s.deferredSystemTools(reconRunToolName, wideScopeTriageToolName, jsPipelineToolName, serviceIntelToolName, programIntelToolName, browserSessionToolName) {
+	for key, agents := range s.deferredSystemTools(defaultDeferredSystemToolNames()...) {
 		deferred[key] = agents
 	}
 	return tools, deferred

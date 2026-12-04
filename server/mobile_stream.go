@@ -325,7 +325,7 @@ func transcodePNGToScaledJPEG(rawPNG []byte, maxWidth int, quality int) ([]byte,
 // attached as an active ADB device, preventing arbitrary argument injection.
 func verifyActiveADBSerial(ctx context.Context, serial string) (string, error) {
 	s := strings.TrimSpace(serial)
-	if !mobileSerialRe.MatchString(s) {
+	if strings.HasPrefix(s, "-") || !mobileSerialRe.MatchString(s) {
 		return "", fmt.Errorf("invalid device serial")
 	}
 	adbBin, err := exec.LookPath("adb")
@@ -522,53 +522,6 @@ type mobileInputRequest struct {
 	DurationMs int    `json:"duration_ms"`
 	Text       string `json:"text"`
 	Keycode    string `json:"keycode"`
-}
-
-func buildMobileInputArgs(serial string, req mobileInputRequest) ([]string, error) {
-	act := strings.ToLower(strings.TrimSpace(req.Action))
-	switch act {
-	case "tap":
-		if req.X < 0 || req.Y < 0 || req.X > 10000 || req.Y > 10000 {
-			return nil, fmt.Errorf("tap coordinates out of bounds")
-		}
-		return []string{"-s", serial, "shell", "input", "tap", strconv.Itoa(req.X), strconv.Itoa(req.Y)}, nil
-	case "swipe":
-		if req.X < 0 || req.Y < 0 || req.X2 < 0 || req.Y2 < 0 || req.X > 10000 || req.Y > 10000 || req.X2 > 10000 || req.Y2 > 10000 {
-			return nil, fmt.Errorf("swipe coordinates out of bounds")
-		}
-		dur := req.DurationMs
-		if dur <= 0 {
-			dur = 250
-		}
-		if dur > 3000 {
-			dur = 3000
-		}
-		return []string{"-s", serial, "shell", "input", "swipe", strconv.Itoa(req.X), strconv.Itoa(req.Y), strconv.Itoa(req.X2), strconv.Itoa(req.Y2), strconv.Itoa(dur)}, nil
-	case "key":
-		kc := strings.ToLower(strings.TrimSpace(req.Keycode))
-		if mapped, ok := allowedKeycodes[kc]; ok {
-			return []string{"-s", serial, "shell", "input", "keyevent", mapped}, nil
-		}
-		if n, err := strconv.Atoi(kc); err == nil && n >= 0 && n <= 350 {
-			return []string{"-s", serial, "shell", "input", "keyevent", strconv.Itoa(n)}, nil
-		}
-		return nil, fmt.Errorf("unsupported keycode %q", req.Keycode)
-	case "text":
-		txt := req.Text
-		if txt == "" || len(txt) > 256 {
-			return nil, fmt.Errorf("text must be 1..256 characters")
-		}
-		// Reject control chars and escape Android `input text` special characters cleanly.
-		for _, r := range txt {
-			if r < 32 || r > 126 {
-				return nil, fmt.Errorf("text must be printable ASCII")
-			}
-		}
-		escaped := escapeADBInputText(txt)
-		return []string{"-s", serial, "shell", "input", "text", escaped}, nil
-	default:
-		return nil, fmt.Errorf("unsupported action %q (use tap, swipe, text, or key)", req.Action)
-	}
 }
 
 func escapeADBInputText(s string) string {

@@ -131,3 +131,38 @@ func TestParseBareSSHJumpHost(t *testing.T) {
 		t.Fatal("bare ssh without a password must be rejected")
 	}
 }
+
+func TestParseJumpHostSSHURLMissingUserDoesNotPanic(t *testing.T) {
+	for _, raw := range []string{"ssh://bastion", "ssh://bastion:2222", "ssh://:pass@bastion"} {
+		_, err := parseJumpHost(raw, "secret")
+		if err == nil {
+			t.Fatalf("parseJumpHost(%q) succeeded, want error requiring username", raw)
+		}
+		if err.Error() != "ssh jump URL requires a username" {
+			t.Fatalf("parseJumpHost(%q) err = %q, want %q", raw, err.Error(), "ssh jump URL requires a username")
+		}
+	}
+}
+
+func TestStartTaskJumpBindsLoopbackOnly(t *testing.T) {
+	m := &Manager{dir: t.TempDir()}
+	if err := m.StartTaskJump(42, "http://127.0.0.1:9", ""); err != nil {
+		t.Fatalf("StartTaskJump: %v", err)
+	}
+	defer m.CloseJumps()
+
+	m.jumpMu.Lock()
+	j := m.jumps[42]
+	m.jumpMu.Unlock()
+	if j == nil || j.tr == nil {
+		t.Fatal("missing taskJump")
+	}
+	gotAddr := j.tr.ProxyAddr()
+	u, err := url.Parse(gotAddr)
+	if err != nil {
+		t.Fatalf("parse ProxyAddr %q: %v", gotAddr, err)
+	}
+	if u.Hostname() != "127.0.0.1" {
+		t.Fatalf("task jump proxy bound to %q (%q), want 127.0.0.1", u.Hostname(), gotAddr)
+	}
+}

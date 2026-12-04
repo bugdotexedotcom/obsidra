@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"regexp"
 	"sort"
@@ -20,9 +22,62 @@ import (
 	actool "obsidra-sdk/tool"
 	"obsidra/agent"
 	"obsidra/db"
+	"obsidra/netguard"
 )
 
-const wideScopeTriageToolName = "wide_scope_triage"
+const (
+	wideScopeTriageToolName      = "wide_scope_triage"
+	wideScopeHTTPXMaxOutputBytes = 8 << 20
+)
+
+var wideScopeCheckURL = func(ctx context.Context, rawURL string) error {
+	allowHost, allowNets := browserReachAllowance(ctx)
+	return netguard.CheckURLScoped(rawURL, allowHost, allowNets)
+}
+
+func (s *Server) wideScopeProxyForTask(taskID int64) (proxyURL, caPath string) {
+	if s == nil || s.m == nil {
+		return "", ""
+	}
+	if taskID > 0 {
+		if addr, ca, ok := s.m.TaskProxy(taskID); ok && strings.TrimSpace(addr) != "" {
+			return "http://" + strings.TrimSpace(addr), ca
+		}
+	}
+	if tr := s.m.Traffic(); tr != nil && strings.TrimSpace(tr.ProxyAddr()) != "" {
+		return strings.TrimSpace(tr.ProxyAddr()), tr.CACertPath()
+	}
+	if gp := strings.TrimSpace(s.m.GlobalProxy()); gp != "" {
+		return gp, ""
+	}
+	return "", ""
+}
+
+func buildWideScopeHTTPClient(proxyRaw, caCertPath string) *http.Client {
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}
+	if proxyRaw != "" {
+		if pu, err := url.Parse(proxyRaw); err == nil && pu.Host != "" {
+			tr.Proxy = http.ProxyURL(pu)
+			if caCertPath != "" {
+				if pem, rerr := os.ReadFile(caCertPath); rerr == nil {
+					pool, perr := x509.SystemCertPool()
+					if perr != nil {
+						pool = x509.NewCertPool()
+					}
+					if pool.AppendCertsFromPEM(pem) {
+						tr.TLSClientConfig.RootCAs = pool
+					}
+				}
+			}
+		}
+	}
+	return &http.Client{
+		Timeout:   6 * time.Second,
+		Transport: tr,
+	}
+}
 
 // WideScopeProbeResult holds one host's live HTTP fingerprint produced by
 // httpx or the native Go fallback prober.
@@ -195,18 +250,24 @@ func (s *Server) toolWideScopeTriage(opts WideScopeTriageOptions) actool.CoreToo
 			probeCtx, cancel := context.WithTimeout(ctx, time.Duration(args.TimeoutSeconds)*time.Second)
 			defer cancel()
 
+			proxyURL, caPath := s.wideScopeProxyForTask(taskID)
+
 			var results []WideScopeProbeResult
 			engine := "go-http"
 			if !opts.DisableHTTPX && opts.Client == nil && opts.Scheme == "" {
 				if httpxBin, err := exec.LookPath("httpx"); err == nil && httpxBin != "" {
-					if r, herr := runHTTPXBatch(probeCtx, httpxBin, authorized); herr == nil {
+					if r, herr := runHTTPXBatch(probeCtx, httpxBin, authorized, proxyURL); herr == nil {
 						results = r
 						engine = "httpx"
 					}
 				}
 			}
 			if engine == "go-http" {
-				results = runGoHTTPBatch(probeCtx, opts.Client, opts.Scheme, authorized)
+				goClient := opts.Client
+				if goClient == nil && proxyURL != "" {
+					goClient = buildWideScopeHTTPClient(proxyURL, caPath)
+				}
+				results = runGoHTTPBatch(probeCtx, goClient, opts.Scheme, authorized)
 			}
 
 			// Persist live HTTP services into PostgreSQL assets so subsequent
@@ -291,17 +352,22 @@ func extractTriageHostname(target string) string {
 	return strings.ToLower(target)
 }
 
-func runHTTPXBatch(ctx context.Context, httpxBin string, targets []string) ([]WideScopeProbeResult, error) {
-	cmd := exec.CommandContext(ctx, httpxBin,
+func runHTTPXBatch(ctx context.Context, httpxBin string, targets []string, proxyURL string) ([]WideScopeProbeResult, error) {
+	args := []string{
 		"-silent", "-json", "-no-color",
 		"-status-code", "-title", "-tech-detect", "-content-length",
 		"-follow-redirects", "-max-redirects", "3",
 		"-favicon", "-timeout", "6", "-retries", "0", "-threads", "20",
-	)
+	}
+	if strings.TrimSpace(proxyURL) != "" {
+		args = append(args, "-http-proxy", strings.TrimSpace(proxyURL))
+	}
+	cmd := exec.CommandContext(ctx, httpxBin, args...)
 	cmd.Stdin = strings.NewReader(strings.Join(targets, "\n") + "\n")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	stdout := &limitedBuffer{limit: wideScopeHTTPXMaxOutputBytes}
+	stderr := &limitedBuffer{limit: wideScopeHTTPXMaxOutputBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err := cmd.Run()
 	// httpx may return non-zero on partial timeout while still having valid JSONL lines on stdout.
 	if err != nil && stdout.Len() == 0 {
@@ -309,7 +375,7 @@ func runHTTPXBatch(ctx context.Context, httpxBin string, targets []string) ([]Wi
 	}
 
 	var out []WideScopeProbeResult
-	sc := bufio.NewScanner(&stdout)
+	sc := bufio.NewScanner(bytes.NewReader(stdout.Bytes()))
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
@@ -352,13 +418,29 @@ func runHTTPXBatch(ctx context.Context, httpxBin string, targets []string) ([]Wi
 var reHTMLTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
 func runGoHTTPBatch(ctx context.Context, client *http.Client, forceScheme string, targets []string) []WideScopeProbeResult {
+	var localClient http.Client
 	if client == nil {
-		client = &http.Client{
+		localClient = http.Client{
 			Timeout: 6 * time.Second,
 			Transport: &http.Transport{
 				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 			},
 		}
+	} else {
+		localClient = *client
+	}
+	prevRedirect := localClient.CheckRedirect
+	localClient.CheckRedirect = func(r *http.Request, via []*http.Request) error {
+		if len(via) >= 5 {
+			return fmt.Errorf("too many redirects")
+		}
+		if err := wideScopeCheckURL(r.Context(), r.URL.String()); err != nil {
+			return err
+		}
+		if prevRedirect != nil {
+			return prevRedirect(r, via)
+		}
+		return nil
 	}
 	sem := make(chan struct{}, 16)
 	var mu sync.Mutex
@@ -384,12 +466,15 @@ func runGoHTTPBatch(ctx context.Context, client *http.Client, forceScheme string
 				urlsToTry = append(urlsToTry, "https://"+target, "http://"+target)
 			}
 			for _, u := range urlsToTry {
+				if err := wideScopeCheckURL(ctx, u); err != nil {
+					continue
+				}
 				req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 				if err != nil {
 					continue
 				}
 				req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; ObsidraTriage/1.0)")
-				resp, err := client.Do(req)
+				resp, err := localClient.Do(req)
 				if err != nil {
 					continue
 				}

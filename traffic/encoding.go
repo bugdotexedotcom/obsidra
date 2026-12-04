@@ -83,3 +83,48 @@ func headerValueFromStoredHead(respHead, name string) string {
 	}
 	return ""
 }
+
+// decodeStoredBody loads a spilled body from blob storage when needed (empty
+// inline body, compressed spilled body, or truncated preview shorter than
+// limit) and decodes any single Content-Encoding layer via decodeBody.
+func (t *Traffic) decodeStoredBody(head string, body []byte, blob string, limit int) []byte {
+	if limit <= 0 {
+		limit = maxIndexBody
+	}
+	ce := headerValueFromStoredHead(head, "Content-Encoding")
+	compressed := ce != "" && !strings.EqualFold(ce, "identity")
+	if t != nil && blob != "" && (len(body) == 0 || compressed || len(body) < limit) {
+		if f, _, err := t.Blob(blob); err == nil {
+			readCap := int64(limit)
+			if compressed && readCap < maxIndexBody {
+				readCap = maxIndexBody
+			}
+			if raw, rerr := io.ReadAll(io.LimitReader(f, readCap)); rerr == nil && len(raw) > 0 {
+				body = raw
+			}
+			_ = f.Close()
+		}
+	}
+	return decodeBodyFromStoredHead(head, body, limit)
+}
+
+func decodeBodyFromStoredHead(head string, body []byte, limit int) []byte {
+	if len(body) == 0 {
+		return body
+	}
+	if limit <= 0 {
+		limit = maxIndexBody
+	}
+	ce := headerValueFromStoredHead(head, "Content-Encoding")
+	if ce != "" && !strings.EqualFold(ce, "identity") {
+		h := http.Header{}
+		h.Set("Content-Encoding", ce)
+		if dec, ok := decodeBody(h, body, limit); ok {
+			return dec
+		}
+	}
+	if len(body) > limit {
+		return body[:limit]
+	}
+	return body
+}

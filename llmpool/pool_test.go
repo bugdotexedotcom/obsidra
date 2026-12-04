@@ -368,3 +368,63 @@ func TestExpiredWindowIsClosed(t *testing.T) {
 		t.Fatal("expired window should read as closed")
 	}
 }
+
+// Non-failover errors in Complete (context cancel, deadline exceeded, HTTP 400)
+// must surface directly without resetting circuit-breaker history, matching Stream.
+func TestCompleteNonFailoverErrorPreservesHealthHistory(t *testing.T) {
+	cases := []struct {
+		name string
+		ctx  func() context.Context
+		err  error
+	}{
+		{
+			name: "context canceled",
+			ctx: func() context.Context {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx
+			},
+			err: context.Canceled,
+		},
+		{
+			name: "deadline exceeded",
+			ctx: func() context.Context {
+				ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+				defer cancel()
+				return ctx
+			},
+			err: context.DeadlineExceeded,
+		},
+		{
+			name: "http 400",
+			ctx:  context.Background,
+			err:  fmt.Errorf("openai: status 400: invalid request"),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reg := NewRegistry(nil, nil)
+			reg.Trip(1, "429", false)
+			reg.Trip(1, "429", false)
+			before := reg.Get(1).Fails
+			if before != 2 {
+				t.Fatalf("setup fails = %d, want 2", before)
+			}
+			a := &fakeProv{name: "a", errs: []error{tc.err}}
+			b := okProv("b", "backup")
+			p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
+
+			_, _, _, err := p.Complete(tc.ctx(), llm.CompletionRequest{})
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("Complete err = %v, want %v", err, tc.err)
+			}
+			if b.calls != 0 {
+				t.Fatalf("should not fail over on non-failover error, backup calls=%d", b.calls)
+			}
+			if got := reg.Get(1).Fails; got != before {
+				t.Fatalf("Fails = %d after non-failover error, want %d (must not call Pass)", got, before)
+			}
+		})
+	}
+}

@@ -121,6 +121,9 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if _, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`DELETE FROM finding_cases WHERE task_id=$1`, taskID); err != nil {
+		return err
+	}
 	for _, statement := range []struct {
 		query string
 		args  []any
@@ -331,10 +334,18 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 	} else {
 		warnings = append(warnings, warning...)
 	}
-	for _, table := range []string{"task_asset_links", "findings"} {
+	for _, table := range []string{"task_asset_links", "findings", "finding_receipts", "findings_events", "finding_cases", "finding_case_members"} {
 		if err := insertArchiveRows(tx, table, remappedTables[table]); err != nil {
 			return nil, fmt.Errorf("restore %s: %w", table, err)
 		}
+	}
+	if err := restoreFindingEscalations(tx, remappedTables["finding_escalations"]); err != nil {
+		return nil, fmt.Errorf("restore finding_escalations: %w", err)
+	}
+	if retestWarnings, err := restoreFindingRetests(tx, remappedTables["finding_retests"]); err != nil {
+		return nil, fmt.Errorf("restore finding_retests: %w", err)
+	} else {
+		warnings = append(warnings, retestWarnings...)
 	}
 	// Browser leases reference the restored graph rows and findings. Dangling
 	// links are nulled with warnings instead of resurrecting foreign ids.
@@ -442,6 +453,8 @@ func insertArchiveRows(tx *sql.Tx, table string, raw json.RawMessage) error {
 	allowed := map[string]bool{
 		"exploration_nodes": true, "exploration_edges": true, "exploration_anchors": true,
 		"task_constraints": true, "activity": true, "task_asset_links": true, "findings": true,
+		"finding_receipts": true, "findings_events": true, "finding_cases": true,
+		"finding_case_members": true, "finding_escalations": true, "finding_retests": true,
 		"recon_source_runs": true, "recon_observations": true, "js_analysis_records": true,
 		"llm_records": true, "llm_usage": true, "skill_usage": true, "tool_usage": true,
 		"side_question_sessions": true, "side_question_requests": true,
@@ -1141,6 +1154,80 @@ WHERE archive.id=$1 FOR UPDATE OF archive,task`, archiveID).Scan(&taskID, &expID
 		return err
 	}
 	return tx.Commit()
+}
+
+// restoreFindingEscalations restores archived finding_escalations rows, nulling
+// any dangling parent_finding reference whose target finding no longer exists.
+func restoreFindingEscalations(tx *sql.Tx, raw json.RawMessage) error {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil
+	}
+	rows, err := decodeArchiveRows(raw)
+	if err != nil {
+		return err
+	}
+	if len(rows) == 0 {
+		return nil
+	}
+	for _, row := range rows {
+		parentID, ok := jsonInt64(row["parent_finding"])
+		if !ok || parentID <= 0 {
+			continue
+		}
+		var exists bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM findings WHERE id=$1)`, parentID).Scan(&exists); err != nil {
+			return err
+		}
+		if !exists {
+			row["parent_finding"] = nil
+		}
+	}
+	encoded, err := json.Marshal(rows)
+	if err != nil {
+		return err
+	}
+	return insertArchiveRows(tx, "finding_escalations", encoded)
+}
+
+// restoreFindingRetests restores archived finding_retests rows, nulling any
+// conversation_id that no longer exists or is already bound to another retest.
+func restoreFindingRetests(tx *sql.Tx, raw json.RawMessage) ([]string, error) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return nil, nil
+	}
+	rows, err := decodeArchiveRows(raw)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	var warnings []string
+	usedConv := map[int64]bool{}
+	for _, row := range rows {
+		convID, ok := jsonInt64(row["conversation_id"])
+		if !ok || convID <= 0 {
+			continue
+		}
+		var canBind bool
+		if !usedConv[convID] {
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM conversations WHERE id=$1)
+AND NOT EXISTS(SELECT 1 FROM finding_retests WHERE conversation_id=$1)`, convID).Scan(&canBind); err != nil {
+				return nil, err
+			}
+		}
+		if !canBind {
+			row["conversation_id"] = nil
+			warnings = append(warnings, fmt.Sprintf("Retest conversation %d unavailable; restored without conversation link", convID))
+		} else {
+			usedConv[convID] = true
+		}
+	}
+	encoded, err := json.Marshal(rows)
+	if err != nil {
+		return nil, err
+	}
+	return warnings, insertArchiveRows(tx, "finding_retests", encoded)
 }
 
 // ArchivedAggregateStats returns compact summaries used by global dashboards so

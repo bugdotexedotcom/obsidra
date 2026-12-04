@@ -464,8 +464,6 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.obsidraTestAccount(),
 		// honeypot_check: is this quiet host a decoy before spending the round on it.
 		t.honeypotCheck(),
-		// analyze_image: read a screenshot this run captured, via the separate vision lane.
-		t.analyzeImage(),
 		// node_detail: once a worker has an intent_id/node id it can fetch that node's full detail (works with the lookback above).
 		t.nodeDetail(),
 		// map_surface: turn an in-scope SPA page into mined routes in the asset graph.
@@ -476,6 +474,10 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// record reusable primitives/tokens/gates and mid-chain handovers directly.
 		t.canonicalSurfaceMatrix(), t.proposeHypothesis(), t.recordCapability(), t.recordChainCheckpoint(),
 		t.knowledgeLookup(),
+	}
+	if t.visionAnalyze != nil {
+		// analyze_image: read a screenshot this run captured, via the separate vision lane.
+		tools = append(tools, t.analyzeImage())
 	}
 	if !t.coverageDisabled {
 		tools = append(tools, t.recordCoverage())
@@ -504,6 +506,11 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		t.addTaskScope(),
 		// list_untested_assets: look up untested assets in this task's scope on demand (type + paging) and decide whether to test more.
 		t.listUntestedAssets(),
+		// protected test accounts + verification mail for human-guided auth testing.
+		t.obsidraTestAccount(),
+	}
+	if t.visionAnalyze != nil {
+		tools = append(tools, t.analyzeImage())
 	}
 	out := append(append(tools, t.huntMemoryTools()...), t.oobTools()...)
 	return out

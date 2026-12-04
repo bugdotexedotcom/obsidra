@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/url"
 	"sort"
 	"strconv"
@@ -269,7 +270,11 @@ func PlanAuthMatrixCells(route CanonicalRoute, obj *ObservedObject, principals [
 
 	seenRel := map[string]bool{}
 	addCell := func(actorID *int64, rel string) {
-		key := fmt.Sprintf("%v|%s", actorID, rel)
+		actorKey := "nil"
+		if actorID != nil {
+			actorKey = strconv.FormatInt(*actorID, 10)
+		}
+		key := actorKey + "|" + rel
 		if seenRel[key] {
 			return
 		}
@@ -474,7 +479,12 @@ func (d *DB) IngestCanonicalEndpointWithAuth(ctx context.Context, taskID int64, 
 		method = "GET"
 	}
 	authScheme = normalizeCanonicalAuthScheme(authScheme)
-	srcJSON, _ := json.Marshal([]string{source})
+	source = strings.TrimSpace(source)
+	srcList := []string{}
+	if source != "" {
+		srcList = []string{source}
+	}
+	srcJSON, _ := json.Marshal(srcList)
 	var routeID int64
 	err := d.QueryRowContext(ctx, `
 INSERT INTO canonical_routes(task_id, asset_id, authority, method, path_template, auth_scheme, provenance_sources)
@@ -489,6 +499,11 @@ SET asset_id = COALESCE(EXCLUDED.asset_id, canonical_routes.asset_id),
         WHEN EXCLUDED.auth_scheme = 'none' THEN canonical_routes.auth_scheme
         ELSE 'multi'
     END,
+    provenance_sources = CASE
+        WHEN jsonb_array_length(EXCLUDED.provenance_sources) = 0 THEN canonical_routes.provenance_sources
+        WHEN canonical_routes.provenance_sources @> EXCLUDED.provenance_sources THEN canonical_routes.provenance_sources
+        ELSE canonical_routes.provenance_sources || EXCLUDED.provenance_sources
+    END,
     seen_count = canonical_routes.seen_count + 1,
     last_seen_at = now()
 RETURNING id`, taskID, assetID, authority, method, pathTpl, authScheme, string(srcJSON)).Scan(&routeID)
@@ -496,14 +511,17 @@ RETURNING id`, taskID, assetID, authority, method, pathTpl, authScheme, string(s
 		return 0, err
 	}
 	for _, in := range inputs {
-		_, _ = d.ExecContext(ctx, `
+		if _, ierr := d.ExecContext(ctx, `
 INSERT INTO canonical_inputs(task_id, route_id, location, param_name, inferred_type, is_object_id, is_state_token)
 VALUES ($1, $2, $3, $4, $5, $6, $7)
 ON CONFLICT (route_id, location, param_name) DO UPDATE
 SET is_object_id = canonical_inputs.is_object_id OR EXCLUDED.is_object_id,
     is_state_token = canonical_inputs.is_state_token OR EXCLUDED.is_state_token,
     last_seen_at = now()`,
-			taskID, routeID, in.Location, in.ParamName, in.InferredType, in.IsObjectID, in.IsStateToken)
+			taskID, routeID, in.Location, in.ParamName, in.InferredType, in.IsObjectID, in.IsStateToken); ierr != nil {
+			log.Printf("[db] canonical_inputs upsert failed (task=%d route=%d loc=%s param=%s): %v",
+				taskID, routeID, in.Location, in.ParamName, ierr)
+		}
 	}
 	return routeID, nil
 }

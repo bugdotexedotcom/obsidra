@@ -5,15 +5,19 @@ import * as React from "react";
 import {
   CpuIcon,
   FlaskConicalIcon,
+  GlobeIcon,
   KeyboardIcon,
   KeyRoundIcon,
+  RadarIcon,
   RadioTowerIcon,
   SearchIcon,
   ShieldAlertIcon,
+  ShieldCheckIcon,
 } from "lucide-react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
@@ -22,11 +26,118 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Switch } from "@/components/ui/switch";
 import { api } from "@/lib/api";
 import { CHAT_SEND_MODE_OPTIONS, type ChatSendMode, setChatSendMode, useChatSendMode } from "@/lib/chat-send-mode";
-import type { OOBSettings, Settings } from "@/lib/types";
+import type { OOBSettings, Settings, SettingsPatch } from "@/lib/types";
+
+type ReconKeyReadField =
+  | "shodan_keys_set"
+  | "virustotal_keys_set"
+  | "securitytrails_key_set"
+  | "urlscan_key_set"
+  | "leakix_key_set"
+  | "netlas_key_set"
+  | "fofa_key_set";
+
+type ReconKeyWriteField =
+  | "shodan_api_keys"
+  | "virustotal_api_keys"
+  | "securitytrails_api_key"
+  | "urlscan_api_key"
+  | "leakix_api_key"
+  | "netlas_api_key"
+  | "fofa_api_key";
+
+const RECON_KEY_PROVIDERS: ReadonlyArray<{
+  id: string;
+  label: string;
+  readKey: ReconKeyReadField;
+  writeKey: ReconKeyWriteField;
+  placeholder: string;
+  hint?: string;
+}> = [
+  {
+    id: "shodan",
+    label: "Shodan",
+    readKey: "shodan_keys_set",
+    writeKey: "shodan_api_keys",
+    placeholder: "Key or comma-separated keys",
+    hint: "Supports comma-separated keys for automatic rotation.",
+  },
+  {
+    id: "virustotal",
+    label: "VirusTotal",
+    readKey: "virustotal_keys_set",
+    writeKey: "virustotal_api_keys",
+    placeholder: "Key or comma-separated keys",
+    hint: "Supports comma-separated keys for automatic rotation.",
+  },
+  {
+    id: "securitytrails",
+    label: "SecurityTrails",
+    readKey: "securitytrails_key_set",
+    writeKey: "securitytrails_api_key",
+    placeholder: "Enter SecurityTrails API key",
+  },
+  {
+    id: "urlscan",
+    label: "URLScan",
+    readKey: "urlscan_key_set",
+    writeKey: "urlscan_api_key",
+    placeholder: "Enter URLScan API key",
+  },
+  {
+    id: "leakix",
+    label: "LeakIX",
+    readKey: "leakix_key_set",
+    writeKey: "leakix_api_key",
+    placeholder: "Enter LeakIX API key",
+  },
+  {
+    id: "netlas",
+    label: "Netlas",
+    readKey: "netlas_key_set",
+    writeKey: "netlas_api_key",
+    placeholder: "Enter Netlas API key",
+  },
+  {
+    id: "fofa",
+    label: "FOFA",
+    readKey: "fofa_key_set",
+    writeKey: "fofa_api_key",
+    placeholder: "email:key",
+    hint: "Format: email:key",
+  },
+];
 
 export default function SystemSettingsPage() {
   const [trafficCapture, setTrafficCapture] = React.useState(false);
   const [accountAutoApprove, setAccountAutoApprove] = React.useState(false);
+  const [browserAutoApprove, setBrowserAutoApprove] = React.useState(false);
+  const [browserFlowHosts, setBrowserFlowHosts] = React.useState("");
+  const [browserCollaboratorHost, setBrowserCollaboratorHost] = React.useState("");
+  const [savingBrowserPolicy, setSavingBrowserPolicy] = React.useState(false);
+  const [egressScopeMode, setEgressScopeMode] = React.useState("warn");
+  const [savingEgressScopeMode, setSavingEgressScopeMode] = React.useState(false);
+  const [hackeroneUsername, setHackeroneUsername] = React.useState("");
+  const [savingHackeroneUsername, setSavingHackeroneUsername] = React.useState(false);
+  const [reconKeySet, setReconKeySet] = React.useState<Record<ReconKeyReadField, boolean>>({
+    shodan_keys_set: false,
+    virustotal_keys_set: false,
+    securitytrails_key_set: false,
+    urlscan_key_set: false,
+    leakix_key_set: false,
+    netlas_key_set: false,
+    fofa_key_set: false,
+  });
+  const [reconKeyInputs, setReconKeyInputs] = React.useState<Record<ReconKeyWriteField, string>>({
+    shodan_api_keys: "",
+    virustotal_api_keys: "",
+    securitytrails_api_key: "",
+    urlscan_api_key: "",
+    leakix_api_key: "",
+    netlas_api_key: "",
+    fofa_api_key: "",
+  });
+  const [savingReconKey, setSavingReconKey] = React.useState<string | null>(null);
   const [agentTrafficBinding, setAgentTrafficBinding] = React.useState(false);
   const [webSearch, setWebSearch] = React.useState(false);
   const [backend, setBackend] = React.useState("ddgs");
@@ -81,6 +192,20 @@ export default function SystemSettingsPage() {
     setInjectWorker(s.constraints_inject_worker !== false);
     setNoaCompaction(!!s.noa_compaction);
     setAccountAutoApprove(!!s.account_auto_approve);
+    setBrowserAutoApprove(!!s.browser_auto_approve);
+    setBrowserFlowHosts(s.browser_flow_hosts ?? "");
+    setBrowserCollaboratorHost(s.browser_collaborator_host ?? "");
+    setEgressScopeMode(s.egress_scope_mode || "warn");
+    setHackeroneUsername(s.hackerone_username ?? "");
+    setReconKeySet({
+      shodan_keys_set: !!s.shodan_keys_set,
+      virustotal_keys_set: !!s.virustotal_keys_set,
+      securitytrails_key_set: !!s.securitytrails_key_set,
+      urlscan_key_set: !!s.urlscan_key_set,
+      leakix_key_set: !!s.leakix_key_set,
+      netlas_key_set: !!s.netlas_key_set,
+      fofa_key_set: !!s.fofa_key_set,
+    });
   }, []);
 
   const saveWorkers = () => {
@@ -115,8 +240,11 @@ export default function SystemSettingsPage() {
     setSaving(true);
     api
       .detectPython()
-      .then((r) => setPyInterp(r.python_interpreter))
-      .catch(() => undefined)
+      .then((r) => {
+        setPyInterp(r.python_interpreter);
+        toast.success(`Detected Python interpreter: ${r.python_interpreter}`);
+      })
+      .catch((e) => toast.error(`Detect failed: ${(e as Error).message}`))
       .finally(() => setSaving(false));
   };
 
@@ -164,7 +292,7 @@ export default function SystemSettingsPage() {
         apply(s);
         toast.success(
           v
-            ? "Test-account provisioning runs without asking (delete and credential reveal still ask)"
+            ? "Test-account provisioning, verification, and credential reveal run without asking (only deleting an account still asks)"
             : "Every test-account action asks again",
         );
       })
@@ -172,6 +300,86 @@ export default function SystemSettingsPage() {
         setAccountAutoApprove(!v);
         toast.error(`Save failed: ${(e as Error).message}`);
       });
+  };
+
+  const toggleBrowserAutoApprove = (v: boolean) => {
+    setBrowserAutoApprove(v); // optimistic
+    api
+      .setSettings({ browser_auto_approve: v })
+      .then((s) => {
+        apply(s);
+        toast.success(
+          v ? "Sensitive Playwright browser actions auto-approved on active task leases" : "Sensitive browser actions ask for approval again",
+        );
+      })
+      .catch((e) => {
+        setBrowserAutoApprove(!v);
+        toast.error(`Save failed: ${(e as Error).message}`);
+      });
+  };
+
+  const saveBrowserPolicy = () => {
+    setSavingBrowserPolicy(true);
+    api
+      .setSettings({
+        browser_flow_hosts: browserFlowHosts.trim(),
+        browser_collaborator_host: browserCollaboratorHost.trim(),
+      })
+      .then((s) => {
+        apply(s);
+        toast.success("Browser flow policy saved");
+      })
+      .catch((e) => toast.error(`Save failed: ${(e as Error).message}`))
+      .finally(() => setSavingBrowserPolicy(false));
+  };
+
+  const saveEgressScopeMode = (mode: string) => {
+    const prev = egressScopeMode;
+    setEgressScopeMode(mode); // optimistic
+    setSavingEgressScopeMode(true);
+    api
+      .setSettings({ egress_scope_mode: mode })
+      .then((s) => {
+        apply(s);
+        toast.success(
+          mode === "block"
+            ? "Egress scope mode set to block (out-of-scope requests refused)"
+            : "Egress scope mode set to warn (out-of-scope requests logged and allowed)",
+        );
+      })
+      .catch((e) => {
+        setEgressScopeMode(prev);
+        toast.error(`Save failed: ${(e as Error).message}`);
+      })
+      .finally(() => setSavingEgressScopeMode(false));
+  };
+
+  const saveHackeroneUsername = () => {
+    setSavingHackeroneUsername(true);
+    const trimmed = hackeroneUsername.trim();
+    api
+      .setSettings({ hackerone_username: trimmed })
+      .then((s) => {
+        apply(s);
+        toast.success(trimmed ? "HackerOne username saved" : "HackerOne username cleared");
+      })
+      .catch((e) => toast.error(`Save failed: ${(e as Error).message}`))
+      .finally(() => setSavingHackeroneUsername(false));
+  };
+
+  const saveReconKey = (providerLabel: string, writeKey: ReconKeyWriteField, value: string) => {
+    const trimmed = value.trim();
+    setSavingReconKey(writeKey);
+    const patch: SettingsPatch = { [writeKey]: trimmed };
+    api
+      .setSettings(patch)
+      .then((s) => {
+        apply(s);
+        setReconKeyInputs((prev) => ({ ...prev, [writeKey]: "" }));
+        toast.success(trimmed ? `${providerLabel} API key saved` : `${providerLabel} API key cleared`);
+      })
+      .catch((e) => toast.error(`Save failed: ${(e as Error).message}`))
+      .finally(() => setSavingReconKey(null));
   };
 
   const toggleInjectPlanner = (v: boolean) => {
@@ -566,17 +774,19 @@ export default function SystemSettingsPage() {
             </CardTitle>
             <CardDescription id="account-auto-approve-description">
               <b>obsidra_test_account</b> creates logins on the target and keeps their verification mail. Registering,
-              importing, verifying and checking mail normally wait for your approval on every call; with this on, an
-              unattended task may do those inside the task's declared scope without stopping (off-scope hosts are still
-              refused).
+              importing, verifying, checking mail, and revealing credentials (<code>get</code> with{" "}
+              <code>reveal=true</code>) normally wait for your approval on every call; with this on, an unattended task
+              may run those inside the task&apos;s declared scope without stopping (off-scope hosts are still refused).
               <br />
-              <b>Deleting an account and revealing its credentials always ask.</b> The switch is read on every call, so
-              it applies immediately, and every auto-allowed action is written to the approval history.
+              <b>Only deleting an account still prompts for approval.</b> The switch is read on every call, so it
+              applies immediately, and every auto-allowed action is written to the approval history.
             </CardDescription>
           </CardHeader>
           <CardContent className="flex items-center justify-between gap-4">
             <Label htmlFor="account-auto-approve" className="text-sm font-normal text-muted-foreground">
-              {accountAutoApprove ? "On · provisioning runs without asking" : "Off · every account action asks"}
+              {accountAutoApprove
+                ? "On · provisioning, verification & credential reveal run without asking"
+                : "Off · every account action asks"}
             </Label>
             <Switch
               id="account-auto-approve"
@@ -585,6 +795,207 @@ export default function SystemSettingsPage() {
               disabled={!loaded}
               onCheckedChange={toggleAccountAutoApprove}
             />
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <GlobeIcon className="size-4" />
+              Browser policy
+            </CardTitle>
+            <CardDescription id="browser-policy-description">
+              Controls unattended Playwright browser actions and global redirect allowlists. When{" "}
+              <b>auto-approve</b> is on, sensitive browser actions (form fill, script evaluation, typing) run without
+              stopping for manual approval on held task leases.
+              <br />
+              <b>Flow hosts</b> (comma-separated bare hostnames, e.g. SSO providers) and the{" "}
+              <b>collaborator host</b> allow redirects to be followed and observed without promoting those hosts into
+              task scope.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="browser-auto-approve" className="text-sm font-normal text-muted-foreground">
+                {browserAutoApprove
+                  ? "On · sensitive browser actions run without asking"
+                  : "Off · sensitive browser actions ask for approval"}
+              </Label>
+              <Switch
+                id="browser-auto-approve"
+                aria-describedby="browser-policy-description"
+                checked={browserAutoApprove}
+                disabled={!loaded}
+                onCheckedChange={toggleBrowserAutoApprove}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="browser-flow-hosts" className="text-xs">
+                Browser flow hosts <span className="text-muted-foreground">(comma-separated bare hostnames)</span>
+              </Label>
+              <Input
+                id="browser-flow-hosts"
+                autoComplete="off"
+                placeholder="accounts.google.com, login.microsoftonline.com"
+                value={browserFlowHosts}
+                disabled={!loaded || savingBrowserPolicy}
+                onChange={(e) => setBrowserFlowHosts(e.target.value)}
+              />
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="browser-collaborator-host" className="text-xs">
+                Browser collaborator host <span className="text-muted-foreground">(single bare hostname)</span>
+              </Label>
+              <Input
+                id="browser-collaborator-host"
+                autoComplete="off"
+                placeholder="collab.example.com"
+                value={browserCollaboratorHost}
+                disabled={!loaded || savingBrowserPolicy}
+                onChange={(e) => setBrowserCollaboratorHost(e.target.value)}
+              />
+            </div>
+
+            <div className="flex justify-end">
+              <Button size="sm" onClick={saveBrowserPolicy} disabled={!loaded || savingBrowserPolicy}>
+                {savingBrowserPolicy ? "Saving..." : "Save"}
+              </Button>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <ShieldCheckIcon className="size-4" />
+              Program &amp; egress policy
+            </CardTitle>
+            <CardDescription>
+              Controls how out-of-scope egress requests are handled and sets the default <b>HackerOne username</b>{" "}
+              appended to program User-Agent headers when required by a bounty policy.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-4">
+            <div className="flex items-center justify-between gap-4">
+              <Label htmlFor="egress-scope-mode" className="text-sm font-normal text-muted-foreground">
+                Egress scope mode
+              </Label>
+              <Select
+                value={egressScopeMode}
+                disabled={!loaded || savingEgressScopeMode}
+                onValueChange={saveEgressScopeMode}
+              >
+                <SelectTrigger id="egress-scope-mode" className="w-56 shrink-0">
+                  <SelectValue placeholder="Select mode" />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="warn">Warn (log &amp; allow · default)</SelectItem>
+                  <SelectItem value="block">Block (refuse out-of-scope)</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="space-y-1.5">
+              <Label htmlFor="hackerone-username" className="text-xs">
+                HackerOne username <span className="text-muted-foreground">(optional)</span>
+              </Label>
+              <div className="flex items-center gap-2">
+                <Input
+                  id="hackerone-username"
+                  autoComplete="off"
+                  placeholder="your_h1_handle"
+                  value={hackeroneUsername}
+                  disabled={!loaded || savingHackeroneUsername}
+                  onChange={(e) => setHackeroneUsername(e.target.value)}
+                />
+                <Button
+                  type="button"
+                  onClick={saveHackeroneUsername}
+                  disabled={!loaded || savingHackeroneUsername}
+                >
+                  Save
+                </Button>
+              </div>
+              <p className="text-muted-foreground text-xs">
+                Used when a bounty program&apos;s policy mandates a custom <code>User-Agent</code> researcher suffix.
+              </p>
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card className="mb-4 break-inside-avoid md:mb-6">
+          <CardHeader>
+            <CardTitle className="flex items-center gap-2 text-base">
+              <RadarIcon className="size-4" />
+              Recon &amp; service intel API keys
+            </CardTitle>
+            <CardDescription>
+              External passive intelligence keys consumed by the <code>service_intel</code> host tool. Keys are{" "}
+              <b>write-only</b> and never returned to the browser; leaving an input empty preserves the stored value,
+              and Clear removes it.
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="flex flex-col gap-3.5">
+            {RECON_KEY_PROVIDERS.map((provider) => {
+              const isConfigured = reconKeySet[provider.readKey];
+              const inputVal = reconKeyInputs[provider.writeKey];
+              const isSaving = savingReconKey === provider.writeKey;
+              return (
+                <div key={provider.id} className="flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <Label htmlFor={`recon-key-${provider.id}`} className="text-xs font-medium">
+                      {provider.label}
+                    </Label>
+                    {isConfigured && (
+                      <Badge
+                        variant="outline"
+                        className="border-emerald-500/30 bg-emerald-500/10 text-[10px] text-emerald-600 dark:text-emerald-400"
+                      >
+                        Configured
+                      </Badge>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Input
+                      id={`recon-key-${provider.id}`}
+                      type="password"
+                      autoComplete="off"
+                      placeholder={isConfigured ? "Configured (leave empty to keep)" : provider.placeholder}
+                      value={inputVal}
+                      disabled={!loaded || isSaving}
+                      onChange={(e) =>
+                        setReconKeyInputs((prev) => ({
+                          ...prev,
+                          [provider.writeKey]: e.target.value,
+                        }))
+                      }
+                    />
+                    <Button
+                      type="button"
+                      size="sm"
+                      onClick={() => saveReconKey(provider.label, provider.writeKey, inputVal)}
+                      disabled={!loaded || isSaving || inputVal.trim() === ""}
+                    >
+                      Save
+                    </Button>
+                    {isConfigured && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={() => saveReconKey(provider.label, provider.writeKey, "")}
+                        disabled={!loaded || isSaving}
+                      >
+                        Clear
+                      </Button>
+                    )}
+                  </div>
+                  {provider.hint && <p className="text-muted-foreground text-[11px]">{provider.hint}</p>}
+                </div>
+              );
+            })}
           </CardContent>
         </Card>
 

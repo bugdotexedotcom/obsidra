@@ -3764,7 +3764,56 @@ func (s *Server) settingsPayload() map[string]any {
 		// Reported so an operator can see what a redirect will be allowed to reach.
 		"browser_flow_hosts":        browserFlowHostsSetting(s.m.pg),
 		"browser_collaborator_host": browserCollaboratorHostSetting(s.m.pg),
+		"egress_scope_mode":         egressScopeModeSettingValue(s.m.pg),
+		"hackerone_username":        hackeroneUsernameSettingValue(s.m.pg),
 	}
+}
+
+const settingHackerOneUsername = "hackerone_username"
+
+func egressScopeModeSettingValue(pg *db.DB) string {
+	if pg != nil {
+		if raw, ok, err := pg.GetSetting(egressScopeModeSetting); err == nil && ok {
+			if mode, err := normalizeEgressScopeMode(raw); err == nil {
+				return mode
+			}
+		}
+	}
+	return "warn"
+}
+
+func normalizeEgressScopeMode(raw string) (string, error) {
+	mode := strings.ToLower(strings.TrimSpace(raw))
+	if mode == "" {
+		return "warn", nil
+	}
+	if mode != "warn" && mode != "block" {
+		return "", fmt.Errorf("egress_scope_mode must be warn or block")
+	}
+	return mode, nil
+}
+
+func hackeroneUsernameSettingValue(pg *db.DB) string {
+	if pg == nil {
+		return ""
+	}
+	raw, ok, err := pg.GetSetting(settingHackerOneUsername)
+	if err != nil || !ok {
+		return ""
+	}
+	return sanitizeHackeroneUsername(raw)
+}
+
+func normalizeHackerOneUsernameSetting(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	sanitized := sanitizeHackeroneUsername(trimmed)
+	if sanitized == "" {
+		return "", fmt.Errorf("hackerone_username must contain only letters, digits, '-' or '_'")
+	}
+	return sanitized, nil
 }
 
 // reconKeySet reports whether a service_intel provider key is configured, without
@@ -3880,10 +3929,34 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		// stored value alone, "" clears it.
 		BrowserFlowHosts        *string `json:"browser_flow_hosts"`
 		BrowserCollaboratorHost *string `json:"browser_collaborator_host"`
+		EgressScopeMode         *string `json:"egress_scope_mode"`
+		HackerOneUsername       *string `json:"hackerone_username"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	if req.EgressScopeMode != nil {
+		mode, err := normalizeEgressScopeMode(*req.EgressScopeMode)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if err := s.m.pg.SetSetting(egressScopeModeSetting, mode); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.HackerOneUsername != nil {
+		user, err := normalizeHackerOneUsernameSetting(*req.HackerOneUsername)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+		if err := s.m.pg.SetSetting(settingHackerOneUsername, user); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
 	}
 	// Global browser flow lists: the owner ruling makes these set-once deployment
 	// settings, so they are writable here and never derived from task scope. An
@@ -4567,8 +4640,8 @@ func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,DELETE,OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Authorization")
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(204)
 			return

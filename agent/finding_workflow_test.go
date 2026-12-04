@@ -70,3 +70,18 @@ func TestFindingWorkflowSharedAssemblyAndSwitch(t *testing.T) {
 		t.Fatal("reintroduced disabled tool or its guidance")
 	}
 }
+
+func TestFindingWorkflowPreservesSrcAcceptanceStandardWithTrafficHandoff(t *testing.T) {
+	oldPolicy := FindingTrafficBindingEnabled
+	t.Cleanup(func() { FindingTrafficBindingEnabled = oldPolicy })
+	FindingTrafficBindingEnabled = func() bool { return true }
+
+	ts := NewToolSet(nil, "worker")
+	_, guidance := findingWorkflowTools("worker", []actool.CoreTool{ts.addFinding(), ts.addHint()})
+	if !strings.Contains(guidance, srcAcceptanceStandard) {
+		t.Fatalf("guidance missing srcAcceptanceStandard:\n%s", guidance)
+	}
+	if !strings.Contains(guidance, "**Traffic evidence handoff (optional)**") {
+		t.Fatalf("guidance missing traffic evidence handoff:\n%s", guidance)
+	}
+}

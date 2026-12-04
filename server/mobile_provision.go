@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,8 +16,11 @@ import (
 	"strings"
 	"time"
 
+	"obsidra/netguard"
 	"obsidra/requestpolicy"
 )
+
+var mobileProvisionCheckURL = netguard.CheckURL
 
 const (
 	settingMobileDeviceAgentURL    = "mobile_device_agent_url"
@@ -136,9 +140,11 @@ func (s *Server) ensureMobileDeviceWithCapability(ctx context.Context, appRef, t
 	lower := strings.ToLower(ref)
 	switch {
 	case strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://"):
-		cleanURL := strings.TrimSuffix(lower, "/")
-		if !strings.HasSuffix(cleanURL, ".apk") && !strings.HasSuffix(cleanURL, ".xapk") && !strings.HasSuffix(cleanURL, ".apks") {
+		if !isAllowedMobileArtifactURL(ref) {
 			return nil, fmt.Errorf("only .apk/.xapk/.apks URLs can be provisioned automatically, got %q", ref)
+		}
+		if err := mobileProvisionCheckURL(ref); err != nil {
+			return nil, fmt.Errorf("refusing mobile artifact URL %q: %w", ref, err)
 		}
 		rel, err := s.downloadProvisionalAPK(ctx, ref, taskID)
 		if err != nil {
@@ -149,12 +155,16 @@ func (s *Server) ensureMobileDeviceWithCapability(ctx context.Context, appRef, t
 			localArtifact = filepath.Join(s.m.DataDir(), filepath.FromSlash(rel))
 		}
 	case strings.HasSuffix(lower, ".apk") || strings.HasSuffix(lower, ".xapk") || strings.HasSuffix(lower, ".apks"):
-		req.APK = s.dataRelativePath(ref)
-		if filepath.IsAbs(ref) {
-			localArtifact = ref
-		} else if s.m != nil && s.m.DataDir() != "" {
-			localArtifact = filepath.Join(s.m.DataDir(), ref)
+		dataDir := ""
+		if s.m != nil {
+			dataDir = s.m.DataDir()
 		}
+		absPath, relPath, cerr := confineMobileArtifactPath(dataDir, ref)
+		if cerr != nil {
+			return nil, cerr
+		}
+		req.APK = relPath
+		localArtifact = absPath
 	default:
 		req.Package = ref
 	}
@@ -355,7 +365,9 @@ func installAPKViaPushAndPM(ctx context.Context, adbBin, serial, artifactPath st
 		return fmt.Errorf("adb push failed: %s", strings.TrimSpace(string(out)))
 	}
 	defer func() {
-		_, _ = exec.CommandContext(context.Background(), adbBin, "-s", serial, "shell", "rm", "-f", remote).CombinedOutput()
+		cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cleanCancel()
+		_, _ = exec.CommandContext(cleanCtx, adbBin, "-s", serial, "shell", "rm", "-f", remote).CombinedOutput()
 	}()
 	out, err := exec.CommandContext(ctx, adbBin, "-s", serial, "shell", "pm", "install", "-r", "-t", remote).CombinedOutput()
 	if err != nil && strings.Contains(string(out), "DEPRECATED_SDK_VERSION") {
@@ -367,9 +379,65 @@ func installAPKViaPushAndPM(ctx context.Context, adbBin, serial, artifactPath st
 	return nil
 }
 
+// isAllowedMobileArtifactURL checks that raw is an http(s) URL whose path (not
+// query string) ends in .apk, .xapk, or .apks.
+func isAllowedMobileArtifactURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	p := strings.TrimSuffix(strings.ToLower(u.Path), "/")
+	return strings.HasSuffix(p, ".apk") || strings.HasSuffix(p, ".xapk") || strings.HasSuffix(p, ".apks")
+}
+
+// confineMobileArtifactPath resolves ref under dataDir and rejects lexical
+// traversal, paths outside dataDir, and symlinks pointing outside dataDir.
+func confineMobileArtifactPath(dataDir, ref string) (string, string, error) {
+	dataDir = strings.TrimSpace(dataDir)
+	if dataDir == "" {
+		return "", "", fmt.Errorf("no platform data directory configured")
+	}
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "", "", fmt.Errorf("empty mobile artifact path")
+	}
+	absRoot, err := filepath.Abs(filepath.Clean(dataDir))
+	if err != nil {
+		return "", "", fmt.Errorf("resolve data root: %w", err)
+	}
+	var candidate string
+	if filepath.IsAbs(ref) {
+		candidate = filepath.Clean(ref)
+	} else {
+		candidate = filepath.Clean(filepath.Join(absRoot, ref))
+	}
+	absFull, err := filepath.Abs(candidate)
+	if err != nil {
+		return "", "", fmt.Errorf("resolve mobile artifact path: %w", err)
+	}
+	if absFull != absRoot && !strings.HasPrefix(absFull, absRoot+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("mobile artifact path %q must stay inside Obsidra's data directory", ref)
+	}
+	if !withinRealRoot(absRoot, absFull) {
+		return "", "", fmt.Errorf("mobile artifact path %q escapes Obsidra's data directory via symlink", ref)
+	}
+	rel, err := filepath.Rel(absRoot, absFull)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", "", fmt.Errorf("mobile artifact path %q must stay inside Obsidra's data directory", ref)
+	}
+	return absFull, filepath.ToSlash(rel), nil
+}
+
 // downloadProvisionalAPK fetches an APK URL into the shared data dir so the host-side
 // device agent can install it. The returned path is relative to the data root.
-func (s *Server) downloadProvisionalAPK(ctx context.Context, url, taskID string) (string, error) {
+func (s *Server) downloadProvisionalAPK(ctx context.Context, rawURL, taskID string) (string, error) {
+	if err := mobileProvisionCheckURL(rawURL); err != nil {
+		return "", fmt.Errorf("refusing download URL: %w", err)
+	}
 	data := s.m.DataDir()
 	if data == "" {
 		return "", fmt.Errorf("no platform data directory configured")
@@ -380,18 +448,27 @@ func (s *Server) downloadProvisionalAPK(ctx context.Context, url, taskID string)
 	}
 	name := "task-" + sanitizeTaskFileID(taskID) + ".apk"
 	dest := filepath.Join(dir, name)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("User-Agent", requestpolicy.ResolveAssessmentUserAgent(""))
-	resp, err := (&http.Client{Timeout: 3 * time.Minute}).Do(req)
+	client := &http.Client{
+		Timeout: 3 * time.Minute,
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return fmt.Errorf("too many redirects (max 5)")
+			}
+			return mobileProvisionCheckURL(r.URL.String())
+		},
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return "", err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("HTTP %d from %s", resp.StatusCode, url)
+		return "", fmt.Errorf("HTTP %d from %s", resp.StatusCode, rawURL)
 	}
 	f, err := os.Create(dest)
 	if err != nil {

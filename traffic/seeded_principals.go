@@ -47,11 +47,14 @@ func (t *Traffic) CapturedSeededPrincipals(ctx context.Context, since time.Time,
 		limit = 5000
 	}
 	rows, err := t.db.QueryContext(ctx, `
-SELECT e.host, e.ts, CAST(b.req_body AS TEXT), CAST(b.resp_body AS TEXT)
+SELECT e.host, e.ts,
+       COALESCE(b.req_head, ''), b.req_body, COALESCE(b.req_blob, ''),
+       COALESCE(b.resp_head, ''), b.resp_body, COALESCE(b.resp_blob, '')
 FROM exchanges e JOIN exchange_bodies b ON b.id = e.id
 WHERE e.ts >= ? AND e.method = 'POST' AND e.status IN (400, 401, 403, 404, 409, 422)
-  AND (CAST(b.resp_body AS TEXT) LIKE '%taken%' OR CAST(b.resp_body AS TEXT) LIKE '%already registered%'
-       OR CAST(b.resp_body AS TEXT) LIKE '%already_exists%' OR CAST(b.resp_body AS TEXT) LIKE '%exists%')
+  AND (LOWER(COALESCE(e.content_type, '')) LIKE '%json%'
+       OR LOWER(COALESCE(e.content_type, '')) LIKE 'text/%'
+       OR COALESCE(e.content_type, '') = '')
 ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 	if err != nil {
 		return nil, err
@@ -61,21 +64,26 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 	type key struct{ host, ident string }
 	seen := map[key]*SeededPrincipal{}
 	for rows.Next() {
-		var host, reqBody, respBody string
+		var host, reqHead, reqBlob, respHead, respBlob string
+		var reqBody, respBody []byte
 		var ts int64
-		if err := rows.Scan(&host, &ts, &reqBody, &respBody); err != nil {
+		if err := rows.Scan(&host, &ts, &reqHead, &reqBody, &reqBlob, &respHead, &respBody, &respBlob); err != nil {
 			return nil, err
 		}
 		if host == "" {
 			continue
 		}
-		ident, code := parseSeededPrincipalBodies([]byte(reqBody), []byte(respBody))
+		decReq := t.decodeStoredBody(reqHead, reqBody, reqBlob, 1<<16)
+		decResp := t.decodeStoredBody(respHead, respBody, respBlob, 1<<16)
+		ident, code := parseSeededPrincipalBodies(decReq, decResp)
 		if ident == "" {
 			continue
 		}
 		k := key{strings.ToLower(host), strings.ToLower(ident)}
 		if existing, ok := seen[k]; ok {
-			existing.LastSeen = time.Unix(ts, 0).UTC()
+			if ts > existing.LastSeen.Unix() {
+				existing.LastSeen = time.Unix(ts, 0).UTC()
+			}
 			continue
 		}
 		seen[k] = &SeededPrincipal{

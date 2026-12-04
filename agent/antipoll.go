@@ -7,6 +7,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 // ErrPollLoopDetected is returned when a worker repeats identical read-only polls
@@ -24,6 +25,7 @@ var (
 )
 
 type pollLoopDetector struct {
+	mu           sync.Mutex
 	pending      map[string]string // toolUseID -> canonical read-only poll signature
 	lastSig      string
 	lastRespHash string
@@ -39,7 +41,9 @@ func (d *pollLoopDetector) onToolUse(toolUseID, toolName, inputJSON string) {
 	if d == nil {
 		return
 	}
-	if toolName == "Sleep" {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if strings.EqualFold(toolName, "Sleep") {
 		d.sawSleep = true
 		return
 	}
@@ -83,6 +87,8 @@ func (d *pollLoopDetector) onToolResult(toolUseID, output string, isError bool) 
 	if d == nil {
 		return false
 	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	sig, ok := d.pending[toolUseID]
 	delete(d.pending, toolUseID)
 	if !ok || isError {

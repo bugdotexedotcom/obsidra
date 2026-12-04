@@ -1,7 +1,15 @@
 package db
 
 import (
+	"bytes"
+	"context"
+	"database/sql"
+	"database/sql/driver"
+	"errors"
+	"io"
+	"log"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -121,5 +129,160 @@ func TestDeriveCanonicalInputsCleansInvalidUTF8AndNullByteFuzzPaths(t *testing.T
 		if strings.Contains(in.ParamName, "\x00") {
 			t.Fatalf("input ParamName still contains NUL byte: %+v", in)
 		}
+	}
+}
+
+func TestPlanAuthMatrixCellsDeduplicatesByActorIDValue(t *testing.T) {
+	route := CanonicalRoute{ID: 10, TaskID: 1, Authority: "api.example.com", Method: "GET", PathTemplate: "/v2/invoices/{id}"}
+	ownerID := int64(101)
+	obj := &ObservedObject{
+		ID:               55,
+		TaskID:           1,
+		ObjectType:       "invoices",
+		ObjectIdentifier: "9001",
+		OwnerPrincipalID: &ownerID,
+		TenantLabel:      "tenant_alpha",
+	}
+	// Duplicate principal entries with identical IDs (distinct slice elements / pointer addresses).
+	principals := []TestPrincipal{
+		{ID: 101, TaskID: 1, TenantLabel: "tenant_alpha", RoleLabel: "member", PrivilegeRank: 10, SessionStatus: "active"},
+		{ID: 101, TaskID: 1, TenantLabel: "tenant_alpha", RoleLabel: "member", PrivilegeRank: 10, SessionStatus: "active"},
+		{ID: 102, TaskID: 1, TenantLabel: "tenant_alpha", RoleLabel: "member", PrivilegeRank: 10, SessionStatus: "active"},
+		{ID: 102, TaskID: 1, TenantLabel: "tenant_alpha", RoleLabel: "member", PrivilegeRank: 10, SessionStatus: "active"},
+		{ID: 103, TaskID: 1, TenantLabel: "tenant_beta", RoleLabel: "member", PrivilegeRank: 10, SessionStatus: "active"},
+	}
+
+	cells := PlanAuthMatrixCells(route, obj, principals)
+	// Expect exactly 4 unique cells: 101|owner, 102|same_tenant_peer, 103|cross_tenant, nil|unauthenticated.
+	if len(cells) != 4 {
+		t.Fatalf("PlanAuthMatrixCells returned %d cells, want 4 (duplicates were not deduplicated): %+v", len(cells), cells)
+	}
+	nilCount := 0
+	for _, c := range cells {
+		if c.ActorPrincipalID == nil {
+			nilCount++
+		}
+	}
+	if nilCount != 1 {
+		t.Fatalf("unauthenticated nil-actor cell count = %d, want 1", nilCount)
+	}
+}
+
+type fakeCanonicalDriver struct {
+	mu             sync.Mutex
+	routeSQL       string
+	inputExecCount int
+	failInputs     bool
+}
+
+func (d *fakeCanonicalDriver) Open(string) (driver.Conn, error) {
+	return &fakeCanonicalConn{drv: d}, nil
+}
+
+type fakeCanonicalConn struct{ drv *fakeCanonicalDriver }
+
+func (c *fakeCanonicalConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *fakeCanonicalConn) Close() error                        { return nil }
+func (c *fakeCanonicalConn) Begin() (driver.Tx, error)           { return nil, errors.New("unused") }
+
+func (c *fakeCanonicalConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.drv.mu.Lock()
+	if strings.Contains(query, "INSERT INTO canonical_routes") {
+		c.drv.routeSQL = query
+	}
+	c.drv.mu.Unlock()
+	switch {
+	case strings.Contains(query, "FROM task_scope"):
+		return &fakeCanonicalRows{
+			cols: []string{"kind", "domain", "value", "net", "company_id"},
+			data: [][]driver.Value{{"root_domain", "example.com", "", "", int64(0)}},
+		}, nil
+	case strings.Contains(query, "INSERT INTO canonical_routes"):
+		return &fakeCanonicalRows{cols: []string{"id"}, data: [][]driver.Value{{int64(77)}}}, nil
+	default:
+		return &fakeCanonicalRows{}, nil
+	}
+}
+
+func (c *fakeCanonicalConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	c.drv.mu.Lock()
+	if strings.Contains(query, "INSERT INTO canonical_inputs") {
+		c.drv.inputExecCount++
+	}
+	failInputs := c.drv.failInputs
+	c.drv.mu.Unlock()
+	if failInputs && strings.Contains(query, "INSERT INTO canonical_inputs") {
+		return nil, errors.New("simulated canonical_inputs constraint error")
+	}
+	return driver.RowsAffected(1), nil
+}
+
+type fakeCanonicalRows struct {
+	cols []string
+	data [][]driver.Value
+	idx  int
+}
+
+func (r *fakeCanonicalRows) Columns() []string { return r.cols }
+func (r *fakeCanonicalRows) Close() error      { return nil }
+func (r *fakeCanonicalRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.data) {
+		return io.EOF
+	}
+	copy(dest, r.data[r.idx])
+	r.idx++
+	return nil
+}
+
+var (
+	fakeCanonicalDriverOnce sync.Once
+	fakeCanonicalDriverInst = &fakeCanonicalDriver{}
+)
+
+func TestIngestCanonicalEndpointWithAuthMergesProvenanceAndLogsInputErrors(t *testing.T) {
+	fakeCanonicalDriverOnce.Do(func() {
+		sql.Register("db_fake_canonical_driver", fakeCanonicalDriverInst)
+	})
+	fakeCanonicalDriverInst.mu.Lock()
+	fakeCanonicalDriverInst.routeSQL = ""
+	fakeCanonicalDriverInst.inputExecCount = 0
+	fakeCanonicalDriverInst.failInputs = true
+	fakeCanonicalDriverInst.mu.Unlock()
+
+	sqlDB, err := sql.Open("db_fake_canonical_driver", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	defer log.SetOutput(origOut)
+
+	d := &DB{DB: sqlDB}
+	routeID, err := d.IngestCanonicalEndpointWithAuth(
+		context.Background(), 5, nil,
+		"https://api.example.com/v1/orders/123", "POST", "traffic",
+		[]map[string]any{{"name": "order_id", "location": "json"}},
+		"bearer",
+	)
+	if err != nil || routeID != 77 {
+		t.Fatalf("IngestCanonicalEndpointWithAuth = (%d, %v), want (77, nil)", routeID, err)
+	}
+
+	fakeCanonicalDriverInst.mu.Lock()
+	routeSQL := fakeCanonicalDriverInst.routeSQL
+	inputExecs := fakeCanonicalDriverInst.inputExecCount
+	fakeCanonicalDriverInst.mu.Unlock()
+
+	if !strings.Contains(routeSQL, "provenance_sources = CASE") || !strings.Contains(routeSQL, "canonical_routes.provenance_sources || EXCLUDED.provenance_sources") {
+		t.Fatalf("ON CONFLICT clause does not merge provenance_sources:\n%s", routeSQL)
+	}
+	if inputExecs == 0 {
+		t.Fatal("expected canonical_inputs upsert attempts")
+	}
+	if !strings.Contains(logBuf.String(), "canonical_inputs upsert failed") || !strings.Contains(logBuf.String(), "simulated canonical_inputs constraint error") {
+		t.Fatalf("expected canonical_inputs upsert error to be logged, got log output: %q", logBuf.String())
 	}
 }

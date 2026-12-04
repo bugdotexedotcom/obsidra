@@ -4,7 +4,10 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"obsidra/netguard"
 )
 
 func TestClusterDuplicateProbeResponsesCollapsesIdenticalParkedHosts(t *testing.T) {
@@ -28,6 +31,9 @@ func TestClusterDuplicateProbeResponsesCollapsesIdenticalParkedHosts(t *testing.
 }
 
 func TestRunGoHTTPBatchExtractsTitleAndTech(t *testing.T) {
+	prev := wideScopeCheckURL
+	wideScopeCheckURL = func(context.Context, string) error { return nil }
+	t.Cleanup(func() { wideScopeCheckURL = prev })
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Server", "Envoy")
 		w.Header().Set("X-Powered-By", "Next.js")
@@ -63,5 +69,68 @@ func TestNormalizeTriageTargetRejectsWildcardAndInjection(t *testing.T) {
 	}
 	if got := normalizeTriageTarget("api.example.com; id"); got != "" {
 		t.Fatalf("expected shell-metachar target rejected, got %q", got)
+	}
+}
+
+func TestRunGoHTTPBatchBlocksSSRFAndRedirectSSRF(t *testing.T) {
+	// 1. Direct loopback / metadata URL must not be probed.
+	var directHit bool
+	directSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		directHit = true
+		_, _ = w.Write([]byte("internal"))
+	}))
+	defer directSrv.Close()
+
+	got := runGoHTTPBatch(context.Background(), directSrv.Client(), "http", []string{directSrv.URL})
+	if len(got) != 0 || directHit {
+		t.Fatalf("loopback target was probed despite netguard: len=%d hit=%v", len(got), directHit)
+	}
+
+	// 2. Redirect to internal target must be blocked on redirect hop.
+	var secretHit bool
+	secretSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secretHit = true
+		_, _ = w.Write([]byte("secret"))
+	}))
+	defer secretSrv.Close()
+
+	pubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, secretSrv.URL+"/meta", http.StatusFound)
+	}))
+	defer pubSrv.Close()
+
+	prev := wideScopeCheckURL
+	t.Cleanup(func() { wideScopeCheckURL = prev })
+	wideScopeCheckURL = func(ctx context.Context, raw string) error {
+		if strings.HasPrefix(raw, pubSrv.URL) {
+			return nil
+		}
+		allowHost, allowNets := browserReachAllowance(ctx)
+		return netguard.CheckURLScoped(raw, allowHost, allowNets)
+	}
+
+	got2 := runGoHTTPBatch(context.Background(), pubSrv.Client(), "http", []string{pubSrv.URL})
+	if len(got2) != 0 || secretHit {
+		t.Fatalf("redirect to internal target succeeded: len=%d secretHit=%v", len(got2), secretHit)
+	}
+}
+
+func TestWideScopeProxySelectionHonorsTaskAndGlobalProxy(t *testing.T) {
+	m := &Manager{dir: t.TempDir(), globalProxy: "http://127.0.0.1:9999"}
+	s := &Server{m: m}
+	if pURL, _ := s.wideScopeProxyForTask(7); pURL != "http://127.0.0.1:9999" {
+		t.Fatalf("global proxy fallback = %q, want http://127.0.0.1:9999", pURL)
+	}
+	if err := m.StartTaskJump(7, "http://127.0.0.1:9", ""); err != nil {
+		t.Fatalf("StartTaskJump: %v", err)
+	}
+	defer m.CloseJumps()
+	taskAddr, taskCA, ok := m.TaskProxy(7)
+	if !ok {
+		t.Fatal("TaskProxy(7) missing")
+	}
+	pURL, pCA := s.wideScopeProxyForTask(7)
+	if pURL != "http://"+taskAddr || pCA != taskCA {
+		t.Fatalf("task proxy = (%q, %q), want (%q, %q)", pURL, pCA, "http://"+taskAddr, taskCA)
 	}
 }

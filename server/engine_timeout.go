@@ -18,10 +18,14 @@ import (
 //   4 wait for running workers to drain (bounded by grace) → 5 final planner round → 6 set the terminal state (guarded)
 
 const (
-	settleDrainGrace     = 90 * time.Second // cap on waiting for workers to settle gracefully; beyond it, hard cancel
-	deadlinePollInterval = 2 * time.Second  // poll interval while the deadline is unstamped or the LLM is not ready
-	deadlineMaxSleep     = 30 * time.Second // longest single sleep (so the terminal state is re-checked periodically)
+	settleDrainGrace           = 90 * time.Second // cap on waiting for workers to settle gracefully; beyond it, hard cancel
+	deadlinePollInterval       = 2 * time.Second  // poll interval while the deadline is unstamped or the LLM is not ready
+	deadlineMaxSleep           = 30 * time.Second // longest single sleep (so the terminal state is re-checked periodically)
+	finalPlannerWaitMaxRetries = 5                // cap on waiting for planner availability during final settlement (~10s)
 )
+
+// finalPlannerWaitInterval is a var so tests can shorten the bounded planner wait.
+var finalPlannerWaitInterval = deadlinePollInterval
 
 // ---------- settling state ----------
 
@@ -129,6 +133,7 @@ func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Con
 // Called from Run() and from the restart reload path, so non-active timeout tasks
 // still get settled after their deadline even without live planner/worker loops.
 func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
+	e.rememberRootCtx(ctx)
 	if t == nil || t.TimeoutSeconds <= 0 {
 		return
 	}
@@ -146,6 +151,13 @@ func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.deadlineCoordinator(loopCtx, t) })
 }
 
+func (e *Engine) ensureDeadlineCoordinator(t *Task, timeout int) {
+	if t == nil || timeout <= 0 {
+		return
+	}
+	e.startDeadlineCoordinator(e.coordinatorParentCtx(), t)
+}
+
 // deadlineCoordinator waits until the task's absolute deadline, then runs the settle
 // sequence. Absolute wall-clock: it keeps counting through pauses.
 func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
@@ -155,7 +167,7 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 			return
 		default:
 		}
-		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
 			return // already finished (goals met / failed) — nothing to time out
 		}
 		dl := e.taskDeadline(t)
@@ -220,6 +232,9 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	case err != nil:
 		log.Printf("[deadline] task %s failed to persist the terminal state: %v", t.ID, err)
 	case won:
+		if endReason := budgetEndReasonForStatus(status); endReason != "" {
+			e.recordTaskEndReason(ctx, t.ID, endReason)
+		}
 		log.Printf("[deadline] task %s settlement complete, terminal state=%s", t.ID, status)
 		e.recordSettlementReview(ctx, t.ID)
 	default:
@@ -227,19 +242,47 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	}
 }
 
+func budgetEndReasonForStatus(status string) string {
+	if status == "timeout" {
+		return db.EndReasonBudget
+	}
+	return ""
+}
+
+func (e *Engine) recordTaskEndReason(ctx context.Context, taskID, reason string) {
+	if e == nil || e.m == nil || e.m.pg == nil || reason == "" {
+		return
+	}
+	id, err := strconv.ParseInt(taskID, 10, 64)
+	if err != nil || id <= 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, err := e.m.pg.ExecContext(ctx, `UPDATE tasks SET end_reason = $1 WHERE id = $2`, reason, id); err != nil {
+		log.Printf("[deadline] task %s failed to persist end_reason=%s: %v", taskID, reason, err)
+	}
+}
+
 // runFinalPlannerRound drives exactly ONE terminal planner round with the
-// task-timeout planner words (final goal judgment; no new intents). Waits for the
-// LLM to be ready (bounded by ctx) so a completable task isn't mis-judged timeout.
+// task-timeout planner words (final goal judgment; no new intents). Waits up to a
+// bounded number of retries for the LLM to be ready so settlement never hangs
+// indefinitely when failover is exhausted or no LLM is configured.
 func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 	if e.IsDeleting(t.ID) {
 		return false
 	}
 	planner, _ := e.snapshotFor(t)
-	for planner == nil {
-		if sleepCtx(ctx, deadlinePollInterval) {
+	for retries := 0; planner == nil; retries++ {
+		if retries >= finalPlannerWaitMaxRetries {
+			log.Printf("[deadline] task %s final planning skipped: planner unavailable after %d attempts", t.ID, retries)
 			return false
 		}
-		if isTerminalStatus(e.m.TaskStatus(t.ID)) {
+		if sleepCtx(ctx, finalPlannerWaitInterval) {
+			return false
+		}
+		if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
 			return false
 		}
 		if e.IsDeleting(t.ID) {
@@ -309,6 +352,9 @@ func (e *Engine) ExtendTaskTimeout(taskID string, extendSeconds, absoluteSeconds
 	} else {
 		e.deadline.Delete(t.ID) // limit removed: the coordinator loop exits its wait
 	}
+	// If this task was previously unlimited (no coordinator started in Run), start
+	// the deadline coordinator now so the newly added timeout is actually enforced.
+	e.ensureDeadlineCoordinator(t, timeout)
 	log.Printf("[deadline] task %s budget changed: timeout=%ds deadline=%s", t.ID, timeout,
 		time.Unix(deadlineUnix, 0).Format("2006-01-02 15:04:05"))
 	return timeout, deadlineUnix, nil

@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"obsidra/netguard"
 )
 
 func TestRenderTemplateCommand(t *testing.T) {
@@ -107,10 +109,18 @@ print("port=" + str(a["port"]))
 	}
 }
 
+func allowLoopbackCustomTool(t *testing.T) {
+	t.Helper()
+	prev := customToolCheckURL
+	customToolCheckURL = func(string) error { return nil }
+	t.Cleanup(func() { customToolCheckURL = prev })
+}
+
 // TestRunHTTPTool functionally exercises the http executor against a local server:
 // method/url/header/body templates are rendered from params, the request is sent,
 // and the response status+body are returned. No recording proxy → s.m untouched.
 func TestRunHTTPTool(t *testing.T) {
+	allowLoopbackCustomTool(t)
 	var gotMethod, gotAuth, gotBody string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotMethod = r.Method
@@ -169,6 +179,7 @@ func TestDetectPython(t *testing.T) {
 // same valve every other tool uses — a session with no OutputDir falls back to a
 // head+tail cut, so a body far past the default cap comes back shortened.
 func TestHTTPToolTruncatesLargeBody(t *testing.T) {
+	allowLoopbackCustomTool(t)
 	big := strings.Repeat("x", 40000) // past Capture's 30000 default
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte(big))
@@ -183,5 +194,78 @@ func TestHTTPToolTruncatesLargeBody(t *testing.T) {
 	out := res.Flatten()
 	if len(out) >= 40000 {
 		t.Fatalf("oversized http body was not truncated: len=%d", len(out))
+	}
+}
+
+func TestRunHTTPToolBlocksSSRFAndRedirectSSRF(t *testing.T) {
+	// 1. Direct loopback / metadata URL must be refused before any network dial.
+	for _, raw := range []string{
+		"http://127.0.0.1:8787/api/stats",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://localhost:8788/",
+	} {
+		execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": raw})
+		res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
+		if err != nil {
+			t.Fatalf("runHTTPTool(%q): %v", raw, err)
+		}
+		if !res.IsError {
+			t.Fatalf("runHTTPTool(%q) succeeded, want SSRF refusal: %s", raw, res.Flatten())
+		}
+	}
+
+	// 2. Redirect to internal target must be blocked by CheckRedirect before dialing it.
+	var secretHit bool
+	secretSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		secretHit = true
+		_, _ = w.Write([]byte("internal-secret"))
+	}))
+	defer secretSrv.Close()
+
+	pubSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, secretSrv.URL+"/secret", http.StatusFound)
+	}))
+	defer pubSrv.Close()
+
+	prev := customToolCheckURL
+	t.Cleanup(func() { customToolCheckURL = prev })
+	customToolCheckURL = func(raw string) error {
+		if strings.HasPrefix(raw, pubSrv.URL) {
+			return nil
+		}
+		return netguard.CheckURL(raw)
+	}
+
+	execRaw, _ := json.Marshal(map[string]any{"method": "GET", "url": pubSrv.URL + "/start"})
+	res, err := (&Server{}).runHTTPTool(context.Background(), execRaw, map[string]any{}, nil)
+	if err != nil {
+		t.Fatalf("runHTTPTool redirect: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("redirect to internal target succeeded: %s", res.Flatten())
+	}
+	if secretHit {
+		t.Fatal("internal redirect target was contacted despite CheckRedirect guard")
+	}
+}
+
+func TestExecPythonCapsRunawayOutput(t *testing.T) {
+	interp, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 unavailable")
+	}
+	// Print 4 MiB of output; execPython must cap around 2 MiB and not grow unbounded.
+	code := `import sys
+sys.stdout.write("A" * (4 * 1024 * 1024))
+`
+	out, err := execPython(context.Background(), interp, "flood", code, map[string]any{}, t.TempDir(), nil, 15*time.Second)
+	if err != nil {
+		t.Fatalf("execPython: %v", err)
+	}
+	if len(out) > (2<<20)+4096 {
+		t.Fatalf("execPython output exceeded 2 MiB cap: got %d bytes", len(out))
+	}
+	if !strings.Contains(out, "truncated") {
+		t.Fatalf("expected truncation marker in capped output (len=%d)", len(out))
 	}
 }

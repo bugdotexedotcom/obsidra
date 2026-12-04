@@ -245,6 +245,14 @@ func TestPasswordChangeRevokesExistingSessions(t *testing.T) {
 	if code := protectedProbe(s, oldToken); code != 401 {
 		t.Fatalf("token after change = %d, want 401; the old session outlived the password rotation", code)
 	}
+	// Revoked token must ALSO be rejected by /api/auth/change-password itself.
+	replayReq := httptest.NewRequest("POST", "/api/auth/change-password", strings.NewReader(`{"old_password":"new password is longer","new_password":"third password is longer"}`))
+	replayReq.Header.Set("Authorization", "Bearer "+oldToken)
+	replayW := httptest.NewRecorder()
+	s.authChangePassword(replayW, replayReq)
+	if replayW.Code != 401 || !strings.Contains(replayW.Body.String(), "session expired") {
+		t.Fatalf("revoked token on change-password = %d (%s), want 401 session expired", replayW.Code, replayW.Body.String())
+	}
 	// A session issued after the change works. Wait past the rotation second: iat
 	// is second-granular, so a token signed in the same second is intentionally
 	// treated as stale.

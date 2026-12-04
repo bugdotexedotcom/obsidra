@@ -89,3 +89,80 @@ func TestCapturedSeededPrincipalsEndToEnd(t *testing.T) {
 		t.Fatalf("principals = %+v", ps)
 	}
 }
+
+func TestCapturedCapabilityGatesGzipAndNewestLastSeen(t *testing.T) {
+	tr, _ := openTraffic(t)
+	defer tr.Close()
+
+	gz := gzipBytesForTest(t, []byte(`{"error":"org_admin_required","required":"org_admin"}`))
+	olderTS := time.Now().Add(-10 * time.Minute).Unix()
+	newerTS := time.Now().Add(-1 * time.Minute).Unix()
+
+	for _, row := range []struct {
+		id string
+		ts int64
+	}{
+		{"gate-old", olderTS},
+		{"gate-new", newerTS},
+	} {
+		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, row.id, row.ts, "saas.gzip.test", "POST", "/org/export", "https://saas.gzip.test/org/export", 403, "application/json", 0, len(gz), ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body)
+VALUES(?,?,?,?,?)`, row.id, "POST /org/export HTTP/1.1\nHost: saas.gzip.test\n", nil,
+			"HTTP 403\nContent-Type: application/json\nContent-Encoding: gzip\n", gz); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	gates, err := tr.CapturedCapabilityGates(context.Background(), time.Now().Add(-time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gates) != 1 || gates[0].GateCode != "org_admin_required" || gates[0].Principal != "org_admin" {
+		t.Fatalf("gates = %+v, want 1 org_admin_required gate", gates)
+	}
+	if gates[0].LastSeen.Unix() != newerTS {
+		t.Fatalf("LastSeen = %d, want newest %d (older was %d)", gates[0].LastSeen.Unix(), newerTS, olderTS)
+	}
+}
+
+func TestCapturedSeededPrincipalsGzipAndNewestLastSeen(t *testing.T) {
+	tr, _ := openTraffic(t)
+	defer tr.Close()
+
+	gz := gzipBytesForTest(t, []byte(`{"error":"email_taken"}`))
+	req := []byte(`{"email":"seeded@gzip.test","password":"x"}`)
+	olderTS := time.Now().Add(-10 * time.Minute).Unix()
+	newerTS := time.Now().Add(-1 * time.Minute).Unix()
+
+	for _, row := range []struct {
+		id string
+		ts int64
+	}{
+		{"seed-old", olderTS},
+		{"seed-new", newerTS},
+	} {
+		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, row.id, row.ts, "app.gzip.test", "POST", "/signup", "https://app.gzip.test/signup", 409, "application/json", len(req), len(gz), ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body)
+VALUES(?,?,?,?,?)`, row.id, "POST /signup HTTP/1.1\nHost: app.gzip.test\n", req,
+			"HTTP 409\nContent-Type: application/json\nContent-Encoding: gzip\n", gz); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	ps, err := tr.CapturedSeededPrincipals(context.Background(), time.Now().Add(-time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ps) != 1 || ps[0].Identifier != "seeded@gzip.test" || ps[0].OracleCode != "email_taken" {
+		t.Fatalf("principals = %+v, want 1 seeded@gzip.test", ps)
+	}
+	if ps[0].LastSeen.Unix() != newerTS {
+		t.Fatalf("LastSeen = %d, want newest %d (older was %d)", ps[0].LastSeen.Unix(), newerTS, olderTS)
+	}
+}

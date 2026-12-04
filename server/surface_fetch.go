@@ -12,7 +12,32 @@ import (
 	"time"
 
 	"obsidra/agent"
+	"obsidra/netguard"
 )
+
+var surfaceFetchCheckURL = func(ctx context.Context, rawURL string) error {
+	allowHost, allowNets := browserReachAllowance(ctx)
+	return netguard.CheckURLScoped(rawURL, allowHost, allowNets)
+}
+
+func buildCaptureProxyTransport(proxyRaw, caCertPath string, disableKeepAlives bool) *http.Transport {
+	transport := &http.Transport{DisableKeepAlives: disableKeepAlives}
+	if pu, err := url.Parse(proxyRaw); err == nil && pu.Host != "" {
+		transport.Proxy = http.ProxyURL(pu)
+		if caCertPath != "" {
+			if pem, rerr := os.ReadFile(caCertPath); rerr == nil {
+				pool, perr := x509.SystemCertPool()
+				if perr != nil {
+					pool = x509.NewCertPool()
+				}
+				if pool.AppendCertsFromPEM(pem) {
+					transport.TLSClientConfig = &tls.Config{RootCAs: pool}
+				}
+			}
+		}
+	}
+	return transport
+}
 
 // configureSurfaceFetch wires map_surface's egress fetcher through the capture proxy,
 // using a browser-shaped user agent: the target WAF rejects scanner fingerprints
@@ -21,25 +46,39 @@ import (
 func configureSurfaceFetch(m *Manager) {
 	if m == nil || m.Traffic() == nil {
 		agent.SurfaceFetch = nil
+		agent.SurfaceFetchHeaders = nil
 		return
 	}
 	store := m.Traffic()
-	transport := &http.Transport{DisableKeepAlives: false}
-	if pu, err := url.Parse(store.ProxyAddr()); err == nil {
-		transport.Proxy = http.ProxyURL(pu)
-		if pem, rerr := os.ReadFile(store.CACertPath()); rerr == nil {
-			pool, perr := x509.SystemCertPool()
-			if perr != nil {
-				pool = x509.NewCertPool()
-			}
-			if pool.AppendCertsFromPEM(pem) {
-				transport.TLSClientConfig = &tls.Config{RootCAs: pool}
+	globalTransport := buildCaptureProxyTransport(store.ProxyAddr(), store.CACertPath(), false)
+	checkRedirect := func(r *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("too many redirects")
+		}
+		return surfaceFetchCheckURL(r.Context(), r.URL.String())
+	}
+	globalClient := &http.Client{
+		Transport:     globalTransport,
+		Timeout:       30 * time.Second,
+		CheckRedirect: checkRedirect,
+	}
+	clientForCtx := func(ctx context.Context) *http.Client {
+		if taskID := agent.RunInfoFrom(ctx).TaskID; taskID > 0 {
+			if addr, ca, ok := m.TaskProxy(taskID); ok && addr != "" {
+				return &http.Client{
+					Transport:     buildCaptureProxyTransport("http://"+addr, ca, true),
+					Timeout:       30 * time.Second,
+					CheckRedirect: checkRedirect,
+				}
 			}
 		}
+		return globalClient
 	}
-	client := &http.Client{Transport: transport, Timeout: 30 * time.Second}
 	const maxBody = 8 << 20
 	fetch := func(ctx context.Context, rawURL string, extra map[string]string) (int, string, []byte, map[string][]string, error) {
+		if err := surfaceFetchCheckURL(ctx, rawURL); err != nil {
+			return 0, "", nil, nil, err
+		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if err != nil {
 			return 0, "", nil, nil, err
@@ -49,7 +88,7 @@ func configureSurfaceFetch(m *Manager) {
 		for k, v := range extra {
 			req.Header.Set(k, v)
 		}
-		resp, err := client.Do(req)
+		resp, err := clientForCtx(ctx).Do(req)
 		if err != nil {
 			return 0, "", nil, nil, err
 		}

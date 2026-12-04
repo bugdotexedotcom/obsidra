@@ -2629,7 +2629,11 @@ function MoveTasksCategoryDialog({
           <Button
             disabled={moving}
             onClick={() => {
-              void onMove(target === UNCATEGORIZED_VALUE ? undefined : Number(target)).then(() => setOpen(false));
+              void onMove(target === UNCATEGORIZED_VALUE ? undefined : Number(target))
+                .then(() => setOpen(false))
+                .catch((err) => {
+                  toast.error(`Move failed: ${err instanceof Error ? err.message : String(err)}`);
+                });
             }}
           >
             {moving && <Spinner data-icon="inline-start" />}

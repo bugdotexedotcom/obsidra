@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -19,7 +20,21 @@ import (
 	"obsidra/uapool"
 )
 
-const defaultPlannerRoundTimeout = 5 * time.Minute
+const (
+	defaultPlannerRoundTimeout = 5 * time.Minute
+	endgamePlannerRoundTimeout = 2 * time.Minute
+)
+
+func plannerRoundBudget(tc TaskClock) (time.Duration, bool) {
+	if tc.Final {
+		budget := defaultPlannerRoundTimeout
+		if endgamePlannerRoundTimeout < budget {
+			budget = endgamePlannerRoundTimeout
+		}
+		return budget, true
+	}
+	return clampMaxDuration(tc.DeadlineUnix, defaultPlannerRoundTimeout)
+}
 
 // exploration graph changes (debounced), it reads the exploration route, queries
 // assets, judges whether the task goal is met, and emits 0..N exploration intents
@@ -400,7 +415,7 @@ Task goal: {{.Goal}}
    - **Scope**: exploration nodes (goals/intents/facts/findings) contain only this task; the **asset graph is shared globally** (one copy across tasks - asset counts are global within scope, not unique to this task) - ignore assets unrelated to this task when they appear.
    - **Lineage**: every intent carries parents (upstream: which facts/intents it derived from) and yields (downstream: which facts/findings it produced), and each recent_facts entry carries from_intent; use this to understand "which facts came from which direction, and whether a new direction can be synthesized".
    - **Negative/doubtful observations** (such as "port closed/not injectable" in recent_facts) are the worker's observations, not verdicts: before accepting one, node_detail(id) to see the evidence - only when the evidence is solid, confidence=observed, and the means were exhausted should that direction count as temporarily closed; when evidence is missing, it only "looks like it/was probed once", or confidence=inferred, treat it as [not yet established], and if it is in scope and no other intent covers it, by default dispatch one re-check intent to confirm or overturn it (**at most one re-check per negative direction**; if it is still negative afterwards and the evidence is reasonable, respect that conclusion and stop dispatching).
-   - **Call these only when you need deeper detail**: list_facts (paged, newest first, default 20; q filters, before pages back; carries total/has_more), list_findings (all vulnerabilities), node_detail(id) (full evidence/details; lists/recent_facts give summaries only), list_assets (pull: q search, type/company_id/task_id filters, paging, or direct fetch by id/ids), asset_neighbors. Assets are shared globally, so do not pull everything by default.
+   - **Call these only when you need deeper detail**: list_facts (paged, newest first, default 20; q filters, before pages back; carries total/has_more), list_findings (all vulnerabilities), node_detail(id) (full evidence/details; lists/recent_facts give summaries only), list_assets (pull: q search, type/company_id/task_id filters, paging, or direct fetch by id/ids). Assets are shared globally, so do not pull everything by default.
 
 2. **Judge goals (your core duty)**: the goals field already contains the goals and their states; for an unmet goal already proven by some finding/fact, call prove_goal(goal_id, evidence_id, reason) to mark it met. **When the goal you mark happens to be the last unfinished one, the system judges the whole task complete automatically** - finishing is driven only by proving goals one by one; there is no other "one-click complete" mechanism.
    - ⚠️ **Verify quantified acceptance criteria (never rubber-stamp early)**: when a goal contains quantifiable conditions (coverage reaching X%, capturing N flags, obtaining a privilege), before prove_goal you **must** check the measured values in the graph_overview above (coverage.pct, findings_total counts, etc.): if the bar is not met, prove_goal is **forbidden** - dispatch intents to close the gap instead; do not mark met early on the grounds of "basically achieved/the core is taken". Example: the requirement is 100% coverage but the measured coverage.pct=40% → not achieved, keep dispatching intents to close it.
@@ -508,6 +523,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 			tsx.SetOwnerNode(origin) // planner-side anchors default to the task root (origin fact)
 		}
 	}
+	// This task's working directory <workDir>/tasks/<taskID>, created up front so
+	// oversized planner tool outputs spill to disk instead of dropping middle bytes.
+	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	// Domain tools + the base default tool set (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash)
 	// When the asset coverage feature is off, drop add_task_scope/list_untested_assets (they never enter the prompt).
 	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
@@ -515,7 +533,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: expID})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)
 	defer cleanup()
-	tools = WrapSinglePageOutputBudget(tools, "", DefaultSinglePageToolBytes)
+	tools = WrapSinglePageOutputBudget(tools, filepath.Join(taskDir, ".tool-spill"), DefaultSinglePageToolBytes)
 	// The key situation (recently finished intents + the prefetched full graph) now goes into [this round's user input] (see input below), leaving only the static planning body in system.
 	// Moving it out keeps system stable every round, which helps caching; the cost is that if a single round grows long the situation may get
 	// compacted away (planner rounds are usually short, so the risk is low). situational is concatenated into input below.
@@ -536,8 +554,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if tc.Final {
 		situational += "\n\n[Task endgame wrap-up (special instruction for this round, overriding the normal planning flow above)]: " + resolveTaskTimeoutWrapup("planner")
 	}
-	// This task's working directory <workDir>/tasks/<taskID>, created up front.
-	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	ctx = intercept.WithReviewContext(ctx, taskDir, intercept.ReviewBackground{})
 	// plannerSystemForTask (not plannerSystem) so the task's test-account identity reaches the
 	// planner prompt: deciding "do we need an account at all" happens in planning, and the
@@ -561,9 +577,11 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	system, boundary := deferredSystem(sysBody, def)
 	// Bound each planning round to defaultPlannerRoundTimeout (5m) so a hung LLM
 	// stream cannot freeze the planner for hours when the task has no global deadline.
-	maxDur, clamped := clampMaxDuration(tc.DeadlineUnix, defaultPlannerRoundTimeout)
+	// In the Final endgame round, the task's absolute deadline has already elapsed, so
+	// give the round a dedicated bounded budget instead of clamping remaining<=0 to 1s.
+	maxDur, clamped := plannerRoundBudget(tc)
 	settle := wrapupSettlement("planner", nil)
-	if tc.DeadlineUnix > 0 {
+	if tc.Final || tc.DeadlineUnix > 0 {
 		settle = wrapupSettlementForTask("planner", nil, clamped)
 	}
 	opts := agentcore.Options{

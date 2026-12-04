@@ -16,14 +16,77 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"obsidra-sdk/permission"
 	actool "obsidra-sdk/tool"
 	"obsidra/agent"
 	"obsidra/db"
+	"obsidra/netguard"
 	"obsidra/requestpolicy"
 )
+
+const execPythonMaxOutputBytes = 2 << 20
+
+var customToolCheckURL = netguard.CheckURL
+
+// limitedBuffer is a concurrency-safe io.Writer that caps stored bytes at limit
+// while continuing to drain incoming writes so child processes do not fail with
+// EPIPE or OOM the server.
+type limitedBuffer struct {
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (l *limitedBuffer) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.limit <= 0 {
+		if len(p) > 0 {
+			l.truncated = true
+		}
+		return len(p), nil
+	}
+	remain := l.limit - l.buf.Len()
+	if remain > 0 {
+		if len(p) <= remain {
+			l.buf.Write(p)
+		} else {
+			l.buf.Write(p[:remain])
+			l.truncated = true
+		}
+	} else if len(p) > 0 {
+		l.truncated = true
+	}
+	return len(p), nil
+}
+
+func (l *limitedBuffer) Bytes() []byte {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return append([]byte(nil), l.buf.Bytes()...)
+}
+
+func (l *limitedBuffer) String() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.String()
+}
+
+func (l *limitedBuffer) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.buf.Len()
+}
+
+func (l *limitedBuffer) Truncated() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.truncated
+}
 
 // This file implements the custom tool executor (docs/custom-tools-design.md). tools rows with system=false are dispatched
 // by kind: command (render the command → reuse Bash's underlying run), script (Python only; write a temp file,
@@ -264,6 +327,9 @@ func timeoutOr(ms, def int) time.Duration {
 // shell-kind tools are environment hints only — they surface in the Bash tool
 // description via ToolResolve and do NOT create callable tool entries here.
 func (s *Server) customTools() ([]actool.CoreTool, error) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return nil, fmt.Errorf("database unavailable")
+	}
 	rows, err := s.m.pg.ListCustomTools()
 	if err != nil {
 		return nil, err
@@ -431,8 +497,14 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 	}
 	pj, _ := json.Marshal(params)
 	c.Stdin = bytes.NewReader(pj) // the args JSON goes over stdin
-	out, err := c.CombinedOutput()
-	body := string(out)
+	outBuf := &limitedBuffer{limit: execPythonMaxOutputBytes}
+	c.Stdout = outBuf
+	c.Stderr = outBuf
+	err = c.Run()
+	body := outBuf.String()
+	if outBuf.Truncated() {
+		body += "\n... [output truncated at 2 MiB] ..."
+	}
 	if runCtx.Err() == context.DeadlineExceeded {
 		body += "\n... [terminated on timeout] ..."
 	} else if err != nil {
@@ -454,6 +526,9 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	if strings.TrimSpace(rawURL) == "" {
 		return actool.Errorf("http url is empty"), nil
 	}
+	if err := customToolCheckURL(rawURL); err != nil {
+		return actool.Errorf("request refused: " + err.Error()), nil
+	}
 	var bodyReader io.Reader
 	if spec.Body != "" {
 		bodyReader = strings.NewReader(renderTemplate(spec.Body, params, identity))
@@ -468,7 +543,15 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 	for k, v := range spec.Headers {
 		req.Header.Set(k, renderTemplate(v, params, identity))
 	}
-	client := &http.Client{Timeout: timeoutOr(spec.TimeoutMs, 30000)}
+	client := &http.Client{
+		Timeout: timeoutOr(spec.TimeoutMs, 30000),
+		CheckRedirect: func(r *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return fmt.Errorf("too many redirects")
+			}
+			return customToolCheckURL(r.URL.String())
+		},
+	}
 	if tr := s.httpProxyTransport(spec); tr != nil {
 		client.Transport = tr
 	}

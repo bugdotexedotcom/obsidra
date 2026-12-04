@@ -39,11 +39,13 @@ type ArchiveExchange struct {
 	RespHead    string `json:"resp_head"`
 	RespBody    []byte `json:"resp_body,omitempty"`
 	RespBlob    string `json:"resp_blob,omitempty"`
+	ReqUA       string `json:"req_ua,omitempty"`
 }
 
 // ExportHosts writes an exact-host snapshot to dir. It holds the traffic writer
-// lock while reading SQLite and blobs, so each body and its index row come from
-// one consistent point in time.
+// lock only while reading SQLite rows and blob bytes so each body and its index
+// row come from one consistent point in time, then releases the lock before
+// JSON marshaling and writing files to dir.
 func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	if t == nil || len(hosts) == 0 {
 		return 0, nil
@@ -51,8 +53,6 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	if err := os.MkdirAll(filepath.Join(dir, "blobs"), 0o700); err != nil {
 		return 0, err
 	}
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
 	unique := uniqueArchiveHosts(hosts)
 	placeholders := make([]string, len(unique))
 	args := make([]any, len(unique))
@@ -60,63 +60,77 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 		placeholders[i] = "?"
 		args[i] = host
 	}
-	rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path
-FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,id`, args...)
-	if err != nil {
-		return 0, err
-	}
-	defer rows.Close()
+
 	snapshot := ArchiveSnapshot{Version: 1}
-	blobs := map[string]struct{}{}
-	for rows.Next() {
-		var item ArchiveExchange
-		var legacyPath string
-		if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
-			&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath); err != nil {
-			return 0, err
+	blobData := map[string][]byte{}
+	if err := func() error {
+		t.wmu.Lock()
+		defer t.wmu.Unlock()
+
+		rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,COALESCE(req_ua,'')
+FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,id`, args...)
+		if err != nil {
+			return err
 		}
-		var reqBlob, respBlob sql.NullString
-		err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
+		defer rows.Close()
+		blobs := map[string]struct{}{}
+		for rows.Next() {
+			var item ArchiveExchange
+			var legacyPath string
+			if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
+				&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath, &item.ReqUA); err != nil {
+				return err
+			}
+			var reqBlob, respBlob sql.NullString
+			err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
 FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
-		if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
-			req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
-			if readErr != nil && !os.IsNotExist(readErr) {
-				return 0, readErr
+			if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
+				req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
+				if readErr != nil && !os.IsNotExist(readErr) {
+					return readErr
+				}
+				resp, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "response.http"))
+				if readErr != nil && !os.IsNotExist(readErr) {
+					return readErr
+				}
+				item.ReqHead, item.RespHead = string(req), string(resp)
+			} else if err != nil {
+				return err
 			}
-			resp, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "response.http"))
-			if readErr != nil && !os.IsNotExist(readErr) {
-				return 0, readErr
+			item.ReqBlob, item.RespBlob = reqBlob.String, respBlob.String
+			for _, hash := range []string{item.ReqBlob, item.RespBlob} {
+				if hash != "" {
+					blobs[hash] = struct{}{}
+				}
 			}
-			item.ReqHead, item.RespHead = string(req), string(resp)
-		} else if err != nil {
-			return 0, err
+			snapshot.Exchanges = append(snapshot.Exchanges, item)
 		}
-		item.ReqBlob, item.RespBlob = reqBlob.String, respBlob.String
-		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
-			if hash != "" {
-				blobs[hash] = struct{}{}
-			}
+		if err := rows.Err(); err != nil {
+			return err
 		}
-		snapshot.Exchanges = append(snapshot.Exchanges, item)
-	}
-	if err := rows.Err(); err != nil {
+		for hash := range blobs {
+			source, err := t.blobPath(hash)
+			if err != nil {
+				return err
+			}
+			data, err := os.ReadFile(source)
+			if err != nil {
+				return err
+			}
+			blobData[hash] = data
+			snapshot.Blobs = append(snapshot.Blobs, hash)
+		}
+		return nil
+	}(); err != nil {
 		return 0, err
 	}
-	for hash := range blobs {
-		source, err := t.blobPath(hash)
-		if err != nil {
-			return 0, err
-		}
-		data, err := os.ReadFile(source)
-		if err != nil {
-			return 0, err
-		}
-		if err := os.WriteFile(filepath.Join(dir, "blobs", hash+".bin"), data, 0o600); err != nil {
-			return 0, err
-		}
-		snapshot.Blobs = append(snapshot.Blobs, hash)
-	}
+
 	sort.Strings(snapshot.Blobs)
+	for _, hash := range snapshot.Blobs {
+		if err := os.WriteFile(filepath.Join(dir, "blobs", hash+".bin"), blobData[hash], 0o600); err != nil {
+			return 0, err
+		}
+	}
 	raw, err := json.Marshal(snapshot)
 	if err != nil {
 		return 0, err
@@ -178,9 +192,9 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	defer tx.Rollback() //nolint:errcheck
 	var imported int64
 	for _, item := range snapshot.Exchanges {
-		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
-VALUES(?,?,?,?,?,?,?,?,?,?,'')`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
-			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen)
+		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,req_ua)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?)`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
+			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen, item.ReqUA)
 		if err != nil {
 			return imported, err
 		}
@@ -205,7 +219,18 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 			if err := tx.QueryRow(`SELECT rowid FROM exchanges WHERE id=?`, item.ID).Scan(&rowID); err != nil {
 				return imported, err
 			}
-			content := strings.Join([]string{item.URL, item.ReqHead, string(item.ReqBody), item.RespHead, string(item.RespBody)}, "\n")
+			reqText := ""
+			if reqDec := t.decodeStoredBody(item.ReqHead, item.ReqBody, item.ReqBlob, maxIndexBody); len(reqDec) > 0 &&
+				!isBinaryBody(headerValueFromStoredHead(item.ReqHead, "Content-Type"), reqDec) {
+				reqText = string(reqDec)
+			}
+			respText := ""
+			if respDec := t.decodeStoredBody(item.RespHead, item.RespBody, item.RespBlob, maxIndexBody); len(respDec) > 0 &&
+				!isBinaryBody(item.ContentType, respDec) &&
+				!isBinaryBody(headerValueFromStoredHead(item.RespHead, "Content-Type"), respDec) {
+				respText = string(respDec)
+			}
+			content := strings.Join([]string{item.URL, item.ReqHead, reqText, item.RespHead, respText}, "\n")
 			if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowID, content); err != nil {
 				return imported, err
 			}

@@ -69,6 +69,7 @@ import type {
   LLMRetryOverride,
   LLMRetryPolicy,
   LLMTask,
+  LogLine,
   MailSettings,
   MailSettingsPatch,
   MCPServer,
@@ -102,6 +103,7 @@ import type {
   ScopeLogResponse,
   SessionTokenUsage,
   Settings,
+  SettingsPatch,
   Severity,
   SkillCall,
   SkillItem,
@@ -144,6 +146,34 @@ function getToken(): string | null {
   return localStorage.getItem("obsidra_token");
 }
 
+function handleUnauthorized(): never {
+  if (typeof window !== "undefined") {
+    localStorage.removeItem("obsidra_token");
+    document.cookie = "obsidra_token=; path=/; max-age=0";
+    window.location.href = "/login";
+  }
+  throw new Error("Unauthorized");
+}
+
+async function extractErrorMessage(r: Response, fallback: string): Promise<string> {
+  try {
+    const text = await r.text();
+    if (text.trim()) {
+      try {
+        const payload = JSON.parse(text) as { error?: unknown };
+        if (typeof payload.error === "string" && payload.error.trim()) {
+          return payload.error.trim();
+        }
+      } catch {
+        return text.trim();
+      }
+    }
+  } catch {
+    // Keep the status-based fallback when the error body cannot be read.
+  }
+  return fallback;
+}
+
 export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   if (MOCK) return mockHandle<T>(init?.method ?? "GET", path, init?.body ?? null);
   const token = getToken();
@@ -156,25 +186,11 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     },
   });
   if (r.status === 401) {
-    if (typeof window !== "undefined") {
-      localStorage.removeItem("obsidra_token");
-      document.cookie = "obsidra_token=; path=/; max-age=0";
-      window.location.href = "/login";
-    }
-    throw new Error("Unauthorized");
+    handleUnauthorized();
   }
   if (!r.ok) {
     const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
-    let message = fallback;
-    try {
-      const payload = (await r.json()) as { error?: unknown };
-      if (typeof payload.error === "string" && payload.error.trim()) {
-        message = payload.error.trim();
-      }
-    } catch {
-      // Keep the status-based fallback for empty or non-JSON error responses.
-    }
-    throw new Error(message);
+    throw new Error(await extractErrorMessage(r, fallback));
   }
   if (r.status === 204) return undefined as T;
   return r.json();
@@ -544,7 +560,8 @@ export const api = {
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: fd,
     });
-    if (!r.ok) throw new Error(`Upload failed: ${r.status}`);
+    if (r.status === 401) handleUnauthorized();
+    if (!r.ok) throw new Error(await extractErrorMessage(r, `Upload failed: ${r.status}`));
     return r.json() as Promise<{ uploaded: number }>;
   },
   workspaceDownload: async (path: string) => {
@@ -556,7 +573,8 @@ export const api = {
       const r = await fetch(`/api/workspace/download?path=${encodeURIComponent(path)}`, {
         headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       });
-      if (!r.ok) throw new Error(`Download failed: ${r.status}`);
+      if (r.status === 401) handleUnauthorized();
+      if (!r.ok) throw new Error(await extractErrorMessage(r, `Download failed: ${r.status}`));
       blob = await r.blob();
     }
     const objUrl = URL.createObjectURL(blob);
@@ -682,7 +700,8 @@ export const api = {
     const r = await fetch(`/api/exploration/findings/export?${p.toString()}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
-    if (!r.ok) throw new Error(`export: ${r.status}`);
+    if (r.status === 401) handleUnauthorized();
+    if (!r.ok) throw new Error(await extractErrorMessage(r, `export: ${r.status}`));
     const blob = await r.blob();
     // Filename prefers the backend Content-Disposition and falls back to a default name.
     const disp = r.headers.get("Content-Disposition") ?? "";
@@ -756,9 +775,9 @@ export const api = {
       `/api/exploration/findings/${id}/traffic/${bindingId}/body?side=${side}&download=1${contextTask ? `&context_task=${encodeURIComponent(contextTask)}` : ""}`,
       { headers: token ? { Authorization: `Bearer ${token}` } : {} },
     );
+    if (response.status === 401) handleUnauthorized();
     if (!response.ok) {
-      const error = await response.json().catch(() => ({ error: "Download failed" }));
-      throw new Error(error.error ?? "Download failed");
+      throw new Error(await extractErrorMessage(response, "Download failed"));
     }
     const blob = await response.blob();
     const url = URL.createObjectURL(blob);
@@ -935,7 +954,12 @@ export const api = {
 
   // ---- app settings (runtime toggles) ----
   settings: () => get<Settings>(`/settings`),
-  setSettings: (patch: Partial<Settings>) => put<Settings>(`/settings`, patch),
+  setSettings: (patch: SettingsPatch) => put<Settings>(`/settings`, patch),
+  logsHistory: (before?: number, limit = 200) => {
+    const sp = new URLSearchParams({ limit: String(limit) });
+    if (before && before > 0) sp.set("before", String(before));
+    return get<{ items: LogLine[]; has_more: boolean }>(`/logs/history?${sp.toString()}`);
+  },
   // ---- out-of-band collaborator (blind SSRF/XXE/RCE proof) ----
   oobSettings: () => get<OOBSettings>(`/settings/oob`),
   // Both fields are optional: the server only changes what the request names, so saving the URL
@@ -1032,7 +1056,8 @@ export const api = {
     const r = await fetch(`/api/report${tq(task)}`, {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
-    if (!r.ok) throw new Error(`report: ${r.status}`);
+    if (r.status === 401) handleUnauthorized();
+    if (!r.ok) throw new Error(await extractErrorMessage(r, `report: ${r.status}`));
     return r.text();
   },
   chatMentions: (kind: string, query: string, signal?: AbortSignal, cursor = "") =>
@@ -1062,7 +1087,8 @@ export const api = {
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: fd,
     });
-    if (!r.ok) throw new Error(`Upload failed: ${r.status} ${await r.text()}`);
+    if (r.status === 401) handleUnauthorized();
+    if (!r.ok) throw new Error(await extractErrorMessage(r, `Upload failed: ${r.status}`));
     return r.json() as Promise<{ attachments: ChatAttachment[] }>;
   },
   stopChat: (taskId: string) => post<{ status: string }>(`/tasks/${taskId}/chat/stop`, {}),
@@ -1354,9 +1380,9 @@ export const api = {
       body: fd,
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body?.error || `Upload failed (${r.status})`);
-    return body;
+    if (r.status === 401) handleUnauthorized();
+    if (!r.ok) throw new Error(await extractErrorMessage(r, `Upload failed (${r.status})`));
+    return r.json() as Promise<{ name: string; files: number }>;
   },
   deleteSkill: (name: string) => del<{ deleted: string }>(`/skills/${name}`),
   updateSkillMeta: (
@@ -1437,25 +1463,11 @@ export const api = {
   // ---- intercept tool-config (global tool interception scope) ----
   interceptGetToolConfig: async (): Promise<{ enabled_tools: string[] }> => {
     if (MOCK) return { enabled_tools: ["bash"] };
-    const token = getToken();
-    const r = await fetch("/api/intercept/tool-config", {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
-    if (!r.ok) throw new Error(await r.text());
-    return r.json();
+    return get<{ enabled_tools: string[] }>("/intercept/tool-config");
   },
   interceptSetToolConfig: async (enabledTools: string[]): Promise<void> => {
     if (MOCK) return;
-    const token = getToken();
-    const r = await fetch("/api/intercept/tool-config", {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      body: JSON.stringify({ enabled_tools: enabledTools }),
-    });
-    if (!r.ok) throw new Error(await r.text());
+    await put<unknown>("/intercept/tool-config", { enabled_tools: enabledTools });
   },
 
   // ---- intercept LLM judge (model fallback approval, global settings) ----
@@ -1747,15 +1759,9 @@ export const api = {
         headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         body: fd,
       });
+      if (resp.status === 401) handleUnauthorized();
       if (!resp.ok) {
-        let msg = `Install failed (${resp.status})`;
-        try {
-          const j = (await resp.json()) as { error?: string };
-          if (j.error) msg = j.error;
-        } catch {
-          // ignore
-        }
-        throw new Error(msg);
+        throw new Error(await extractErrorMessage(resp, `Install failed (${resp.status})`));
       }
       return (await resp.json()) as { ok: boolean; filename: string; bytes: number };
     },

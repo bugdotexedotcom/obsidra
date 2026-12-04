@@ -79,7 +79,7 @@ func TestBrowserSessionNavigateFetchUsesCommonUserAgent(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, refusal, err := s.browserSessionFetchResolved(context.Background(), allowGate{}, u, s.browserSessionHTTPClient(), false)
+	_, refusal, err := s.browserSessionFetchResolved(context.Background(), allowGate{}, u, s.browserSessionHTTPClient(0), false)
 	if err != nil {
 		t.Fatalf("the navigation request failed: %v", err)
 	}
@@ -122,7 +122,7 @@ func TestBrowserSessionNavigateFetchUsesCommonUserAgentThroughCaptureProxy(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, refusal, err := s.browserSessionFetchResolved(context.Background(), allowGate{}, u, s.browserSessionHTTPClient(), false)
+	_, refusal, err := s.browserSessionFetchResolved(context.Background(), allowGate{}, u, s.browserSessionHTTPClient(0), false)
 	if err != nil {
 		t.Fatalf("the navigation request failed: %v", err)
 	}

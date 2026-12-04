@@ -45,8 +45,11 @@ func parseJumpHost(raw, password string) (*jumpSpec, error) {
 		if err != nil || u.Hostname() == "" {
 			return nil, fmt.Errorf("invalid ssh jump URL")
 		}
+		if u.User == nil || strings.TrimSpace(u.User.Username()) == "" {
+			return nil, fmt.Errorf("ssh jump URL requires a username")
+		}
 		pass := password
-		if pass == "" && u.User != nil {
+		if pass == "" {
 			pass, _ = u.User.Password()
 		}
 		port := 22
@@ -144,9 +147,7 @@ func (m *Manager) StartTaskJump(taskID int64, raw, password string) error {
 		upstream = &url.URL{Scheme: "socks5", Host: ln.Addr().String()}
 	}
 
-	// Bind all interfaces: local tools use loopback, container browser engines reach
-	// it by the obsidra service name (see taskProxyURLForBrowser).
-	probe, err := net.Listen("tcp", "0.0.0.0:0")
+	probe, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		if sshClient != nil {
 			sshClient.Close()
@@ -158,10 +159,9 @@ func (m *Manager) StartTaskJump(taskID int64, raw, password string) error {
 	}
 	port := probe.Addr().(*net.TCPAddr).Port
 	_ = probe.Close()
-	bindAddr := net.JoinHostPort("0.0.0.0", strconv.Itoa(port))
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 
-	tr, err := traffic.Open(filepath.Join(m.dir, "traffic"), bindAddr)
+	tr, err := traffic.Open(filepath.Join(m.dir, "traffic"), addr)
 	if err != nil {
 		if sshClient != nil {
 			sshClient.Close()

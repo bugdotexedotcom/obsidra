@@ -1592,6 +1592,8 @@ func (s *Server) fsListFiles(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"files": files})
 }
 
+const maxSkillFileReadBytes = 10 << 20
+
 func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !validSkillName(name) {
@@ -1603,13 +1605,39 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(s.skillDir, name, file))
+	skillPath := filepath.Join(s.skillDir, name)
+	fullPath := filepath.Join(skillPath, file)
+	if !withinRealRoot(skillPath, fullPath) {
+		writeErr(w, 403, "path escapes skill directory")
+		return
+	}
+	f, err := os.Open(fullPath)
 	if os.IsNotExist(err) {
 		writeErr(w, 404, "file not found")
 		return
 	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	defer f.Close()
+	if info, serr := f.Stat(); serr == nil {
+		if info.IsDir() {
+			writeErr(w, 400, "path is a directory")
+			return
+		}
+		if info.Size() > maxSkillFileReadBytes {
+			writeErr(w, http.StatusRequestEntityTooLarge, "file exceeds 10 MiB limit")
+			return
+		}
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxSkillFileReadBytes+1))
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if len(data) > maxSkillFileReadBytes {
+		writeErr(w, http.StatusRequestEntityTooLarge, "file exceeds 10 MiB limit")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"content": string(data), "file": file})
@@ -1639,6 +1667,10 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	fullPath := filepath.Join(skillPath, file)
+	if !withinRealRoot(skillPath, fullPath) {
+		writeErr(w, 403, "path escapes skill directory")
+		return
+	}
 	// create parent subdirectory if needed (e.g. scripts/, references/, assets/)
 	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 		writeErr(w, 500, err.Error())
@@ -1674,7 +1706,12 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "skill not found")
 		return
 	}
-	if err := os.MkdirAll(filepath.Join(skillPath, dir), 0o755); err != nil {
+	fullDir := filepath.Join(skillPath, dir)
+	if !withinRealRoot(skillPath, fullDir) {
+		writeErr(w, 403, "path escapes skill directory")
+		return
+	}
+	if err := os.MkdirAll(fullDir, 0o755); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1692,8 +1729,13 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
-	fullPath := filepath.Join(s.skillDir, name, file)
-	if _, err := os.Stat(fullPath); os.IsNotExist(err) {
+	skillPath := filepath.Join(s.skillDir, name)
+	fullPath := filepath.Join(skillPath, file)
+	if !withinRealRoot(skillPath, fullPath) {
+		writeErr(w, 403, "path escapes skill directory")
+		return
+	}
+	if _, err := os.Lstat(fullPath); os.IsNotExist(err) {
 		writeErr(w, 404, "not found")
 		return
 	}

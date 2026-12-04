@@ -471,60 +471,94 @@ function LiveDeviceCanvas({
       }
     }
 
-    async function runMjpeg() {
-      try {
-        const resp = await fetch(api.mobile.streamUrl(serial), {
-          signal: ac.signal,
-          credentials: "include",
-          headers: authHeaders(),
-        });
-        if (!resp.ok || !resp.body) {
-          throw new Error(`HTTP ${resp.status}`);
+    function waitBackoff(ms: number): Promise<void> {
+      return new Promise((resolve) => {
+        if (cancelled || ac.signal.aborted) {
+          resolve();
+          return;
         }
-        const reader = resp.body.getReader();
-        const soi = new Uint8Array([0xff, 0xd8, 0xff]);
-        const eoi = new Uint8Array([0xff, 0xd9]);
-        let buf = new Uint8Array(0);
-        let decoding = false;
+        const onAbort = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        const timer = window.setTimeout(() => {
+          ac.signal.removeEventListener("abort", onAbort);
+          resolve();
+        }, ms);
+        ac.signal.addEventListener("abort", onAbort, { once: true });
+      });
+    }
 
-        while (!cancelled) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!value || value.length === 0) continue;
+    async function runMjpeg() {
+      const soi = new Uint8Array([0xff, 0xd8, 0xff]);
+      const eoi = new Uint8Array([0xff, 0xd9]);
+      let consecutiveEofs = 0;
 
-          const merged = new Uint8Array(buf.length + value.length);
-          merged.set(buf, 0);
-          merged.set(value, buf.length);
-          buf = merged;
+      while (!cancelled) {
+        try {
+          const resp = await fetch(api.mobile.streamUrl(serial), {
+            signal: ac.signal,
+            credentials: "include",
+            headers: authHeaders(),
+          });
+          if (!resp.ok || !resp.body) {
+            throw new Error(`HTTP ${resp.status}`);
+          }
+          const reader = resp.body.getReader();
+          let buf = new Uint8Array(0);
+          let decoding = false;
+          let gotFrameInSession = false;
 
-          // Extract complete JPEG frames (FF D8 FF ... FF D9)
-          while (true) {
-            const start = indexOfBytes(buf, soi, 0);
-            if (start < 0) {
-              if (buf.length > 4) buf = buf.slice(buf.length - 4);
-              break;
-            }
-            const end = indexOfBytes(buf, eoi, start + 3);
-            if (end < 0) {
-              if (start > 0) buf = buf.slice(start);
-              break;
-            }
-            const jpegBytes = buf.slice(start, end + 2);
-            buf = buf.slice(end + 2);
-            if (!decoding && jpegBytes.length > 200) {
-              decoding = true;
-              createImageBitmap(new Blob([jpegBytes], { type: "image/jpeg" }))
-                .then((bmp) => paintBitmap(bmp))
-                .catch(() => {})
-                .finally(() => {
-                  decoding = false;
-                });
+          while (!cancelled) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.length === 0) continue;
+
+            const merged = new Uint8Array(buf.length + value.length);
+            merged.set(buf, 0);
+            merged.set(value, buf.length);
+            buf = merged;
+
+            // Extract complete JPEG frames (FF D8 FF ... FF D9)
+            while (true) {
+              const start = indexOfBytes(buf, soi, 0);
+              if (start < 0) {
+                if (buf.length > 4) buf = buf.slice(buf.length - 4);
+                break;
+              }
+              const end = indexOfBytes(buf, eoi, start + 3);
+              if (end < 0) {
+                if (start > 0) buf = buf.slice(start);
+                break;
+              }
+              const jpegBytes = buf.slice(start, end + 2);
+              buf = buf.slice(end + 2);
+              if (!decoding && jpegBytes.length > 200) {
+                gotFrameInSession = true;
+                decoding = true;
+                createImageBitmap(new Blob([jpegBytes], { type: "image/jpeg" }))
+                  .then((bmp) => paintBitmap(bmp))
+                  .catch(() => {})
+                  .finally(() => {
+                    decoding = false;
+                  });
+              }
             }
           }
-        }
-      } catch (err) {
-        if (!cancelled && !(err instanceof DOMException && err.name === "AbortError")) {
-          cbRef.current.onFatalError(err instanceof Error ? err.message : "MJPEG stream dropped");
+
+          // Clean EOF while still active: retry with backoff instead of freezing silently.
+          if (cancelled) return;
+          consecutiveEofs = gotFrameInSession ? 1 : consecutiveEofs + 1;
+          if (consecutiveEofs > 3) {
+            cbRef.current.onFatalError("MJPEG stream ended unexpectedly");
+            return;
+          }
+          await waitBackoff(Math.min(1000 * 2 ** (consecutiveEofs - 1), 4000));
+        } catch (err) {
+          if (!cancelled && !(err instanceof DOMException && err.name === "AbortError")) {
+            cbRef.current.onFatalError(err instanceof Error ? err.message : "MJPEG stream dropped");
+          }
+          return;
         }
       }
     }
@@ -535,135 +569,155 @@ function LiveDeviceCanvas({
         return;
       }
 
-      let decoder: VideoDecoder | null = null;
-      let configuredMode: "avcc" | "annexb" | null = null;
-      let gotFirstFrame = false;
+      let consecutiveEofs = 0;
 
-      const startupGuard = window.setTimeout(() => {
-        if (!gotFirstFrame && !cancelled) {
-          ac.abort();
-          cbRef.current.onFallbackToMjpeg("H.264 startup timeout; using Canvas MJPEG");
-        }
-      }, 6000);
+      while (!cancelled) {
+        let decoder: VideoDecoder | null = null;
+        let configuredMode: "avcc" | "annexb" | null = null;
+        let gotFirstFrame = false;
 
-      try {
-        decoder = new VideoDecoder({
-          output: (frame) => {
-            gotFirstFrame = true;
-            paintBitmap(frame);
-          },
-          error: (err) => {
-            if (!cancelled) {
-              ac.abort();
-              cbRef.current.onFallbackToMjpeg(`H.264 decode fallback (${err?.message || "codec"}); using Canvas MJPEG`);
-            }
-          },
-        });
+        const startupGuard = window.setTimeout(() => {
+          if (!gotFirstFrame && !cancelled) {
+            ac.abort();
+            cbRef.current.onFallbackToMjpeg("H.264 startup timeout; using Canvas MJPEG");
+          }
+        }, 6000);
 
-        const resp = await fetch(api.mobile.h264StreamUrl(serial), {
-          signal: ac.signal,
-          credentials: "include",
-          headers: authHeaders(),
-        });
-        if (!resp.ok || !resp.body) {
-          throw new Error(`HTTP ${resp.status}`);
-        }
-        const reader = resp.body.getReader();
-        let buf = new Uint8Array(0);
-        let tsUs = 0;
+        try {
+          decoder = new VideoDecoder({
+            output: (frame) => {
+              gotFirstFrame = true;
+              paintBitmap(frame);
+            },
+            error: (err) => {
+              if (!cancelled) {
+                ac.abort();
+                cbRef.current.onFallbackToMjpeg(`H.264 decode fallback (${err?.message || "codec"}); using Canvas MJPEG`);
+              }
+            },
+          });
 
-        while (!cancelled) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!value || value.length === 0) continue;
+          const resp = await fetch(api.mobile.h264StreamUrl(serial), {
+            signal: ac.signal,
+            credentials: "include",
+            headers: authHeaders(),
+          });
+          if (!resp.ok || !resp.body) {
+            throw new Error(`HTTP ${resp.status}`);
+          }
+          const reader = resp.body.getReader();
+          let buf = new Uint8Array(0);
+          let tsUs = 0;
 
-          const merged = new Uint8Array(buf.length + value.length);
-          merged.set(buf, 0);
-          merged.set(value, buf.length);
-          buf = merged;
+          while (!cancelled) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.length === 0) continue;
 
-          while (buf.length >= 5) {
-            const flags = buf[0];
-            const len = ((buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4]) >>> 0;
-            if (len === 0 || len > 8 * 1024 * 1024) {
-              throw new Error("invalid H.264 frame size");
-            }
-            if (buf.length < 5 + len) break;
+            const merged = new Uint8Array(buf.length + value.length);
+            merged.set(buf, 0);
+            merged.set(value, buf.length);
+            buf = merged;
 
-            const payload = buf.slice(5, 5 + len);
-            buf = buf.slice(5 + len);
+            while (buf.length >= 5) {
+              const flags = buf[0];
+              const len = ((buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4]) >>> 0;
+              if (len === 0 || len > 8 * 1024 * 1024) {
+                throw new Error("invalid H.264 frame size");
+              }
+              if (buf.length < 5 + len) break;
 
-            const isConfig = (flags & 0x02) !== 0;
-            const isKey = (flags & 0x01) !== 0;
+              const payload = buf.slice(5, 5 + len);
+              buf = buf.slice(5 + len);
 
-            if ((isConfig || isKey) && !configuredMode && decoder && decoder.state !== "closed") {
-              const nals = splitAnnexBNALs(payload);
-              const sps = nals.find((n) => (n[0] & 0x1f) === 7);
-              const pps = nals.find((n) => (n[0] & 0x1f) === 8);
-              if (sps && pps) {
-                const { codec, description } = buildAVCCDescription(sps, pps);
-                // 1) Try standard ISO-BMFF AVCC (supported by macOS Firefox VideoToolbox, Chrome, Safari)
-                const avccCfg: VideoDecoderConfig = {
-                  codec,
-                  description,
-                  optimizeForLatency: true,
-                };
-                const supAvcc = await VideoDecoder.isConfigSupported(avccCfg).catch(() => ({ supported: false }));
-                if (supAvcc.supported && !cancelled && (decoder.state as string) !== "closed") {
-                  decoder.configure(avccCfg);
-                  configuredMode = "avcc";
-                } else {
-                  // 2) Try Annex-B format
-                  const annexCfg = {
+              const isConfig = (flags & 0x02) !== 0;
+              const isKey = (flags & 0x01) !== 0;
+
+              if ((isConfig || isKey) && !configuredMode && decoder && decoder.state !== "closed") {
+                const nals = splitAnnexBNALs(payload);
+                const sps = nals.find((n) => (n[0] & 0x1f) === 7);
+                const pps = nals.find((n) => (n[0] & 0x1f) === 8);
+                if (sps && pps) {
+                  const { codec, description } = buildAVCCDescription(sps, pps);
+                  // 1) Try standard ISO-BMFF AVCC (supported by macOS Firefox VideoToolbox, Chrome, Safari)
+                  const avccCfg: VideoDecoderConfig = {
                     codec,
+                    description,
                     optimizeForLatency: true,
-                    avc: { format: "annexb" },
-                  } as VideoDecoderConfig & { avc?: { format: "annexb" | "avc" } };
-                  const supAnnex = await VideoDecoder.isConfigSupported(annexCfg).catch(() => ({ supported: false }));
-                  if (supAnnex.supported && !cancelled && (decoder.state as string) !== "closed") {
-                    decoder.configure(annexCfg);
-                    configuredMode = "annexb";
+                  };
+                  const supAvcc = await VideoDecoder.isConfigSupported(avccCfg).catch(() => ({ supported: false }));
+                  if (supAvcc.supported && !cancelled && (decoder.state as string) !== "closed") {
+                    decoder.configure(avccCfg);
+                    configuredMode = "avcc";
                   } else {
-                    ac.abort();
-                    cbRef.current.onFallbackToMjpeg(`Browser lacks WebCodecs ${codec}; using Canvas MJPEG`);
-                    return;
+                    // 2) Try Annex-B format
+                    const annexCfg = {
+                      codec,
+                      optimizeForLatency: true,
+                      avc: { format: "annexb" },
+                    } as VideoDecoderConfig & { avc?: { format: "annexb" | "avc" } };
+                    const supAnnex = await VideoDecoder.isConfigSupported(annexCfg).catch(() => ({ supported: false }));
+                    if (supAnnex.supported && !cancelled && (decoder.state as string) !== "closed") {
+                      decoder.configure(annexCfg);
+                      configuredMode = "annexb";
+                    } else {
+                      ac.abort();
+                      cbRef.current.onFallbackToMjpeg(`Browser lacks WebCodecs ${codec}; using Canvas MJPEG`);
+                      return;
+                    }
                   }
                 }
+                if (isConfig) continue;
               }
-              if (isConfig) continue;
+
+              if (isConfig || !configuredMode || !decoder || decoder.state !== "configured") continue;
+              if (!gotFirstFrame && !isKey) continue;
+              if (!isKey && decoder.decodeQueueSize > 5) continue;
+
+              const sampleData = configuredMode === "avcc" ? annexBToAVCCSample(payload) : payload;
+              if (sampleData.length === 0) continue;
+
+              tsUs += 33333;
+              decoder.decode(
+                new EncodedVideoChunk({
+                  type: isKey ? "key" : "delta",
+                  timestamp: tsUs,
+                  data: sampleData,
+                }),
+              );
             }
+          }
 
-            if (isConfig || !configuredMode || !decoder || decoder.state !== "configured") continue;
-            if (!gotFirstFrame && !isKey) continue;
-            if (!isKey && decoder.decodeQueueSize > 5) continue;
-
-            const sampleData = configuredMode === "avcc" ? annexBToAVCCSample(payload) : payload;
-            if (sampleData.length === 0) continue;
-
-            tsUs += 33333;
-            decoder.decode(
-              new EncodedVideoChunk({
-                type: isKey ? "key" : "delta",
-                timestamp: tsUs,
-                data: sampleData,
-              }),
-            );
+          // Clean EOF while still active: if no frames ever arrived or retries are exhausted,
+          // fall back to MJPEG instead of freezing on the last frame forever.
+          if (cancelled) return;
+          if (!gotFirstFrame) {
+            cbRef.current.onFallbackToMjpeg("H.264 stream ended before first frame; using Canvas MJPEG");
+            return;
+          }
+          consecutiveEofs += 1;
+          if (consecutiveEofs > 2) {
+            cbRef.current.onFallbackToMjpeg("H.264 stream ended; switched to Canvas MJPEG");
+            return;
+          }
+        } catch (err) {
+          if (!cancelled && !(err instanceof DOMException && err.name === "AbortError")) {
+            const msg = err instanceof Error ? err.message : String(err);
+            cbRef.current.onFallbackToMjpeg(`H.264 stream fallback (${msg}); using Canvas MJPEG`);
+          }
+          return;
+        } finally {
+          window.clearTimeout(startupGuard);
+          if (decoder && decoder.state !== "closed") {
+            try {
+              decoder.close();
+            } catch {
+              // ignore close race
+            }
           }
         }
-      } catch (err) {
-        if (!cancelled && !(err instanceof DOMException && err.name === "AbortError")) {
-          const msg = err instanceof Error ? err.message : String(err);
-          cbRef.current.onFallbackToMjpeg(`H.264 stream fallback (${msg}); using Canvas MJPEG`);
-        }
-      } finally {
-        window.clearTimeout(startupGuard);
-        if (decoder && decoder.state !== "closed") {
-          try {
-            decoder.close();
-          } catch {
-            // ignore close race
-          }
-        }
+
+        await waitBackoff(Math.min(1000 * 2 ** (consecutiveEofs - 1), 3000));
       }
     }
 
@@ -1689,6 +1743,7 @@ export function DeviceTab({
 
                 {dragVector && (
                   <svg
+                    aria-hidden="true"
                     viewBox="0 0 100 100"
                     preserveAspectRatio="none"
                     className="pointer-events-none absolute inset-0 h-full w-full"

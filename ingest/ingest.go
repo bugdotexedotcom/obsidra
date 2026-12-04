@@ -183,7 +183,7 @@ func identityCandidates(item Item) (domains, ips, urls []string) {
 	switch strings.TrimSpace(item.Type) {
 	case "endpoint", "service":
 		// The URL is the identity; its host is what scope is about.
-		if item.URL != "" {
+		if strings.TrimSpace(item.URL) != "" {
 			add(&urls, item.URL)
 			if u, err := url.Parse(item.URL); err == nil {
 				if h := u.Hostname(); h != "" {
@@ -194,6 +194,9 @@ func identityCandidates(item Item) (domains, ips, urls []string) {
 					}
 				}
 			}
+		} else if strings.TrimSpace(item.Type) == "service" {
+			// Non-HTTP services (UpsertOtherService) have no URL; their domain is their identity.
+			add(&domains, item.Domain)
 		}
 		add(&ips, item.IP)
 		add(&ips, item.ServiceIP)
@@ -243,23 +246,29 @@ func sourceSummary(worker string, ownerNode int64) string {
 // Insert batch-registers assets, preserving the historic insert_assets
 // semantics: the gate runs before any upsert, a rejected item never reaches
 // the store, and every failure is reported per item (by index) without
-// aborting the batch. A non-nil error is returned only when the request
-// itself is unusable (no store).
+// aborting the batch. A non-nil error is returned when the request itself is
+// unusable (no store) or when asset gate rules cannot be loaded (fail closed).
 func Insert(req Request, items []Item) (Outcome, error) {
 	out := Outcome{Errors: map[string]string{}}
 	if req.Store == nil {
 		return out, fmt.Errorf("ingest: asset store is not initialized")
 	}
 
-	// Asset gate rules are loaded once; if reading fails the check is skipped (insertion is not blocked).
+	// Asset gate rules are loaded once; fail closed if loading fails so a DB
+	// error can never bypass block or allow rules.
 	// Intercept rules = global ∪ task-level block; allow rules = task-level allow.
-	blockRules, _ := req.Store.ListAssetInterceptRules()
+	blockRules, err := req.Store.ListAssetInterceptRules()
+	if err != nil {
+		return out, fmt.Errorf("ingest: load asset intercept rules: %w", err)
+	}
 	var allowRules []db.AssetInterceptRule
 	if req.TaskID > 0 {
-		if tb, ta, err := req.Store.TaskInterceptRulesSplit(req.TaskID); err == nil {
-			blockRules = append(blockRules, tb...)
-			allowRules = ta
+		tb, ta, err := req.Store.TaskInterceptRulesSplit(req.TaskID)
+		if err != nil {
+			return out, fmt.Errorf("ingest: load task %d intercept rules: %w", req.TaskID, err)
 		}
+		blockRules = append(blockRules, tb...)
+		allowRules = ta
 	}
 
 	for i, item := range items {

@@ -36,10 +36,13 @@ func (t *Traffic) CapturedSchemaOracles(ctx context.Context, since time.Time, li
 		limit = 5000
 	}
 	rows, err := t.db.QueryContext(ctx, `
-SELECT e.host, e.method, COALESCE(e.url_template, e.url), e.ts, CAST(b.resp_body AS TEXT)
+SELECT e.host, e.method, COALESCE(e.url_template, e.url), e.ts,
+       COALESCE(b.resp_head, ''), b.resp_body, COALESCE(b.resp_blob, '')
 FROM exchanges e JOIN exchange_bodies b ON b.id = e.id
 WHERE e.ts >= ? AND e.status IN (400, 409, 422)
-  AND CAST(b.resp_body AS TEXT) LIKE '%"field"%'
+  AND (LOWER(COALESCE(e.content_type, '')) LIKE '%json%'
+       OR LOWER(COALESCE(e.content_type, '')) LIKE 'text/plain%'
+       OR COALESCE(e.content_type, '') = '')
 ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 	if err != nil {
 		return nil, err
@@ -49,12 +52,18 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 	type key struct{ host, method, tpl, field, kind string }
 	seen := map[key]*SchemaOracle{}
 	for rows.Next() {
-		var host, method, tpl, body string
+		var host, method, tpl, respHead, respBlob string
+		var respBody []byte
 		var ts int64
-		if err := rows.Scan(&host, &method, &tpl, &ts, &body); err != nil {
+		if err := rows.Scan(&host, &method, &tpl, &ts, &respHead, &respBody, &respBlob); err != nil {
 			return nil, err
 		}
-		if host == "" || tpl == "" || !strings.HasPrefix(body, "{") {
+		if host == "" || tpl == "" {
+			continue
+		}
+		rawBody := t.decodeStoredBody(respHead, respBody, respBlob, 1<<16)
+		body := strings.TrimSpace(string(rawBody))
+		if !strings.HasPrefix(body, "{") {
 			continue
 		}
 		// The body must be a JSON error object that names a field; plain pages that
@@ -85,7 +94,9 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 		}
 		k := key{strings.ToLower(host), strings.ToUpper(method), tpl, field, kind}
 		if existing, ok := seen[k]; ok {
-			existing.LastSeen = time.Unix(ts, 0).UTC()
+			if ts > existing.LastSeen.Unix() {
+				existing.LastSeen = time.Unix(ts, 0).UTC()
+			}
 			continue
 		}
 		seen[k] = &SchemaOracle{

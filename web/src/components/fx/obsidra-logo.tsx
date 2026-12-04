@@ -116,6 +116,7 @@ export function ObsidraLogo({
       )}
 
       <svg
+        aria-hidden="true"
         viewBox="0 0 120 96"
         width={px}
         height={height}

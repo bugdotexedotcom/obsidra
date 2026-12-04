@@ -176,6 +176,16 @@ func TestNavigationGateDownloadAlwaysRequiresExplicitAuthorization(t *testing.T)
 	}
 }
 
+func TestNavigationGateDownloadOutOfScopeRefusedPreRequest(t *testing.T) {
+	scope := &policyScopeFake{allowed: map[string]bool{"target.example": true}}
+	gate := newTestGate(scope, staticSettings{})
+
+	decision := gateCheck(t, gate, mustURL(t, "https://evil.example/payload.bin"), KindDownload)
+	if decision.Allowed || decision.Outcome != OutcomeOutOfScope || decision.Host != "evil.example" {
+		t.Fatalf("out-of-scope download = %+v, want typed out_of_scope naming the host", decision)
+	}
+}
+
 func TestNavigationGateInvalidInputFailsClosed(t *testing.T) {
 	gate := newTestGate(&policyScopeFake{allowed: map[string]bool{"target.example": true}}, staticSettings{})
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"sort"
 	"strconv"
 	"strings"
@@ -971,7 +972,9 @@ duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_a
 	}
 	if duplicateOf > 0 && status == FindingDuplicate {
 		d.mergeDuplicateIntoCanonical(id, duplicateOf)
-		d.attachDuplicateCase(context.Background(), id, duplicateOf)
+		if err := d.attachDuplicateCase(context.Background(), id, duplicateOf); err != nil {
+			log.Printf("[findings] attach duplicate case finding=%d canonical=%d failed: %v", id, duplicateOf, err)
+		}
 	}
 	return n, nil
 }

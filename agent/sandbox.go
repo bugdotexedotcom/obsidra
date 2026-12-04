@@ -149,12 +149,7 @@ func (s SandboxIdentity) prepare() {
 func PrepareTaskRunDir(dataDir string, taskID int64, dir string) {
 	id := SandboxIdentityForTask(dataDir, taskID, dir)
 	id.prepare()
-	if sandboxDisabledByEnv() || os.Geteuid() != 0 {
-		return
-	}
-	_ = os.MkdirAll(dir, 0o700)
-	_ = os.Chmod(dir, 0o700)
-	_ = os.Chown(dir, id.UID, id.GID)
+	id.Own(dir)
 }
 
 // PrepareSessionRunDir is the chat-session equivalent of PrepareTaskRunDir.

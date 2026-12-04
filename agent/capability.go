@@ -129,10 +129,7 @@ func (t *ToolSet) recordCapability() actool.CoreTool {
 			if len(a.TrafficRefs) > 0 {
 				p["traffic_refs"] = a.TrafficRefs
 			}
-			author := "planner"
-			if t.ownerNode > 0 {
-				author = "worker"
-			}
+			author := capabilityAuthor(t.worker, t.ownerNode)
 			id, err := t.ts.AddNode(db.KindFact, p, 0, "confirmed", author, pidList(a.AssetIDs))
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -166,6 +163,16 @@ func (t *ToolSet) recordCapability() actool.CoreTool {
 				"holder": p["holder"], "verb": p["verb"], "object": p["object"],
 			})
 		})
+}
+
+// capabilityAuthor determines the provenance label of a recorded capability.
+// Planner.Plan sets ownerNode to the task's origin fact (> 0), so checking
+// ownerNode alone mislabeled planner-authored capabilities as "worker".
+func capabilityAuthor(worker string, ownerNode int64) string {
+	if worker == "planner" || ownerNode <= 0 {
+		return "planner"
+	}
+	return "worker"
 }
 
 // compactCapabilitySummary keeps the node readable in list_facts/recent_facts,

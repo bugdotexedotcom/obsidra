@@ -270,6 +270,9 @@ func Open(dir, addr string) (*Traffic, error) {
 		CaRootPath:  filepath.Join(dir, "_ca"),
 	})
 	if err != nil {
+		if t.ftsq != nil {
+			t.ftsq.close()
+		}
 		db.Close()
 		return nil, err
 	}

@@ -232,7 +232,8 @@ export default function DashboardPage() {
     };
   }, []);
 
-  // The remaining fast sources stay batched so one poll causes a single render.
+  // The remaining fast sources stay batched so one poll causes a single render,
+  // while Promise.allSettled isolates individual failures from blanking healthy panels.
   React.useEffect(() => {
     let alive = true;
     let loading = false;
@@ -240,7 +241,7 @@ export default function DashboardPage() {
       if (loading) return;
       loading = true;
       try {
-        const [findings, settings, pending, activity, tokens, conversationTokens] = await Promise.all([
+        const results = await Promise.allSettled([
           api.findings(),
           api.settings(),
           api.interceptPending(),
@@ -249,13 +250,14 @@ export default function DashboardPage() {
           api.conversationTokens(),
         ]);
         if (!alive) return;
-        setFindings(findings);
-        setSettings(settings);
-        setPending(pending);
-        setActivity(activity.items);
-        setTokens(tokens.total ?? null);
-        setConvTokens(conversationTokens);
-        setFeedState("live");
+        const [findingsRes, settingsRes, pendingRes, activityRes, tokensRes, convTokensRes] = results;
+        if (findingsRes.status === "fulfilled") setFindings(findingsRes.value);
+        if (settingsRes.status === "fulfilled") setSettings(settingsRes.value);
+        if (pendingRes.status === "fulfilled") setPending(pendingRes.value);
+        if (activityRes.status === "fulfilled") setActivity(activityRes.value.items);
+        if (tokensRes.status === "fulfilled") setTokens(tokensRes.value.total ?? null);
+        if (convTokensRes.status === "fulfilled") setConvTokens(convTokensRes.value);
+        setFeedState(results.some((r) => r.status === "fulfilled") ? "live" : "stale");
         api
           .stats()
           .then((s) => {
@@ -264,9 +266,6 @@ export default function DashboardPage() {
           .catch(() => {
             // stats is supplementary; never block the primary dashboard feed on it.
           });
-      } catch {
-        // Preserve stale data and retry on the next interval.
-        setFeedState("stale");
       } finally {
         loading = false;
       }
@@ -282,29 +281,33 @@ export default function DashboardPage() {
   // slow poll: traffic, assets, system-static (every 15s)
   React.useEffect(() => {
     let alive = true;
+    let loading = false;
     const load = async () => {
+      if (loading) return;
+      loading = true;
       try {
-        const [traf, counts, agentList, mcpList, skillList, toolList, profileList, usage] = await Promise.all([
-          api.traffic(0, 50),
-          api.assetCounts(),
-          api.agents(),
-          api.mcpServers(),
-          api.skills(),
-          api.tools(),
-          api.llmProfiles(),
-          api.usageStats(365),
-        ]);
+        const [trafRes, countsRes, agentRes, mcpRes, skillRes, toolRes, profileRes, usageRes] =
+          await Promise.allSettled([
+            api.traffic(0, 50),
+            api.assetCounts(),
+            api.agents(),
+            api.mcpServers(),
+            api.skills(),
+            api.tools(),
+            api.llmProfiles(),
+            api.usageStats(365),
+          ]);
         if (!alive) return;
-        setTraffic(traf.exchanges ?? []);
-        setAssetCounts(counts ?? {});
-        setAgents(agentList);
-        setMcpServers(mcpList);
-        setSkills(skillList);
-        setTools(toolList);
-        setLLMProfiles(profileList);
-        setUsageStats(usage);
-      } catch {
-        /* transient errors */
+        if (trafRes.status === "fulfilled") setTraffic(trafRes.value.exchanges ?? []);
+        if (countsRes.status === "fulfilled") setAssetCounts(countsRes.value ?? {});
+        if (agentRes.status === "fulfilled") setAgents(agentRes.value);
+        if (mcpRes.status === "fulfilled") setMcpServers(mcpRes.value);
+        if (skillRes.status === "fulfilled") setSkills(skillRes.value);
+        if (toolRes.status === "fulfilled") setTools(toolRes.value);
+        if (profileRes.status === "fulfilled") setLLMProfiles(profileRes.value);
+        if (usageRes.status === "fulfilled") setUsageStats(usageRes.value);
+      } finally {
+        loading = false;
       }
     };
     void load();

@@ -140,22 +140,37 @@ func (d *DB) findingCaseMembers(ctx context.Context, caseID int64) ([]FindingCas
 
 // attachDuplicateCase puts findingID into the canonical finding's case as a duplicate,
 // creating the canonical's case first when needed, and drops findingID's own case when
-// that case held nothing else.
-func (d *DB) attachDuplicateCase(ctx context.Context, findingID, canonicalID int64) {
-	caseID, _, err := d.LinkFindingCase(ctx, canonicalID)
-	if err != nil || caseID == 0 {
-		return
+// that case held nothing else. All mutations run inside one transaction so a failed
+// insert never leaves findingID orphaned from all cases.
+func (d *DB) attachDuplicateCase(ctx context.Context, findingID, canonicalID int64) error {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-	if _, err := d.Exec(`DELETE FROM finding_case_members m
-WHERE m.finding_id=$1 AND m.case_id IN (SELECT case_id FROM finding_case_members WHERE finding_id=$1)
-  AND (SELECT count(*) FROM finding_case_members x WHERE x.case_id=m.case_id) = 1`, findingID); err != nil {
-		return
+	defer tx.Rollback() //nolint:errcheck
+
+	caseID, _, err := linkFindingCase(ctx, tx, canonicalID)
+	if err != nil {
+		return err
 	}
-	_, _ = d.Exec(`INSERT INTO finding_case_members(case_id, finding_id, role)
-VALUES($1,$2,'duplicate') ON CONFLICT (case_id, finding_id) DO UPDATE SET role='duplicate'`, caseID, findingID)
+	if caseID == 0 {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM finding_case_members m
+WHERE m.finding_id=$1 AND m.case_id <> $2
+  AND (SELECT count(*) FROM finding_case_members x WHERE x.case_id=m.case_id) = 1`, findingID, caseID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO finding_case_members(case_id, finding_id, role)
+VALUES($1,$2,'duplicate') ON CONFLICT (case_id, finding_id) DO UPDATE SET role='duplicate'`, caseID, findingID); err != nil {
+		return err
+	}
 	// Remove cases that lost their last member in the move.
-	_, _ = d.Exec(`DELETE FROM finding_cases c WHERE c.task_id=(SELECT task_id FROM findings WHERE id=$1)
-  AND NOT EXISTS (SELECT 1 FROM finding_case_members m WHERE m.case_id=c.id)`, findingID)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM finding_cases c WHERE c.task_id=(SELECT task_id FROM findings WHERE id=$1)
+  AND NOT EXISTS (SELECT 1 FROM finding_case_members m WHERE m.case_id=c.id)`, findingID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // LinkFindingCaseIfPossible is the best-effort hook finding creation uses: a
@@ -221,7 +236,9 @@ WHERE task_id=$1 AND status='duplicate' AND duplicate_of IS NULL`, taskID)
 		if _, err := d.Exec(`UPDATE findings SET duplicate_of=$1 WHERE id=$2`, p.canonical, p.id); err != nil {
 			return 0, err
 		}
-		d.attachDuplicateCase(ctx, p.id, p.canonical)
+		if err := d.attachDuplicateCase(ctx, p.id, p.canonical); err != nil {
+			return 0, err
+		}
 	}
 	// Legacy duplicates whose prose never named the canonical: link only when exactly
 	// one same-class finding in the task covers the same endpoint. Never guess between

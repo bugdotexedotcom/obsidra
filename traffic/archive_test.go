@@ -156,3 +156,51 @@ func simulateTrafficStageProcessExit(t *testing.T, stage *HostDeleteStage) {
 	stage.done = true
 	stage.traffic.wmu.Unlock()
 }
+
+func TestTrafficArchivePreservesReqUAAndIndexesGzipRespBody(t *testing.T) {
+	tr, _ := openTraffic(t)
+	defer tr.Close()
+
+	const (
+		host = "ua-gzip.example"
+		ua   = "ObsidraHunter/9.9"
+	)
+	gz := gzipBytesForTest(t, []byte(`{"secret":"archived_gzip_needle_42"}`))
+	f := newFlow(host, "GET", "/v1/data", nil, gz, withRespType("application/json"), withStatus(200))
+	f.Request.Header.Set("User-Agent", ua)
+	f.Response.Header.Set("Content-Encoding", "gzip")
+	tr.record(f)
+
+	var origID string
+	if err := tr.DB().QueryRow(`SELECT id FROM exchanges WHERE host=?`, host).Scan(&origID); err != nil {
+		t.Fatal(err)
+	}
+
+	archiveDir := filepath.Join(t.TempDir(), "traffic")
+	count, err := tr.ExportHosts([]string{host}, archiveDir)
+	if err != nil || count != 1 {
+		t.Fatalf("ExportHosts count=%d err=%v", count, err)
+	}
+
+	// Import into a brand-new traffic store and verify req_ua + FTS search on decoded gzip body.
+	tr2, _ := openTraffic(t)
+	defer tr2.Close()
+
+	imported, err := tr2.ImportArchive(archiveDir)
+	if err != nil || imported != 1 {
+		t.Fatalf("ImportArchive imported=%d err=%v", imported, err)
+	}
+	var gotUA string
+	if err := tr2.DB().QueryRow(`SELECT COALESCE(req_ua,'') FROM exchanges WHERE id=?`, origID).Scan(&gotUA); err != nil {
+		t.Fatal(err)
+	}
+	if gotUA != ua {
+		t.Fatalf("restored req_ua = %q, want %q", gotUA, ua)
+	}
+	if tr2.fts {
+		hits, err := tr2.query(host, "", "archived_gzip_needle_42", 0, 10)
+		if err != nil || len(hits) != 1 {
+			t.Fatalf("FTS search on archived gzip response = %d hits, err=%v; want 1", len(hits), err)
+		}
+	}
+}

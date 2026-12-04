@@ -67,6 +67,23 @@ func TestPendingIndexSurvivesRestart(t *testing.T) {
 	}
 }
 
+func TestFTSQueueReleasesBackingArrayWhenDrained(t *testing.T) {
+	tr, _ := openTraffic(t)
+	if tr.ftsq == nil {
+		t.Skip("no full-text index in this build")
+	}
+	for i := range 32 {
+		tr.record(newFlow("burst.example", "GET", "/item", nil, []byte("burst-item-body")))
+		_ = i
+	}
+	tr.ftsq.wait()
+	tr.ftsq.mu.Lock()
+	defer tr.ftsq.mu.Unlock()
+	if tr.ftsq.jobs != nil || cap(tr.ftsq.jobs) != 0 {
+		t.Fatalf("drained ftsQueue kept backing array: len=%d cap=%d", len(tr.ftsq.jobs), cap(tr.ftsq.jobs))
+	}
+}
+
 func BenchmarkRecordScript(b *testing.B) {
 	tr, err := Open(b.TempDir(), "127.0.0.1:0")
 	if err != nil {

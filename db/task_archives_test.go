@@ -2,10 +2,15 @@ package db
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -466,3 +471,144 @@ func assertArchiveGlobalStats(t *testing.T, d *DB, profileName, skillName, toolN
 		t.Fatalf("archive finding class %q missing", vulnclass)
 	}
 }
+
+type fakeArchiveDriver struct {
+	mu           sync.Mutex
+	queries      []string
+	execQueries  []string
+	execArgs     [][]driver.NamedValue
+	findingOK    bool
+	convOK       bool
+}
+
+func (d *fakeArchiveDriver) Open(string) (driver.Conn, error) { return &fakeArchiveConn{drv: d}, nil }
+
+type fakeArchiveConn struct{ drv *fakeArchiveDriver }
+
+func (c *fakeArchiveConn) Prepare(string) (driver.Stmt, error) { return nil, errors.New("unused") }
+func (c *fakeArchiveConn) Close() error                        { return nil }
+func (c *fakeArchiveConn) Begin() (driver.Tx, error)           { return &fakeArchiveTx{}, nil }
+func (c *fakeArchiveConn) BeginTx(context.Context, driver.TxOptions) (driver.Tx, error) {
+	return &fakeArchiveTx{}, nil
+}
+
+func (c *fakeArchiveConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
+	c.drv.mu.Lock()
+	c.drv.queries = append(c.drv.queries, query)
+	findingOK := c.drv.findingOK
+	convOK := c.drv.convOK
+	c.drv.mu.Unlock()
+	switch {
+	case strings.Contains(query, "FROM information_schema.columns"):
+		return &fakeCaseRows{cols: []string{"column_name", "data_type", "has_default"}}, nil
+	case strings.Contains(query, "FROM findings WHERE id="):
+		return &fakeCaseRows{cols: []string{"exists"}, data: [][]driver.Value{{findingOK}}}, nil
+	case strings.Contains(query, "FROM conversations WHERE id="):
+		return &fakeCaseRows{cols: []string{"exists"}, data: [][]driver.Value{{convOK}}}, nil
+	default:
+		return &fakeCaseRows{}, nil
+	}
+}
+
+func (c *fakeArchiveConn) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	c.drv.mu.Lock()
+	c.drv.execQueries = append(c.drv.execQueries, query)
+	c.drv.execArgs = append(c.drv.execArgs, args)
+	c.drv.mu.Unlock()
+	return driver.RowsAffected(1), nil
+}
+
+type fakeArchiveTx struct{}
+
+func (tx *fakeArchiveTx) Commit() error   { return nil }
+func (tx *fakeArchiveTx) Rollback() error { return nil }
+
+var (
+	fakeArchiveDriverOnce sync.Once
+	fakeArchiveDriverInst = &fakeArchiveDriver{}
+)
+
+func TestTaskArchiveRestoresFindingChildTablesAndSanitizesDanglingLinks(t *testing.T) {
+	fakeArchiveDriverOnce.Do(func() {
+		sql.Register("db_fake_archive_driver", fakeArchiveDriverInst)
+	})
+	fakeArchiveDriverInst.mu.Lock()
+	fakeArchiveDriverInst.queries = nil
+	fakeArchiveDriverInst.execQueries = nil
+	fakeArchiveDriverInst.execArgs = nil
+	fakeArchiveDriverInst.findingOK = false
+	fakeArchiveDriverInst.convOK = false
+	fakeArchiveDriverInst.mu.Unlock()
+
+	sqlDB, err := sql.Open("db_fake_archive_driver", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sqlDB.Close()
+
+	tx, err := sqlDB.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+
+	// All finding child tables must be accepted by insertArchiveRows.
+	for _, table := range []string{
+		"finding_receipts",
+		"findings_events",
+		"finding_cases",
+		"finding_case_members",
+	} {
+		if err := insertArchiveRows(tx, table, json.RawMessage(`[{"id":1}]`)); err != nil {
+			t.Fatalf("insertArchiveRows(%q) failed: %v", table, err)
+		}
+		// Legacy archive with empty/absent table must be a no-op.
+		if err := insertArchiveRows(tx, table, nil); err != nil {
+			t.Fatalf("insertArchiveRows(%q, nil) failed: %v", table, err)
+		}
+	}
+
+	// Escalation with dangling parent_finding must null parent_finding before insert.
+	if err := restoreFindingEscalations(tx, json.RawMessage(`[{"finding_id":10,"parent_finding":999,"status":"candidate"}]`)); err != nil {
+		t.Fatalf("restoreFindingEscalations failed: %v", err)
+	}
+	// Retest with unavailable conversation_id must null conversation_id and emit a warning.
+	warnings, err := restoreFindingRetests(tx, json.RawMessage(`[{"id":1,"finding_id":10,"conversation_id":888,"status":"completed"}]`))
+	if err != nil {
+		t.Fatalf("restoreFindingRetests failed: %v", err)
+	}
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "888") {
+		t.Fatalf("restoreFindingRetests warnings = %v, want warning naming conversation 888", warnings)
+	}
+
+	// Verify sanitized payloads passed to INSERT INTO finding_escalations and finding_retests.
+	fakeArchiveDriverInst.mu.Lock()
+	execQueries := append([]string(nil), fakeArchiveDriverInst.execQueries...)
+	execArgs := append([][]driver.NamedValue(nil), fakeArchiveDriverInst.execArgs...)
+	fakeArchiveDriverInst.mu.Unlock()
+
+	sawEscalation := false
+	sawRetest := false
+	for i, q := range execQueries {
+		if strings.Contains(q, "INSERT INTO finding_escalations") {
+			sawEscalation = true
+			payload, _ := execArgs[i][0].Value.(string)
+			if !strings.Contains(payload, `"parent_finding":null`) {
+				t.Fatalf("finding_escalations payload did not null dangling parent_finding: %s", payload)
+			}
+		}
+		if strings.Contains(q, "INSERT INTO finding_retests") {
+			sawRetest = true
+			payload, _ := execArgs[i][0].Value.(string)
+			if !strings.Contains(payload, `"conversation_id":null`) {
+				t.Fatalf("finding_retests payload did not null unavailable conversation_id: %s", payload)
+			}
+		}
+	}
+	if !sawEscalation || !sawRetest {
+		t.Fatalf("missing expected inserts: escalation=%v retest=%v", sawEscalation, sawRetest)
+	}
+}
+
+// Keep io imported if needed by driver helpers.
+var _ = io.EOF

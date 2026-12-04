@@ -39,7 +39,7 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 					t.taskID = id
 				}
 			}
-			if t.as == nil {
+			if t.as == nil && t.ts != nil && t.ts.DB() != nil {
 				t.as = t.ts.DB().Assets()
 			}
 			if t.as == nil || t.taskID <= 0 {

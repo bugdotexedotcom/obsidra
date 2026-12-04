@@ -262,6 +262,26 @@ func (s *Server) mobileVSPhoneList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(pads), "pads": pads})
 }
 
+var (
+	mobileBootstrapVerifySerial = verifyActiveADBSerial
+	mobileBootstrapRun          = func(s *Server, ctx context.Context, serial, abi string, wantCA, wantFrida bool, revPort int) *mobileBootstrapResult {
+		return s.bootstrapMobileMITMAndFrida(ctx, serial, abi, wantCA, wantFrida, revPort)
+	}
+)
+
+func mobileBootstrapSucceeded(res *mobileBootstrapResult, wantCA, wantFrida bool) bool {
+	if res == nil {
+		return false
+	}
+	if wantCA && !res.CAInstalled {
+		return false
+	}
+	if wantFrida && !res.FridaRunning {
+		return false
+	}
+	return true
+}
+
 func (s *Server) mobileCloudBootstrap(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Serial         string `json:"serial"`
@@ -271,6 +291,11 @@ func (s *Server) mobileCloudBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil || strings.TrimSpace(req.Serial) == "" {
 		writeErr(w, http.StatusBadRequest, "serial is required")
+		return
+	}
+	serial, err := mobileBootstrapVerifySerial(r.Context(), req.Serial)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	wantCA := true
@@ -286,11 +311,12 @@ func (s *Server) mobileCloudBootstrap(w http.ResponseWriter, r *http.Request) {
 		abi = "arm64-v8a"
 	}
 	revPort := 0
-	if strings.Contains(req.Serial, ":") && s.m != nil && s.m.TrafficEnabled() {
+	if strings.Contains(serial, ":") && s.m != nil && s.m.TrafficEnabled() {
 		revPort = 8788
 	}
-	res := s.bootstrapMobileMITMAndFrida(r.Context(), strings.TrimSpace(req.Serial), abi, wantCA, wantFrida, revPort)
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "serial": strings.TrimSpace(req.Serial), "bootstrap": res})
+	res := mobileBootstrapRun(s, r.Context(), serial, abi, wantCA, wantFrida, revPort)
+	ok := mobileBootstrapSucceeded(res, wantCA, wantFrida)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": ok, "serial": serial, "bootstrap": res})
 }
 
 func (s *Server) mobileCloudRTCToken(w http.ResponseWriter, r *http.Request) {

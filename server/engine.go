@@ -134,6 +134,12 @@ type Engine struct {
 	runtimeMu sync.Mutex
 	runtimes  map[string]*taskRuntime
 
+	// rootCtx captures the server/engine lifecycle context from Run /
+	// startDeadlineCoordinator so live budget edits (ExtendTaskTimeout on a
+	// previously unlimited task) can start a deadline coordinator bound to it.
+	rootCtxMu sync.RWMutex
+	rootCtx   context.Context
+
 	// per-task execution context: each planner.Plan / worker.Execute runs under it,
 	// so pausing can CANCEL an in-flight run (not just skip the next one). Recreated
 	// on resume since cancelling is one-shot. Every cancellation carries a named
@@ -270,6 +276,29 @@ func runTaskRoutine(rt *taskRuntime, fn func(context.Context)) {
 	}()
 }
 
+func (e *Engine) rememberRootCtx(ctx context.Context) {
+	if e == nil || ctx == nil {
+		return
+	}
+	e.rootCtxMu.Lock()
+	if e.rootCtx == nil {
+		e.rootCtx = ctx
+	}
+	e.rootCtxMu.Unlock()
+}
+
+func (e *Engine) coordinatorParentCtx() context.Context {
+	if e != nil {
+		e.rootCtxMu.RLock()
+		ctx := e.rootCtx
+		e.rootCtxMu.RUnlock()
+		if ctx != nil {
+			return ctx
+		}
+	}
+	return context.Background()
+}
+
 // StopTask permanently stops every long-lived goroutine and removes all Engine
 // state for a successfully deleted task. The delete barrier remains installed
 // until cleanup finishes, so no new task operation can race the teardown.
@@ -304,6 +333,7 @@ func (e *Engine) StopTask(taskID string) {
 	e.runtimeMu.Unlock()
 
 	e.started.Delete(taskID)
+	e.noResultStarted.Delete(taskID)
 	e.lastAct.Delete(taskID)
 	e.llmCalls.Delete(taskID)
 	e.paused.Delete(taskID)
@@ -314,6 +344,10 @@ func (e *Engine) StopTask(taskID string) {
 	e.stamped.Delete(taskID)
 	e.inflight.Delete(taskID)
 	e.coordStarted.Delete(taskID)
+	e.targetStateStarted.Delete(taskID)
+	e.targetState.Delete(taskID)
+	e.targetEpoch.Delete(taskID)
+	e.reapLast.Delete(taskID)
 	e.deleteMu.Lock()
 	e.deleting.Delete(taskID)
 	e.deleteMu.Unlock()
@@ -632,7 +666,7 @@ func (e *Engine) drainSteer(intentID int64) (string, bool) {
 // to satisfy the check: write the observation, hand off, or say the direction is closed.
 const probedNoWriteNudge = "[acceptance check] You ran probes this run but wrote nothing to the graph: no fact, no asset, no finding. " +
 	"That result is not usable by the next round. Decide now, honestly: (1) if something was observed, record it with record_fact (including a negative result such as \"not injectable\", with the evidence), " +
-	"(2) if an asset or endpoint was found, upsert_asset and anchor it, (3) if the direction is exhausted with nothing to report, say so in one text sentence and stop. " +
+	"(2) if an asset or endpoint was found, insert_assets and anchor it, (3) if the direction is exhausted with nothing to report, say so in one text sentence and stop. " +
 	"Do not invent a finding to satisfy this check, and do not re-run probes whose output you already have."
 
 type steerHooks struct {
@@ -730,13 +764,17 @@ func newWriteGate(nudgeLimit int, stallProbes int64, stallAfter time.Duration) *
 // worker calls (Bash, WebFetch, MCP tools, traffic, search) is a probe: it cost budget
 // without putting a fact, asset or finding in the graph.
 var writeTools = map[string]bool{
-	"report_finding": true, "record_fact": true, "upsert_asset": true, "insert_assets": true,
+	"report_finding": true, "record_fact": true, "insert_assets": true,
 	"record_capability": true, "propose_hypothesis": true, "upsert_hypothesis": true, "record_chain_checkpoint": true,
 	"record_coverage": true, "update_finding_escalation": true, "record_learning": true, "admit_learning": true,
 	"add_hint": true, "add_task_hint": true, "set_goals": true,
 	"prove_goal": true, "goal_met": true, "add_task_scope": true,
 	"bind_finding_traffic": true, "update_finding_report": true,
 }
+
+// InnerHooks exposes the underlying guard HookRunner without steerHooks' parent
+// drainSteer/writeGate/probedNoWriteNudge state, so sub-probes can stay isolated.
+func (h steerHooks) InnerHooks() harness.HookRunner { return h.inner }
 
 func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (bool, string, []byte) {
 	if msg, ok := h.drain(); ok {
@@ -760,7 +798,9 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result []byte, isErr bool) {
 	if h.writeGateReady() {
 		if writeTools[name] {
-			h.gate.wrote.Store(true)
+			if !isErr {
+				h.gate.wrote.Store(true)
+			}
 		} else {
 			h.gate.probed.Store(true)
 			if h.gate.probeCount != nil {
@@ -944,6 +984,7 @@ func (e *Engine) ReadyFor(t *Task) bool {
 // but no-op until an LLM is configured (so a task created while idle picks up
 // automatically once LLM is set from the UI).
 func (e *Engine) Run(ctx context.Context, t *Task) {
+	e.rememberRootCtx(ctx)
 	workers := e.m.Workers()
 	e.deleteMu.RLock()
 	if e.IsDeleting(t.ID) {
@@ -1108,6 +1149,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			if won, err := e.m.SetTaskStatusGuarded(t.ID, "done"); err != nil {
 				log.Printf("[planner] task %s failed to persist completion: %v", t.ID, err)
 			} else if won {
+				e.recordSettlementReview(ctx, t.ID)
 				e.cancelExec(t.ID, agent.AbortGoalMet)
 			}
 		default:
@@ -1248,6 +1290,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	label := fmt.Sprintf("%s · #%d", name, iid)
 	workCtx = intercept.WithTaskContext(workCtx, t.ID, label, taskEmit)
+	workCtx = agent.WithWorkerNotify(workCtx, t.Notify, t.NotifyHint)
 	// nudges is deliberately created outside the model_error retry loop: the empty-turn cap is a total for this intent,
 	// and a retry round must not reset the quota.
 	hooks := steerHooks{
@@ -1450,6 +1493,26 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 // server root, never the HTTP request, so a disconnect cannot strand the run while
 // task pause/delete/shutdown still stops it). Returns an error if the run could not
 // be started; the intent is left untouched in that case.
+// claimPausedIntentForChatSQL atomically transitions a paused intent to running
+// under owner='chat' and refreshes claimed_at/heartbeat_at so startIntentHeartbeat
+// matches WHERE owner='chat' and reaperLoop cannot reclaim an active chat intent.
+const claimPausedIntentForChatSQL = `UPDATE exploration_nodes
+SET state='running', owner='chat', claimed_at=now(), heartbeat_at=now(),
+    blocked_reason=NULL, content_version=content_version+1, completed_at=NULL
+WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='paused'`
+
+func claimPausedIntentForChat(store *db.ExplorationStore, intentID int64) (bool, error) {
+	if store == nil || store.DB() == nil {
+		return false, fmt.Errorf("exploration store unavailable")
+	}
+	res, err := store.DB().Exec(claimPausedIntentForChatSQL, intentID, store.ID())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
 func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64, requestID, message, agentMessage string) error {
 	if !e.beginTaskOperation(t.ID) {
 		return fmt.Errorf("task is being deleted")
@@ -1471,7 +1534,7 @@ func (e *Engine) runDetachedIntent(ctx context.Context, t *Task, intentID int64,
 	if node == nil || node.Kind != db.KindIntent {
 		return fmt.Errorf("intent not found")
 	}
-	changed, err := t.Store.CompareAndSetIntentState(intentID, "paused", "running")
+	changed, err := claimPausedIntentForChat(t.Store, intentID)
 	if err != nil {
 		return err
 	}

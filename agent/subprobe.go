@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -106,9 +105,18 @@ func NewSubprobeTool(runner SubprobeRunner) actool.CoreTool {
 	)
 }
 
+// innerHooksProvider is optionally implemented by wrapper hooks (such as the
+// engine's steerHooks) so a sub-probe can retain the underlying read-only/safety
+// guard hooks without sharing the parent worker's drainSteer, writeGate, or
+// probedNoWriteNudge state.
+type innerHooksProvider interface {
+	InnerHooks() harness.HookRunner
+}
+
 // buildSubprobeRunner wires a lightweight isolated agentcore session for a
 // chain_lead worker's spawn_subprobe calls, sharing the parent worker's proxy,
-// CA cert, sandbox, scope hooks, and read-only traffic/JS tools.
+// CA cert, sandbox, and read-only traffic/JS tools without sharing parent
+// steerHooks/writeGate state.
 func (w *Worker) buildSubprobeRunner(taskID int64, runDir string, hooks harness.HookRunner, baseTools []actool.CoreTool) SubprobeRunner {
 	var seqMu sync.Mutex
 	seq := 0
@@ -117,7 +125,7 @@ func (w *Worker) buildSubprobeRunner(taskID int64, runDir string, hooks harness.
 		seq++
 		subDir := filepath.Join(runDir, fmt.Sprintf("subprobe-%d", seq))
 		seqMu.Unlock()
-		_ = os.MkdirAll(subDir, 0o755)
+		PrepareTaskRunDir(w.workDir, taskID, subDir)
 
 		// Give subprobes only safe execution/read tools (never let subprobes mutate
 		// goals or recursively spawn subprobes).
@@ -153,8 +161,10 @@ func (w *Worker) buildSubprobeRunner(taskID int64, runDir string, hooks harness.
 			NonStreaming:       w.nonStreaming(),
 			MaxTokens:          w.maxTokens(),
 		}
-		if hooks != nil {
-			opts.Hooks = hooks
+		if hp, ok := hooks.(innerHooksProvider); ok {
+			if inner := hp.InnerHooks(); inner != nil {
+				opts.Hooks = inner
+			}
 		}
 		text, _, err := captureRun(ctx, opts, task, nil)
 		return text, err

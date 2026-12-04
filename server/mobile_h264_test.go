@@ -39,6 +39,28 @@ func TestAnnexBParserSplitsChunkedNALs(t *testing.T) {
 	}
 }
 
+func TestAnnexBParserCapsMalformedBufferAndRecovers(t *testing.T) {
+	var got [][]byte
+	p := &annexBParser{onNAL: func(n []byte) { got = append(got, n) }}
+	// Start code followed by 6 MiB of non-Annex-B garbage (no closing start code).
+	p.write([]byte{0, 0, 0, 1, 0x65})
+	chunk := bytes.Repeat([]byte{0xAA}, 512*1024)
+	for i := 0; i < 12; i++ {
+		p.write(chunk)
+		if len(p.buf) > maxAnnexBBufferBytes {
+			t.Fatalf("annexBParser.buf grew to %d bytes, exceeding cap %d", len(p.buf), maxAnnexBBufferBytes)
+		}
+	}
+	// Subsequent valid NAL must still be parsed cleanly.
+	sps := []byte{0, 0, 0, 1, 0x67, 0x42, 0xc0, 0x1f}
+	pps := []byte{0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80}
+	p.write(append(append([]byte(nil), sps...), pps...))
+	p.flush()
+	if len(got) != 2 || !bytes.Equal(got[0], sps) || !bytes.Equal(got[1], pps) {
+		t.Fatalf("parser did not recover after oversized malformed data: got %d NALs", len(got))
+	}
+}
+
 func TestH264HandleNALProducesConfigAndSelfContainedIDR(t *testing.T) {
 	st := &mobileH264Stream{subs: map[chan h264Packet]struct{}{}}
 	ch := make(chan h264Packet, 8)

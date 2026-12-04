@@ -21,6 +21,8 @@ func (t *Traffic) CompactIndex(ctx context.Context, full bool) (CompactResult, e
 	if t == nil || t.db == nil {
 		return CompactResult{}, errors.New("traffic index unavailable")
 	}
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
 	idxPath := filepath.Join(t.dir, "_index", "index.sqlite")
 	var before int64
 	if fi, err := os.Stat(idxPath); err == nil {

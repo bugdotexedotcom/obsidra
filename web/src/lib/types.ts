@@ -67,9 +67,10 @@ export interface CanonicalRoute {
   authority: string;
   method: string;
   path_template: string;
-  auth_requirement?: string;
-  content_types?: string[];
+  content_type?: string;
+  auth_scheme?: string;
   provenance_sources?: string[];
+  first_exchange_id?: string;
   seen_count: number;
   first_seen_at: string;
   last_seen_at: string;
@@ -1102,8 +1103,16 @@ export interface Settings {
   traffic_capture: boolean;
   agent_traffic_binding: boolean; // the agent auto-binds traffic evidence, off by default; does not affect manual binding
   llm_record: boolean; // LLM recording switch (off by default); when off no LLM call is recorded
-  // Test-account provisioning may run without the per-call approval prompt (register/import/verify/email_check only).
+  // Auto-approves test-account provisioning, verification, and credential reveal (get with reveal=true); only delete still asks.
   account_auto_approve?: boolean; // default false
+  // Auto-approves sensitive Playwright browser actions on a held task lease.
+  browser_auto_approve?: boolean; // default false
+  // Global browser flow lists (bare hostnames; redirects followed but never promoted into task scope).
+  browser_flow_hosts?: string;
+  browser_collaborator_host?: string;
+  // Program & egress scope policy.
+  egress_scope_mode?: string; // "warn" | "block"
+  hackerone_username?: string;
   // Web search. brave_key_set / tavily_key_set reflect whether a key is stored
   // (the values are never returned). On PUT, send the corresponding field to set/clear.
   web_search_enabled: boolean;
@@ -1113,6 +1122,22 @@ export interface Settings {
   // write-only: only sent on PUT to store/clear the key.
   brave_search_api_key?: string;
   tavily_search_api_key?: string;
+  // External recon / service_intel provider keys. *_set booleans are read-only presence flags;
+  // *_api_key(s) fields are write-only (omit/null to keep stored value, "" to clear).
+  shodan_keys_set?: boolean;
+  virustotal_keys_set?: boolean;
+  securitytrails_key_set?: boolean;
+  urlscan_key_set?: boolean;
+  leakix_key_set?: boolean;
+  netlas_key_set?: boolean;
+  fofa_key_set?: boolean;
+  shodan_api_keys?: string;
+  virustotal_api_keys?: string;
+  securitytrails_api_key?: string;
+  urlscan_api_key?: string;
+  leakix_api_key?: string;
+  netlas_api_key?: string;
+  fofa_api_key?: string;
   // standalone egress proxy (http/https/socks5) used to reach search endpoints; unrelated to the traffic-recording MITM proxy. empty = direct.
   web_search_proxy?: string;
   // Global egress proxy (http/https/socks5, may include user:pass); all target traffic goes through it. With traffic capture on it is the
@@ -1140,6 +1165,8 @@ export interface Settings {
   notify_public_base_url?: string; // external base address used for finding detail links; empty = messages carry no link
   notify_digest_interval_min?: number; // digest mode period in minutes, default 30
 }
+
+export type SettingsPatch = Partial<Settings>;
 
 // ---- Finding IM push ----
 

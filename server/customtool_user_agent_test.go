@@ -44,6 +44,7 @@ func TestRunHTTPToolCustomUserAgent(t *testing.T) {
 
 func captureCustomToolUserAgent(t *testing.T, headers map[string]string) string {
 	t.Helper()
+	allowLoopbackCustomTool(t)
 
 	userAgents := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

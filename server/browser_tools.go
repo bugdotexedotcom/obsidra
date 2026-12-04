@@ -864,6 +864,12 @@ func (s *Server) browserSessionNavigate(ctx context.Context, runInfo agent.RunIn
 	if gateFail, allowed := browserSessionTrafficGate(action, row, stack); !allowed {
 		return gateFail, nil
 	}
+	gate := s.m.BrowserNavigationGate(runInfo.TaskID)
+	return s.browserSessionNavigateChecked(ctx, runInfo, row, args, stack, gate)
+}
+
+func (s *Server) browserSessionNavigateChecked(ctx context.Context, runInfo agent.RunInfo, row browserLeaseRow, args browserSessionArgs, stack *browserSessionStack, gate browser.NavigationGate) (actool.Result, error) {
+	const action = "navigate"
 	target, err := url.Parse(strings.TrimSpace(args.URL))
 	if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" {
 		return browserSessionError(action, "browser_session navigation requires an http or https URL"), nil
@@ -871,14 +877,25 @@ func (s *Server) browserSessionNavigate(ctx context.Context, runInfo agent.RunIn
 	if args.Download && len(args.Fill) > 0 {
 		return browserSessionError(action, "a download navigation cannot carry form fills; issue them as separate requests"), nil
 	}
-	gate := s.m.BrowserNavigationGate(runInfo.TaskID)
 
 	authAction := ""
 	if args.Download {
-		// Downloads always require explicit authorization; the gate's
-		// download kind says so before any request is considered.
-		if _, err := gate.Check(ctx, target, browser.KindDownload); err != nil {
+		// Downloads are asset-gate enforced first, then require explicit
+		// authorization; an out-of-scope host is refused pre-request even
+		// when browser_auto_approve is enabled.
+		decision, err := gate.Check(ctx, target, browser.KindDownload)
+		if err != nil {
 			return browserSessionError(action, "the download gate is unavailable, so the request was refused"), nil
+		}
+		if decision.Outcome == browser.OutcomeOutOfScope {
+			return browserSessionJSON(map[string]any{
+				"action": action, "status": "refused", "outcome": browser.OutcomeOutOfScope,
+				"host": decision.Host, "url": target.String(),
+				"reason": "agent-initiated download from " + decision.Host + " is outside the task's asset scope, so the request was not sent",
+			}, true)
+		}
+		if decision.Outcome != browser.OutcomeApprovalRequired && !decision.Allowed {
+			return browserSessionError(action, "the download target has no usable host, so the request was not sent"), nil
 		}
 		authAction = browserSessionDownloadAction
 	} else {
@@ -911,7 +928,7 @@ func (s *Server) browserSessionNavigate(ctx context.Context, runInfo agent.RunIn
 		}
 	}
 
-	client := s.browserSessionHTTPClient()
+	client := s.browserSessionHTTPClient(runInfo.TaskID)
 	if args.Download {
 		return s.browserSessionPerformDownload(ctx, row, stack, gate, target, client)
 	}
@@ -1033,18 +1050,35 @@ func (s *Server) browserSessionAuthorize(ctx context.Context, runInfo agent.RunI
 // proxy's per-connection upstream binding does not follow), so one fresh
 // connection per request keeps every hop bound to its own target origin,
 // exactly like a browser's per-origin connection pools.
-func (s *Server) browserSessionHTTPClient() *http.Client {
+func (s *Server) browserSessionHTTPClient(taskID int64) *http.Client {
 	transport := &http.Transport{DisableKeepAlives: true}
-	if trafficStore := s.m.Traffic(); trafficStore != nil {
-		if proxyURL, err := url.Parse(trafficStore.ProxyAddr()); err == nil {
+	var proxyRaw, caPath string
+	if s != nil && s.m != nil {
+		if taskID > 0 {
+			if addr, ca, ok := s.m.TaskProxy(taskID); ok && strings.TrimSpace(addr) != "" {
+				proxyRaw = "http://" + strings.TrimSpace(addr)
+				caPath = ca
+			}
+		}
+		if proxyRaw == "" {
+			if trafficStore := s.m.Traffic(); trafficStore != nil {
+				proxyRaw = trafficStore.ProxyAddr()
+				caPath = trafficStore.CACertPath()
+			}
+		}
+	}
+	if proxyRaw != "" {
+		if proxyURL, err := url.Parse(proxyRaw); err == nil {
 			transport.Proxy = http.ProxyURL(proxyURL)
-			if pem, readErr := os.ReadFile(trafficStore.CACertPath()); readErr == nil {
-				pool, poolErr := x509.SystemCertPool()
-				if poolErr != nil {
-					pool = x509.NewCertPool()
-				}
-				if pool.AppendCertsFromPEM(pem) {
-					transport.TLSClientConfig = &tls.Config{RootCAs: pool}
+			if caPath != "" {
+				if pem, readErr := os.ReadFile(caPath); readErr == nil {
+					pool, poolErr := x509.SystemCertPool()
+					if poolErr != nil {
+						pool = x509.NewCertPool()
+					}
+					if pool.AppendCertsFromPEM(pem) {
+						transport.TLSClientConfig = &tls.Config{RootCAs: pool}
+					}
 				}
 			}
 		}

@@ -115,7 +115,11 @@ func (q *ftsQueue) run() {
 			return
 		}
 		j := q.jobs[0]
+		q.jobs[0] = ftsJob{}
 		q.jobs = q.jobs[1:]
+		if len(q.jobs) == 0 {
+			q.jobs = nil
+		}
 		q.mu.Unlock()
 
 		q.index(j)

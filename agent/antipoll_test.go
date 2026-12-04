@@ -1,8 +1,16 @@
 package agent
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"obsidra-sdk/llm"
+	"obsidra/db"
 )
 
 // TestPollLoopDetectedOnRepeatedIdenticalPollsWithSleep: three identical read-only
@@ -61,5 +69,47 @@ func TestPollLoopResetOnWriteAndOnError(t *testing.T) {
 	}
 	if !strings.Contains(ErrPollLoopDetected.Error(), "polling loop") {
 		t.Fatal("error message must name the polling loop")
+	}
+}
+
+func TestWorkerExecuteCancelsOnPollLoop(t *testing.T) {
+	oldAug := CurrentToolAugment()
+	oldRes := CurrentToolResolve()
+	t.Cleanup(func() {
+		SetToolAugment(oldAug)
+		SetToolResolve(oldRes)
+	})
+	SetToolAugment(nil)
+	SetToolResolve(nil)
+
+	var turns atomic.Int32
+	prov := captureUsageProvider{stream: func(_ context.Context, yield func(llm.StreamEvent, error) bool) {
+		n := turns.Add(1)
+		// Repeat identical read-only Bash poll + sleep 0 across turns.
+		// Without antipoll wiring, this runs until turn 10.
+		if n <= 10 {
+			yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: fmt.Sprintf("sleep-%d", n), ToolName: "Bash"}, nil)
+			yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: `{"command":"sleep 0"}`}, nil)
+			yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: fmt.Sprintf("poll-%d", n), ToolName: "Bash"}, nil)
+			yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: `{"command":"echo status_queued"}`}, nil)
+			yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "tool_use"}, nil)
+			return
+		}
+		yield(llm.StreamEvent{Type: llm.SETextDelta, Text: "finally gave up"}, nil)
+		yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "end_turn"}, nil)
+	}}
+
+	intent := &db.Node{
+		ID:      101,
+		Kind:    db.KindIntent,
+		Payload: json.RawMessage(`{"summary":"poll status endpoint"}`),
+	}
+	w := NewWorker(prov, "test-model", t.TempDir(), nil, 0, 12)
+	_, _, err := w.Execute(context.Background(), "work#1", 55, nil, nil, intent, nil, nil, nil, nil)
+	if !errors.Is(err, ErrPollLoopDetected) {
+		t.Fatalf("Worker.Execute err = %v, want ErrPollLoopDetected (turns=%d)", err, turns.Load())
+	}
+	if turns.Load() >= 6 {
+		t.Fatalf("worker ran %d turns before stopping poll loop, expected <= 4", turns.Load())
 	}
 }

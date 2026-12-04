@@ -283,10 +283,17 @@ func (t *Traffic) CapturedAuthArtifacts(ctx context.Context, since time.Time, li
 		limit = 1000
 	}
 	rows, err := t.db.QueryContext(ctx, `
-SELECT e.id, e.host, e.method, COALESCE(e.url_template, e.url), e.status, b.req_head, b.resp_body
+SELECT e.id, e.host, e.method, COALESCE(e.url_template, e.url), e.status,
+       b.req_head, COALESCE(b.resp_head, ''), b.resp_body, COALESCE(b.resp_blob, '')
 FROM exchanges e JOIN exchange_bodies b ON b.id = e.id
 WHERE e.ts >= ? AND e.status IN (200, 201)
-  AND (b.req_head LIKE '%Authorization:%' OR b.req_head LIKE '%Cookie:%' OR CAST(b.resp_body AS TEXT) LIKE '{%')
+  AND (b.req_head LIKE '%Authorization:%'
+       OR b.req_head LIKE '%Cookie:%'
+       OR b.req_head LIKE '%X-API-Key:%'
+       OR b.req_head LIKE '%X-Auth-Token:%'
+       OR b.req_head LIKE '%X-Session-Token:%'
+       OR LOWER(COALESCE(e.content_type, '')) LIKE '%json%'
+       OR b.resp_head LIKE '%json%')
 ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 	if err != nil {
 		return nil, err
@@ -295,13 +302,14 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 
 	var out []CapturedAuthArtifact
 	for rows.Next() {
-		var exID, host, method, urlTpl, reqHead string
+		var exID, host, method, urlTpl, reqHead, respHead, respBlob string
 		var status int
 		var respBody []byte
-		if err := rows.Scan(&exID, &host, &method, &urlTpl, &status, &reqHead, &respBody); err != nil {
+		if err := rows.Scan(&exID, &host, &method, &urlTpl, &status, &reqHead, &respHead, &respBody, &respBlob); err != nil {
 			return out, err
 		}
-		if art := ExtractAuthArtifactFromExchange(host, exID, method, urlTpl, status, reqHead, respBody); art != nil {
+		decodedResp := t.decodeStoredBody(respHead, respBody, respBlob, maxIndexBody)
+		if art := ExtractAuthArtifactFromExchange(host, exID, method, urlTpl, status, reqHead, decodedResp); art != nil {
 			out = append(out, *art)
 		}
 	}

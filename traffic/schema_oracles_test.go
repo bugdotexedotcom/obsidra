@@ -43,3 +43,41 @@ func TestCapturedSchemaOraclesExtractsRequiredFields(t *testing.T) {
 		t.Fatalf("fields not extracted: %+v", kinds)
 	}
 }
+
+func TestCapturedSchemaOraclesGzipAndNewestLastSeen(t *testing.T) {
+	tr, _ := openTraffic(t)
+	defer tr.Close()
+
+	gz := gzipBytesForTest(t, []byte(`{"error":"field_required","field":"binding_digest"}`))
+	olderTS := time.Now().Add(-10 * time.Minute).Unix()
+	newerTS := time.Now().Add(-1 * time.Minute).Unix()
+
+	for _, row := range []struct {
+		id string
+		ts int64
+	}{
+		{"oracle-old", olderTS},
+		{"oracle-new", newerTS},
+	} {
+		if _, err := tr.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)`, row.id, row.ts, "oracle.gzip.test", "POST", "/v1/bind", "https://oracle.gzip.test/v1/bind", 422, "application/json", 0, len(gz), ""); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tr.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,req_body,resp_head,resp_body)
+VALUES(?,?,?,?,?)`, row.id, "POST /v1/bind HTTP/1.1\nHost: oracle.gzip.test\n", nil,
+			"HTTP 422\nContent-Type: application/json\nContent-Encoding: gzip\n", gz); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	oracles, err := tr.CapturedSchemaOracles(context.Background(), time.Now().Add(-time.Hour), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(oracles) != 1 || oracles[0].Field != "binding_digest" || oracles[0].OracleKind != "field_required" {
+		t.Fatalf("oracles = %+v, want 1 binding_digest field_required", oracles)
+	}
+	if oracles[0].LastSeen.Unix() != newerTS {
+		t.Fatalf("LastSeen = %d, want newest %d (older was %d)", oracles[0].LastSeen.Unix(), newerTS, olderTS)
+	}
+}

@@ -2,10 +2,12 @@
 
 import * as React from "react";
 
+import { toast } from "sonner";
+
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { sseUrl } from "@/lib/api";
+import { api, sseUrl } from "@/lib/api";
 import { MOCK } from "@/lib/mock/enabled";
 import type { LogLine } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -85,6 +87,9 @@ export default function LogsPage() {
   const stick = React.useRef(true);
   const pausedRef = React.useRef(false);
   pausedRef.current = paused;
+  // Once the backend reports has_more === false, stop re-enabling "Load earlier logs"
+  // whenever minDbId shifts from prepending older rows or receiving live frames.
+  const historyExhaustedRef = React.useRef(false);
 
   // Minimum db_id seen — used as the cursor for loading older history.
   const minDbId = React.useMemo(() => {
@@ -115,19 +120,18 @@ export default function LogsPage() {
     return () => es.close();
   }, []);
 
-  // Mark "has more" once we have any db_id in view.
+  // Mark "has more" once we have any db_id in view, unless history was already exhausted.
   React.useEffect(() => {
-    if (minDbId > 1) setHasMore(true);
+    if (!historyExhaustedRef.current && minDbId > 1) {
+      setHasMore(true);
+    }
   }, [minDbId]);
 
   async function loadOlderHistory() {
     if (loadingHistory) return;
     setLoadingHistory(true);
     try {
-      const params = minDbId > 0 ? `?before=${minDbId}&limit=200` : `?limit=200`;
-      const res = await fetch(`/api/logs/history${params}`);
-      if (!res.ok) return;
-      const data = (await res.json()) as { items: LogLine[]; has_more: boolean };
+      const data = await api.logsHistory(minDbId > 0 ? minDbId : undefined, 200);
       if (data.items?.length) {
         // Assign synthetic seq numbers below current minimum to keep dedup working.
         setLines((prev) => {
@@ -148,7 +152,13 @@ export default function LogsPage() {
           return deduped.slice(-5000);
         });
       }
-      setHasMore(data.has_more ?? false);
+      const more = Boolean(data.has_more);
+      if (!more) {
+        historyExhaustedRef.current = true;
+      }
+      setHasMore(more);
+    } catch (err) {
+      toast.error(`Failed to load earlier logs: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setLoadingHistory(false);
     }
@@ -214,7 +224,16 @@ export default function LogsPage() {
           >
             {paused ? "Paused" : "Pause"}
           </Button>
-          <Button size="sm" variant="outline" className="h-8" onClick={() => setLines([])}>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-8"
+            onClick={() => {
+              historyExhaustedRef.current = false;
+              setHasMore(false);
+              setLines([]);
+            }}
+          >
             Clear
           </Button>
           <span className="ml-auto text-xs text-muted-foreground">

@@ -33,8 +33,14 @@ import (
 	actool "obsidra-sdk/tool"
 )
 
-const protocolVersion = "2025-06-18"
-const legacySSEProtocolVersion = "2024-11-05"
+const (
+	protocolVersion          = "2025-06-18"
+	legacySSEProtocolVersion = "2024-11-05"
+	maxSSELineBytes          = 4 << 20
+	maxJSONResponseBytes     = 16 << 20
+)
+
+var legacyPOSTTimeout = 60 * time.Second
 
 // ToolName mirrors mcp.ToolName so remote tools share the mcp__server__tool scheme.
 func ToolName(server, name string) string { return "mcp__" + server + "__" + name }
@@ -314,9 +320,57 @@ func NewSSE(ctx context.Context, server, sseURL string, headers map[string]strin
 	return c, nil
 }
 
-func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	return strings.EqualFold(a.Scheme, b.Scheme) &&
+		strings.EqualFold(a.Hostname(), b.Hostname()) &&
+		effectivePort(a) == effectivePort(b)
+}
+
+func readBoundedLine(r *bufio.Reader, maxBytes int) (string, error) {
+	var buf []byte
 	for {
-		line, err := r.ReadString('\n')
+		frag, err := r.ReadSlice('\n')
+		if len(buf)+len(frag) > maxBytes {
+			return "", fmt.Errorf("mcp sse line exceeds %d bytes", maxBytes)
+		}
+		buf = append(buf, frag...)
+		if err == nil {
+			return string(buf), nil
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if errors.Is(err, io.EOF) && len(buf) > 0 {
+			return string(buf), nil
+		}
+		return "", err
+	}
+}
+
+func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
+	baseURL, err := url.Parse(base)
+	if err != nil || baseURL.Scheme == "" || baseURL.Host == "" {
+		return "", fmt.Errorf("mcp sse base URL invalid: %q", base)
+	}
+	for {
+		line, err := readBoundedLine(r, maxSSELineBytes)
 		if err != nil {
 			return "", fmt.Errorf("mcp sse endpoint: %w", err)
 		}
@@ -332,21 +386,18 @@ func readSSEEndpoint(r *bufio.Reader, base string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("mcp sse endpoint URL: %w", err)
 		}
-		if !u.IsAbs() {
-			b, err := url.Parse(base)
-			if err != nil {
-				return "", err
-			}
-			candidate = b.ResolveReference(u).String()
+		resolved := baseURL.ResolveReference(u)
+		if !sameOrigin(baseURL, resolved) {
+			return "", fmt.Errorf("mcp sse endpoint %q is cross-origin relative to %q", resolved.String(), base)
 		}
-		return candidate, nil
+		return resolved.String(), nil
 	}
 }
 
 func (c *Client) readLegacySSE(r *bufio.Reader) {
 	defer close(c.streamDone)
 	for {
-		line, err := r.ReadString('\n')
+		line, err := readBoundedLine(r, maxSSELineBytes)
 		if err != nil {
 			if !errors.Is(err, context.Canceled) {
 				select {
@@ -653,7 +704,7 @@ func (c *Client) roundTrip(ctx context.Context, body rpcRequest, expectResp bool
 		return parseSSE(resp.Body, body.ID)
 	}
 	var out rpcResponse
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxJSONResponseBytes)).Decode(&out); err != nil {
 		return nil, fmt.Errorf("mcp: decode json response: %w", err)
 	}
 	return &out, nil
@@ -683,7 +734,13 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 			c.pendingMu.Unlock()
 		}()
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.messageURL, bytes.NewReader(data))
+	postCtx := ctx
+	if c.http == nil || c.http.Timeout == 0 {
+		var cancel context.CancelFunc
+		postCtx, cancel = context.WithTimeout(ctx, legacyPOSTTimeout)
+		defer cancel()
+	}
+	req, err := http.NewRequestWithContext(postCtx, http.MethodPost, c.messageURL, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}
@@ -709,6 +766,13 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 		return response, nil
 	case err := <-c.streamErr:
 		return nil, fmt.Errorf("mcp sse stream: %w", err)
+	case <-c.streamDone:
+		select {
+		case err := <-c.streamErr:
+			return nil, fmt.Errorf("mcp sse stream: %w", err)
+		default:
+			return nil, errors.New("mcp sse stream closed")
+		}
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -718,7 +782,7 @@ func (c *Client) legacyRoundTrip(ctx context.Context, body rpcRequest, expectRes
 // response matching wantID (server-to-client requests/notifications are skipped).
 func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 0, 64*1024), 8*1024*1024)
+	sc.Buffer(make([]byte, 0, 64*1024), maxSSELineBytes)
 	var dataBuf strings.Builder
 	flush := func() (*rpcResponse, bool) {
 		if dataBuf.Len() == 0 {
@@ -744,7 +808,11 @@ func parseSSE(r io.Reader, wantID int) (*rpcResponse, error) {
 			continue
 		}
 		if strings.HasPrefix(line, "data:") {
-			dataBuf.WriteString(strings.TrimSpace(line[len("data:"):]))
+			chunk := strings.TrimSpace(line[len("data:"):])
+			if dataBuf.Len()+len(chunk) > maxJSONResponseBytes {
+				return nil, fmt.Errorf("mcp: event payload exceeds %d bytes", maxJSONResponseBytes)
+			}
+			dataBuf.WriteString(chunk)
 		}
 	}
 	if resp, ok := flush(); ok {

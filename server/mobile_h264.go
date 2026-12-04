@@ -196,10 +196,12 @@ func (st *mobileH264Stream) handleNAL(nal []byte) {
 	}
 }
 
+const maxAnnexBBufferBytes = 4 << 20
+
 // annexBParser splits a streaming H.264 Annex-B byte feed into complete NAL units.
 type annexBParser struct {
-	buf    []byte
-	onNAL  func([]byte)
+	buf   []byte
+	onNAL func([]byte)
 }
 
 func (p *annexBParser) write(chunk []byte) {
@@ -223,6 +225,11 @@ func (p *annexBParser) write(chunk []byte) {
 		}
 		next := findStartCode(p.buf, scLen)
 		if next < 0 {
+			if len(p.buf) > maxAnnexBBufferBytes {
+				// Drop malformed non-Annex-B accumulation, keeping up to 3 trailing
+				// bytes so a split start code on the next chunk is still recognized.
+				p.buf = append(p.buf[:0], p.buf[len(p.buf)-3:]...)
+			}
 			return
 		}
 		nal := append([]byte(nil), p.buf[:next]...)

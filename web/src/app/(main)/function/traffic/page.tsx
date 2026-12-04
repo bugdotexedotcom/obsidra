@@ -392,7 +392,8 @@ export default function TrafficPage() {
       })
       .catch((e) => {
         // Keep the confirmation open so the user can retry a failed deletion.
-        if (mode === "all") toast.error(`Clear failed: ${(e as Error).message}`);
+        const verb = mode === "all" ? "Clear" : "Delete";
+        toast.error(`${verb} failed: ${(e as Error).message}`);
       })
       .finally(() => setDeleting(false));
   };

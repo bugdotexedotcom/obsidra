@@ -43,15 +43,16 @@ type ToolSeed struct {
 // as before. Only obsidra's own domain tools enter the table.
 func builtinToolsByAgent() map[string][]actool.CoreTool {
 	ts := NewToolSet(nil, "")
+	// Seed analyze_image in the DB tool catalog for both mainagent and worker;
+	// runtime inclusion is still gated by visionAnalyze != nil.
+	ts.SetVisionAnalyzer(func(context.Context, string, string) (string, error) { return "", nil })
 	return map[string][]actool.CoreTool{
-		"mainagent": append(ts.MainAgentTools(), ts.obsidraTestAccount()),
+		"mainagent": ts.MainAgentTools(),
 		"planner":   ts.PlannerTools(),
 		"worker":    ts.WorkerTools(),
-		// goals (the goal decomposer) binds set_goals + set_constraints by default: they
-		// write the decomposed goals and extracted operation constraints into the DB. It
-		// shares the same managed tools as mainagent; the web UI can edit the
-		// description/schema and check them per agent.
-		"goals": {ts.setGoals(), ts.setConstraints()},
+		// goals (the goal decomposer) binds set_goals + set_constraints + add_task_scope
+		// by default so AugmentTools("goals", ...) keeps the scope-registration tool.
+		"goals": {ts.setGoals(), ts.setConstraints(), ts.addTaskScope()},
 		// auto binds the vulnerability reporting + asset management tools by default;
 		// other domain tools can be checked in the UI as needed. New databases are seeded
 		// from here; older ones are migrated by seedAutoDefaultBindings.

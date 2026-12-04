@@ -3,12 +3,14 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"obsidra-sdk/agentcore"
@@ -101,6 +103,68 @@ type Worker struct {
 	// maxTokensFn resolves the per-reply output cap in tokens, on the same
 	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
 	maxTokensFn func() int
+	// notify / notifyHint wake the planner when worker tools like propose_hypothesis
+	// or record_capability write leads mid-run. Guarded by notifyMu for concurrent runs.
+	notifyMu   sync.RWMutex
+	notify     func()
+	notifyHint func([]string)
+}
+
+type workerNotifyKey struct{}
+
+type workerNotifyCallbacks struct {
+	notify     func()
+	notifyHint func([]string)
+}
+
+// WithWorkerNotify attaches per-task planner wake callbacks to ctx so worker tools
+// (propose_hypothesis, record_capability, add_hint) wake the planner without mutating
+// shared Worker fields across tasks.
+func WithWorkerNotify(ctx context.Context, notify func(), notifyHint func([]string)) context.Context {
+	if notify == nil && notifyHint == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, workerNotifyKey{}, workerNotifyCallbacks{
+		notify:     notify,
+		notifyHint: notifyHint,
+	})
+}
+
+// SetNotify wires the generic planner-wake callback on this Worker.
+func (w *Worker) SetNotify(fn func()) {
+	w.notifyMu.Lock()
+	w.notify = fn
+	w.notifyMu.Unlock()
+}
+
+// SetNotifyHint wires the hint/lead planner-wake callback on this Worker.
+func (w *Worker) SetNotifyHint(fn func([]string)) {
+	w.notifyMu.Lock()
+	w.notifyHint = fn
+	w.notifyMu.Unlock()
+}
+
+func (w *Worker) wireNotifyCallbacks(ctx context.Context, tsx *ToolSet) {
+	if tsx == nil {
+		return
+	}
+	w.notifyMu.RLock()
+	notifyFn, notifyHintFn := w.notify, w.notifyHint
+	w.notifyMu.RUnlock()
+	if cb, ok := ctx.Value(workerNotifyKey{}).(workerNotifyCallbacks); ok {
+		if cb.notify != nil {
+			notifyFn = cb.notify
+		}
+		if cb.notifyHint != nil {
+			notifyHintFn = cb.notifyHint
+		}
+	}
+	if notifyFn != nil {
+		tsx.SetNotify(notifyFn)
+	}
+	if notifyHintFn != nil {
+		tsx.SetNotifyHint(notifyHintFn)
+	}
 }
 
 // WorkerSessionID returns the stable transcript key used by a worker intent.
@@ -525,6 +589,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetOwnerNode(intent.ID)            // assets this worker discovers anchor to its intent → visible to the task
 	tsx.SetEnrich(enr)                     // async DNS/HTTP auto-completion for assets this worker writes
 	tsx.SetNotifyFinding(notifyFinding)    // wake the planner on the spot when report_finding persists, carrying "which intent + finding"
+	w.wireNotifyCallbacks(ctx, tsx)        // wake the planner when propose_hypothesis / record_capability / add_hint persists leads
 	tsx.SetVisionAnalyzer(w.visionAnalyze) // analyze_image, only when a vision profile is wired
 	tsx.SetOOB(w.oob)                      // oob_create/oob_hits, only when a collaborator is wired
 	tsx.SetHuntMemory(w.huntMemory)        // hunt_memory recall, only when memory is wired
@@ -555,7 +620,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The run-wide intent is not the current tool action. Do not forward it or
 	// inherit a parent run's background into the action reviewer.
 	ctx = intercept.WithReviewContext(ctx, runDir, intercept.ReviewBackground{})
-	overview := renderWorkerGraphOverview(tsx.graphOverviewData())
+	var overview string
+	if ts != nil {
+		overview = renderWorkerGraphOverview(tsx.graphOverviewData())
+	}
 	tierTimeout, tierCompactionWin, poolPref := TierBudget(tier, w.runTimeout, w.compactionWindow())
 	ctx = llmpool.WithPreference(ctx, poolPref)
 	// The task-level deadline (injected through ctx) clamps this run's wall-clock budget
@@ -572,15 +640,17 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if w.lessonsBlock != "" {
 		sysBody += "\n\n" + frameLessonsBlock(w.lessonsBlock)
 	}
-	if w.wantConstraints() {
+	if w.wantConstraints() && ts != nil {
 		sysBody += constraintBlock(ts) // operation constraints (if any) injected into the system prompt; the worker complies strictly while executing
 	}
 	// Intent block → auto-routed offensive skill digest → tier contract → intent-anchored asset block → startup instruction.
 	sysBody += renderIntentTask(intent)
 	sysBody += routeWorkerSkillsBlock(intent)
 	sysBody += tierGuidanceBlock(tier)
-	if cpBlock := renderContinuationCheckpointBlock(ts, intent); cpBlock != "" {
-		sysBody += cpBlock
+	if ts != nil {
+		if cpBlock := renderContinuationCheckpointBlock(ts, intent); cpBlock != "" {
+			sysBody += cpBlock
+		}
 	}
 	// State the wall-clock budget up front: without it the worker only discovers the
 	// limit when Bash disappears in the wrap-up phase.
@@ -692,10 +762,21 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	if w.tx != nil { // persist raw LLM conversation; one file per worked intent
 		opts.Transcript = w.tx
-		opts.SessionID = WorkerSessionID(ts.ID(), intent.ID)
+		opts.SessionID = WorkerSessionID(explorationID(ts), intent.ID)
 	}
 	intentID := intent.ID
+	pollDetector := newPollLoopDetector()
+	runCtx, runCancel := context.WithCancelCause(ctx)
+	defer runCancel(nil)
 	emitWrap := func(r db.Activity) {
+		switch r.Kind {
+		case "tool_use":
+			pollDetector.onToolUse(r.ToolUseID, r.Tool, r.Detail)
+		case "tool_result":
+			if pollDetector.onToolResult(r.ToolUseID, r.Detail, r.IsError) {
+				runCancel(ErrPollLoopDetected)
+			}
+		}
 		if emit != nil {
 			r.NodeID, r.Worker = &intentID, name
 			emit(r)
@@ -710,7 +791,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 
 	// Experimental feature: when on, noa takes over context compression (archives consolidated under <workDir>/noa/<SessionID>, persisted).
-	noaSession := WorkerSessionID(ts.ID(), intent.ID)
+	noaSession := WorkerSessionID(explorationID(ts), intent.ID)
 	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
@@ -749,8 +830,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// enters the wrap-up phase on the live ctx, so a run whose tool overran the budget
 	// still settles (no external hard-timeout backstop needed). ctx itself carries only
 	// pause / planner kill / shutdown, which the engine distinguishes and re-queues/stops.
-	roundText, reason, err := captureRunSession(ctx, s, input, emitWrap)
-	if reason == harness.ReasonTimeout || reason == harness.ReasonMaxTurns {
+	roundText, reason, err := captureRunSession(runCtx, s, input, emitWrap)
+	if errors.Is(context.Cause(runCtx), ErrPollLoopDetected) {
+		if ts != nil {
+			harvestStrandedRunDirArtifacts(ts, intent.ID, runDir)
+			harvestFallbackChainCheckpoint(ts, intent.ID, roundText, tsx.Writes())
+		}
+		return reason, tsx.Writes(), ErrPollLoopDetected
+	}
+	if ts != nil && (reason == harness.ReasonTimeout || reason == harness.ReasonMaxTurns) {
 		harvestStrandedRunDirArtifacts(ts, intent.ID, runDir)
 		harvestFallbackChainCheckpoint(ts, intent.ID, roundText, tsx.Writes())
 	}

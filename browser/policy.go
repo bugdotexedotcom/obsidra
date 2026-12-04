@@ -124,8 +124,9 @@ func NewPolicyGate(deps PolicyGateDeps) *PolicyGate {
 //     open-redirect proof is complete at the header.
 //   - subresource: proceeds and is recorded as an observation by the caller;
 //     never promoted into scope.
-//   - download: always requires explicit authorization; the caller must run
-//     the approval flow before performing it.
+//   - download: asset-gate enforced like a navigation (an out-of-scope host is
+//     refused pre-request), then always requires explicit authorization; the
+//     caller must run the approval flow before performing it.
 func (g *PolicyGate) Check(ctx context.Context, target *url.URL, kind string) (Decision, error) {
 	if target == nil {
 		return Decision{}, errors.New("browser policy: navigation target is required")
@@ -163,6 +164,13 @@ func (g *PolicyGate) Check(ctx context.Context, target *url.URL, kind string) (D
 	case KindSubresource:
 		return Decision{Allowed: true, Outcome: OutcomeAllowed, Host: host}, nil
 	case KindDownload:
+		// A download is still a request the engine sends, so the asset gate
+		// decides first: an out-of-scope host is refused pre-request exactly
+		// like a navigation, never merely "approved". Only an in-scope target
+		// reaches the explicit-authorization step.
+		if !g.inScope(target) {
+			return Decision{Allowed: false, Outcome: OutcomeOutOfScope, Host: host}, nil
+		}
 		return Decision{Allowed: false, Outcome: OutcomeApprovalRequired, Host: host}, nil
 	default:
 		return Decision{}, fmt.Errorf("browser policy: unknown request kind %q", kind)

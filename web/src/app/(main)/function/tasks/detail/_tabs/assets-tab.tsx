@@ -361,31 +361,41 @@ export function AssetsTab({ taskId }: { taskId: string }) {
   const assetsRequestRef = React.useRef(0);
   const dslMode = query.trim() !== "";
 
-  React.useEffect(() => {
+  // Batch tab/query/size changes with page reset so switching tabs never triggers
+  // an intermediate fetch against the previous tab's page or DSL query.
+  const handleTabChange = React.useCallback((nextTab: NewAssetType) => {
+    setTab(nextTab);
+    setQuery("");
+    setDslError("");
     setPage(0);
     setRows([]);
     setLoaded(false);
   }, []);
 
-  // Switching type tabs resets the search (DSL fields differ per type; matches
-  // the global asset view).
-  // biome-ignore lint/correctness/useExhaustiveDependencies: tab changes intentionally reset tab-local controls.
-  React.useEffect(() => {
-    setQuery("");
-    setDslError("");
-  }, [tab]);
+  const handleQueryChange = React.useCallback((nextQuery: string) => {
+    setQuery(nextQuery);
+    setPage(0);
+  }, []);
 
-  // Query / tab / page-size changes restart server pagination.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: these controls intentionally reset server pagination.
-  React.useEffect(() => setPage(0), [tab, size, query]);
+  const handleSizeChange = React.useCallback((nextSize: number) => {
+    setSize(nextSize);
+    setPage(0);
+  }, []);
+
+  // biome-ignore lint/correctness/useExhaustiveDependencies: taskId changes reset task-local pagination and rows.
+  React.useEffect(() => {
+    setPage(0);
+    setRows([]);
+    setLoaded(false);
+  }, [taskId]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
   React.useEffect(() => {
     let active = true;
     const dsl = query.trim();
-    const request = ++assetsRequestRef.current;
-    const load = async () => {
-      setLoading(true);
+    const load = async (showSpinner: boolean) => {
+      const request = ++assetsRequestRef.current;
+      if (showSpinner) setLoading(true);
       try {
         // The search always stays within this task's assets: taskAssets and
         // searchTaskAssets both pin task_id server-side.
@@ -407,7 +417,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           setDslError(message);
           setRows([]);
           setTotal(0);
-        } else {
+        } else if (showSpinner) {
           toast.error(`Failed to load task assets: ${message}`);
         }
       } finally {
@@ -417,9 +427,9 @@ export function AssetsTab({ taskId }: { taskId: string }) {
         }
       }
     };
-    // Debounce DSL keystrokes; plain (re)loads and polling run immediately.
-    const debounce = setTimeout(() => void load(), dsl ? 400 : 0);
-    const timer = setInterval(() => void load(), 10_000);
+    // Debounce DSL keystrokes; plain (re)loads show loading state once, while 10s polls refresh silently.
+    const debounce = setTimeout(() => void load(true), dsl ? 400 : 0);
+    const timer = setInterval(() => void load(false), 10_000);
     return () => {
       active = false;
       clearTimeout(debounce);
@@ -464,13 +474,13 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     </Button>
   );
 
-  const commonCardProps = { loaded, onPage: setPage, onSize: setSize, page, size, total };
+  const commonCardProps = { loaded, onPage: setPage, onSize: handleSizeChange, page, size, total };
   const totalAll = TABS.reduce((sum, item) => sum + (counts[item.key] ?? 0), 0);
 
   const searchBox = (
     <AssetDslSearch
       query={query}
-      onChange={setQuery}
+      onChange={handleQueryChange}
       loading={loading}
       error={dslError}
       count={dslMode ? total : undefined}
@@ -492,7 +502,7 @@ export function AssetsTab({ taskId }: { taskId: string }) {
 
       <Tabs
         value={tab}
-        onValueChange={(value) => setTab(value as NewAssetType)}
+        onValueChange={(value) => handleTabChange(value as NewAssetType)}
         className="flex min-h-0 flex-1 flex-col gap-2"
       >
         <div className="overflow-x-auto overflow-y-hidden">

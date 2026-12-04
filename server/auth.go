@@ -310,8 +310,16 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 	if pg == nil {
 		return
 	}
-	if !verifyJWT(extractToken(r), s.jwtKey) {
+	iat, ok := jwtIssuedAt(extractToken(r), s.jwtKey)
+	if !ok {
 		writeErr(w, 401, "unauthorized")
+		return
+	}
+	if revoked, err := s.sessionRevoked(iat); err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
+	} else if revoked {
+		writeErr(w, 401, "session expired, sign in again")
 		return
 	}
 	var req struct {

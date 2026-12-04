@@ -158,14 +158,23 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	// set_constraints is always available (it does not depend on the asset store): the
 	// body already contains the "extract operation constraints first, then split goals"
 	// step (the wording is editable on the agent edit page); here we only wire the tool.
-	tools := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
+	base := []actool.CoreTool{tsx.setGoals(), tsx.setConstraints()}
 	// Wire add_task_scope only when we have a real asset store + task to write to.
-	// The scope-extraction tail is appended in lockstep so the prompt never asks for
-	// a tool that isn't present.
 	if as != nil && taskID > 0 {
-		tools = append(tools, tsx.addTaskScope())
-		sys += goalsScopeTail
+		base = append(base, tsx.addTaskScope())
 	}
+	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts)})
+	tools, def, cleanup := AugmentTools(ctx, "goals", base)
+	defer cleanup()
+	// Append the scope-extraction tail only if add_task_scope survived tool resolution
+	// so the prompt never asks for a tool that isn't present.
+	for _, tool := range tools {
+		if tool != nil && tool.Name() == "add_task_scope" {
+			sys += goalsScopeTail
+			break
+		}
+	}
+	system, boundary := deferredSystem(sys, def)
 	userMsg := goalsUserMessage(goalText, desc, descriptionOnly)
 	// Use captureRun so every LLM step is emitted as an activity record (visible in
 	// the plan tab under the round-0 marker). Falls back gracefully when emit is nil.
@@ -177,8 +186,11 @@ func DecomposeGoalsWithProvider(ctx context.Context, prov llm.Provider, dataDir,
 	}
 	captureRun(ctx, agentcore.Options{
 		Provider:               prov,
-		SystemPrompt:           []string{sys},
+		SystemPrompt:           system,
+		DynamicBoundary:        boundary,
 		Tools:                  tools,
+		DeferredTools:          def.Deferred,
+		UnlockSet:              def.Unlock,
 		PermissionMode:         acperm.ModeBypass,
 		DisableBackgroundTasks: true,
 		// Each of the 3 steps (extract constraints → register scope → split goals) needs

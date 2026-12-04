@@ -84,10 +84,13 @@ func TestWriteGateNilAndEmptyTurnInteraction(t *testing.T) {
 
 // The nudge must not invite fabrication: it names the honest exits.
 func TestProbedNoWriteNudgeDoesNotInviteFabrication(t *testing.T) {
-	for _, want := range []string{"record_fact", "upsert_asset", "Do not invent a finding", "negative result"} {
+	for _, want := range []string{"record_fact", "insert_assets", "Do not invent a finding", "negative result"} {
 		if !strings.Contains(probedNoWriteNudge, want) {
 			t.Errorf("nudge must mention %q", want)
 		}
+	}
+	if strings.Contains(probedNoWriteNudge, "upsert_asset") {
+		t.Error("nudge must not reference nonexistent tool upsert_asset")
 	}
 	if strings.ContainsAny(probedNoWriteNudge, "\u2013\u2014") {
 		t.Error("nudge must not contain typographic dashes")

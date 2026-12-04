@@ -48,36 +48,9 @@ func TestParseWMSizePrefersOverride(t *testing.T) {
 	}
 }
 
-func TestBuildMobileInputArgsValidationAndEscaping(t *testing.T) {
-	// Valid tap
-	args, err := buildMobileInputArgs("localhost:53369", mobileInputRequest{Action: "tap", X: 540, Y: 1215})
-	if err != nil || strings.Join(args, " ") != "-s localhost:53369 shell input tap 540 1215" {
-		t.Fatalf("tap args=%v err=%v", args, err)
-	}
-	// Out-of-bounds tap rejected
-	if _, err := buildMobileInputArgs("localhost:53369", mobileInputRequest{Action: "tap", X: -1, Y: 10}); err == nil {
-		t.Fatal("expected negative tap coordinate to fail")
-	}
-	// Swipe duration clamped & valid
-	args, err = buildMobileInputArgs("localhost:53369", mobileInputRequest{Action: "swipe", X: 100, Y: 800, X2: 100, Y2: 200})
-	if err != nil || args[len(args)-1] != "250" {
-		t.Fatalf("swipe args=%v err=%v", args, err)
-	}
-	// Keycode allowlist
-	args, err = buildMobileInputArgs("localhost:53369", mobileInputRequest{Action: "key", Keycode: "back"})
-	if err != nil || args[len(args)-1] != "4" {
-		t.Fatalf("key args=%v err=%v", args, err)
-	}
-	if _, err := buildMobileInputArgs("localhost:53369", mobileInputRequest{Action: "key", Keycode: "4;id"}); err == nil {
-		t.Fatal("expected injected keycode to fail")
-	}
-	// Text escaping (spaces -> %s, shell metachars escaped, control chars rejected)
-	args, err = buildMobileInputArgs("localhost:53369", mobileInputRequest{Action: "text", Text: "a b;c$d"})
-	if err != nil || args[len(args)-1] != `a%sb\;c\$d` {
-		t.Fatalf("escaped text=%v err=%v", args, err)
-	}
-	if _, err := buildMobileInputArgs("localhost:53369", mobileInputRequest{Action: "text", Text: "hi\nid"}); err == nil {
-		t.Fatal("expected newline in text to be rejected")
+func TestEscapeADBInputText(t *testing.T) {
+	if got := escapeADBInputText("a b;c$d"); got != `a%sb\;c\$d` {
+		t.Fatalf("escapeADBInputText = %q, want %q", got, `a%sb\;c\$d`)
 	}
 }
 
