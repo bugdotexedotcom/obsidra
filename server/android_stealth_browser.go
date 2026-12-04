@@ -459,7 +459,11 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 	}
 
 	cfgPayload, _ := json.Marshal(map[string]any{
-		"cdp_url":         "http://" + bridge.Addr(),
+		// Connect directly to the browser WebSocket endpoint over our ADB wire bridge:
+		// Android Chrome on a Unix abstract socket reports "ws://localhost/devtools/browser"
+		// (omitting the bridge port) in /json/version, so passing ws://<bridge>/devtools/browser
+		// bypasses the /json/version host-port rewrite pitfall completely.
+		"cdp_url":         "ws://" + bridge.Addr() + "/devtools/browser",
 		"url":             targetURL,
 		"wait_ms":         req.WaitMs,
 		"eval_js":         req.EvalJS,
