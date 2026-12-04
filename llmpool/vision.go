@@ -60,6 +60,8 @@ type PreparedImage struct {
 	Height int
 }
 
+var adbScreencapCRLFHeader = []byte{0x89, 'P', 'N', 'G', '\r', '\r', '\n', 0x1a, '\r', '\n'}
+
 // PrepareImage validates and normalizes raw image bytes at the vision boundary.
 // It rejects more than 5 MiB of input, anything that is not PNG or JPEG, and
 // more than 24 million pixels; it then downscales the longest edge to 2048 px,
@@ -71,6 +73,12 @@ func PrepareImage(raw []byte) (PreparedImage, error) {
 	}
 	if len(raw) > VisionMaxInputBytes {
 		return PreparedImage{}, fmt.Errorf("vision: image exceeds 5 MiB (%d bytes)", len(raw))
+	}
+	// Repair PNGs captured via `adb shell screencap -p` (without `exec-out`), where
+	// Android's PTY translates LF (0x0a) -> CRLF (0x0d 0x0a), turning PNG magic
+	// 89 50 4e 47 0d 0a 1a 0a into 89 50 4e 47 0d 0d 0a 1a 0d 0a.
+	if bytes.HasPrefix(raw, adbScreencapCRLFHeader) {
+		raw = bytes.ReplaceAll(raw, []byte("\r\n"), []byte("\n"))
 	}
 	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
 	if err != nil {

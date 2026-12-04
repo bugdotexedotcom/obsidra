@@ -231,6 +231,64 @@ func (s *Server) runJSPipelineFiles(ctx context.Context, runInfo agent.RunInfo, 
 	}
 }
 
+// taskAuthorizedJSHostSuffixes collects all authorized host suffixes for a task,
+// expanding company-scoped rows via company_scope so company-linked tasks (like
+// HackerOne programs) never pass an empty hostSuffixes slice to ExportJavaScriptScoped
+// (which would otherwise export JavaScript captured by concurrent tasks).
+func (s *Server) taskAuthorizedJSHostSuffixes(taskID int64) (suffixes []string, hasScope bool) {
+	if s == nil || s.m == nil || taskID <= 0 {
+		return nil, false
+	}
+	as := s.m.Assets()
+	if as == nil {
+		return nil, false
+	}
+	scopes, err := as.ListTaskScope(taskID)
+	if err != nil || len(scopes) == 0 {
+		return nil, false
+	}
+	seen := map[string]bool{}
+	add := func(raw string) {
+		d := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(raw), "*."))
+		if d == "" || strings.ContainsAny(d, "/%_*") || seen[d] {
+			return
+		}
+		seen[d] = true
+		suffixes = append(suffixes, d)
+	}
+	for _, sc := range scopes {
+		if sc.Kind == "company" && sc.CompanyID != nil && *sc.CompanyID > 0 && s.m.PG() != nil {
+			if cRules, cerr := s.m.PG().Companies().GetScope(*sc.CompanyID); cerr == nil {
+				for _, cr := range cRules {
+					if cr.Domain != "" {
+						add(cr.Domain)
+					} else if cr.Value != "" {
+						add(cr.Value)
+					}
+				}
+			}
+		}
+		if sc.Domain != "" {
+			add(sc.Domain)
+		} else if sc.Value != "" {
+			add(sc.Value)
+		}
+	}
+	return suffixes, true
+}
+
+func (s *Server) jsRecordAllowedForTask(taskID int64, rawURL string) bool {
+	if taskID <= 0 || s == nil || s.m == nil || s.m.Assets() == nil {
+		return true
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Hostname() == "" {
+		return false
+	}
+	allowed, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, u.Hostname())
+	return aerr == nil && allowed
+}
+
 // autoRunTaskJSPipeline exports newly captured in-scope JavaScript bundles for one task,
 // skips any SHA-256 that already has a persisted js_analysis_records row, analyzes the
 // remaining bundles, and syncs newly discovered routes into canonical_routes.
@@ -241,22 +299,14 @@ func (s *Server) autoRunTaskJSPipeline(ctx context.Context, taskID, expID int64,
 	if limit <= 0 || limit > 100 {
 		limit = 25
 	}
-	var hostSuffixes []string
-	var sinceTS int64
-	if as := s.m.Assets(); as != nil {
-		if scopes, serr := as.ListTaskScope(taskID); serr == nil {
-			for _, sc := range scopes {
-				d := strings.TrimSpace(sc.Domain)
-				if d == "" {
-					d = strings.TrimSpace(sc.Value)
-				}
-				d = strings.TrimPrefix(d, "*.")
-				if d != "" && !strings.ContainsAny(d, "/%_*") {
-					hostSuffixes = append(hostSuffixes, d)
-				}
-			}
-		}
+	hostSuffixes, hasScope := s.taskAuthorizedJSHostSuffixes(taskID)
+	if hasScope && len(hostSuffixes) == 0 {
+		// Fail closed: task has scope rows (e.g. IP/app only) with no domain suffixes;
+		// never fall back to an unscoped export across the shared traffic DB.
+		s.autoDeepRETaskJS(ctx, taskID, expID)
+		return 0, 0
 	}
+	var sinceTS int64
 	if trow, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok && trow != nil && trow.CreatedAt > 0 {
 		sinceTS = trow.CreatedAt
 	}
@@ -280,7 +330,7 @@ func (s *Server) autoRunTaskJSPipeline(ctx context.Context, taskID, expID int64,
 		if ctx.Err() != nil {
 			break
 		}
-		if rec.SHA256 == "" {
+		if rec.SHA256 == "" || (hasScope && !s.jsRecordAllowedForTask(taskID, rec.URL)) {
 			continue
 		}
 		// Skip bundles already analyzed for this task (SHA-256 deduplication).
@@ -567,25 +617,17 @@ func (s *Server) toolJSPipeline() actool.CoreTool {
 				// unscoped scan pulls other tasks' JavaScript — and after a lab restart it
 				// pulls the PREVIOUS task's poisoned responses on the same hostname.
 				var hostSuffixes []string
+				var hasScope bool
 				var sinceTS int64
 				if runInfo.TaskID > 0 {
-					if as := s.m.Assets(); as != nil {
-						if scopes, serr := as.ListTaskScope(runInfo.TaskID); serr == nil {
-							for _, sc := range scopes {
-								d := strings.TrimSpace(sc.Domain)
-								if d == "" {
-									d = strings.TrimSpace(sc.Value)
-								}
-								d = strings.TrimPrefix(d, "*.")
-								if d != "" && !strings.ContainsAny(d, "/%_*") {
-									hostSuffixes = append(hostSuffixes, d)
-								}
-							}
-						}
-					}
+					hostSuffixes, hasScope = s.taskAuthorizedJSHostSuffixes(runInfo.TaskID)
 					if trow, ok := s.m.Task(strconv.FormatInt(runInfo.TaskID, 10)); ok && trow != nil && trow.CreatedAt > 0 {
 						sinceTS = trow.CreatedAt
 					}
+				}
+				if hasScope && len(hostSuffixes) == 0 {
+					run.Warnings = append(run.Warnings, "No domain scope rules exist on this task yet, so traffic JS export was skipped to prevent cross-task leakage.")
+					return jsonResult(run)
 				}
 				records, err := tr.ExportJavaScriptScoped(ctx, limit, s.protectedJSDir(runInfo.TaskID), hostSuffixes, sinceTS)
 				if err != nil {
@@ -593,6 +635,15 @@ func (s *Server) toolJSPipeline() actool.CoreTool {
 				}
 				if inlineRecs, ierr := tr.ExportInlineScriptsScoped(ctx, limit, s.protectedJSDir(runInfo.TaskID), hostSuffixes, sinceTS); ierr == nil && len(inlineRecs) > 0 {
 					records = append(records, inlineRecs...)
+				}
+				if hasScope && runInfo.TaskID > 0 {
+					filtered := records[:0]
+					for _, rec := range records {
+						if s.jsRecordAllowedForTask(runInfo.TaskID, rec.URL) {
+							filtered = append(filtered, rec)
+						}
+					}
+					records = filtered
 				}
 				run.Exported = len(records)
 				if len(records) == 0 {

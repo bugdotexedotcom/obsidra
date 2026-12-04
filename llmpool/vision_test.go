@@ -227,6 +227,22 @@ func TestAnalyzeImageSendsPreparedImageAndPrompt(t *testing.T) {
 	}
 }
 
+func TestPrepareImageRepairsADBShellCRLFCorruptedPNG(t *testing.T) {
+	// Encode a real tiny PNG, then simulate `adb shell screencap -p` PTY corruption (\n -> \r\n).
+	valid := pngBytes(t, noisyImage(7, 16, 12))
+	corrupted := bytes.ReplaceAll(valid, []byte("\n"), []byte("\r\n"))
+	if !bytes.HasPrefix(corrupted, adbScreencapCRLFHeader) {
+		t.Fatalf("test fixture did not produce ADB CRLF PNG magic: %x", corrupted[:10])
+	}
+	prep, err := PrepareImage(corrupted)
+	if err != nil {
+		t.Fatalf("PrepareImage failed on ADB CRLF PNG: %v", err)
+	}
+	if prep.Width != 16 || prep.Height != 12 || prep.MIME != "image/jpeg" {
+		t.Fatalf("unexpected prepared image: %+v", prep)
+	}
+}
+
 func TestAnalyzeImageSurfacesProviderErrorUnchanged(t *testing.T) {
 	sentinel := errors.New("upstream said no")
 	fake := &fakeVisionProvider{err: sentinel}
