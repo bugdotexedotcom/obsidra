@@ -221,6 +221,13 @@ func (s *Server) h1GatewayEmailAndIMAP() (email string, cfg account.Config, imap
 			email = strings.TrimSpace(raw)
 		}
 	}
+	// HackerOne Gateway whitelists your @wearehackerone.com researcher alias
+	// (which forwards to your IMAP inbox), NOT your raw Gmail address.
+	if email == "" && s.m.pg != nil {
+		if alias, ok, _ := s.m.pg.GetSetting(settingTestEmailResearcherAlias); ok && strings.TrimSpace(alias) != "" {
+			email = strings.TrimSpace(alias)
+		}
+	}
 	if email == "" {
 		email = strings.TrimSpace(cfg.IMAPUser)
 	}
@@ -467,8 +474,8 @@ async function readLineFromStdin() {
     const submitBtn = page.locator('button[type="submit"], input[type="submit"], button:has-text("Send me a code"), button:has-text("Sign in")').first();
     await submitBtn.click();
 
-    // Wait for PIN input to appear.
-    const pinInput = page.locator('input[name="code"], input[name="pin"], input[inputmode="numeric"], input[autocomplete="one-time-code"], input[type="text"], input[type="number"]').first();
+    // Wait for PIN input to appear (exclude Cloudflare's hidden client_id/connector_id/redirect_url fields).
+    const pinInput = page.locator('input[name="code"], input[name="pin"], input[inputmode="numeric"], input[autocomplete="one-time-code"], input[type="number"]').first();
     await pinInput.waitFor({ state: "visible", timeout: 25000 });
 
     console.log("READY_FOR_PIN");
@@ -589,11 +596,13 @@ func (s *Server) autoEnrollH1Gateway(ctx context.Context, gw H1Gateway, emailOve
 		line := strings.TrimSpace(scanner.Text())
 		if line == "READY_FOR_PIN" {
 			ready = true
-			// Poll IMAP for Cloudflare's 6-digit PIN right now while Playwright waits!
+			// Poll IMAP for Cloudflare's 6-digit PIN right now while Playwright waits.
+			// Leave To empty because HackerOne forwards @wearehackerone.com -> Gmail
+			// while keeping From: noreply@notify.cloudflare.com.
 			mb := account.NewIMAP(cfg, nil)
-			msg, pollErr := mb.Poll(runCtx, account.Account{Email: email}, account.MatchRule{
+			msg, pollErr := mb.Poll(runCtx, account.Account{}, account.MatchRule{
 				FromDomain:   "notify.cloudflare.com",
-				Since:        startedAt.Add(-20 * time.Second),
+				Since:        startedAt.Add(-30 * time.Second),
 				Timeout:      70 * time.Second,
 				PollInterval: 2500 * time.Millisecond,
 			})

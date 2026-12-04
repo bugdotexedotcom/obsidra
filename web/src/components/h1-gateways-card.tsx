@@ -204,7 +204,7 @@ export function H1GatewaysCard() {
 
           <div className="flex flex-col gap-1.5">
             <Label htmlFor="h1-gateway-email" className="text-xs text-muted-foreground">
-              HackerOne login email (defaults to your IMAP email)
+              HackerOne alias email (defaults to your @wearehackerone.com alias; PINs read from your IMAP inbox)
             </Label>
             <div className="flex items-center gap-2">
               <Input
