@@ -37,6 +37,7 @@ func (s *Server) registerMobileCloudRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/hide-apps", s.mobileVSPhoneHideApps)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/hide-process", s.mobileVSPhoneHideProcess)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/restart", s.mobileVSPhoneRestart)
+	mux.HandleFunc("POST /api/mobile/cloud/stealth-browse", s.mobileStealthBrowseHandler)
 	mux.HandleFunc("POST /api/mobile/cloud/rtc-token", s.mobileCloudRTCToken)
 	s.registerMobileStreamRoutes(mux)
 }
