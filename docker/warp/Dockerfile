@@ -3,7 +3,7 @@ FROM debian:bookworm-slim
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl gnupg socat procps iproute2 \
+      ca-certificates curl gnupg microsocks procps iproute2 iptables \
     && mkdir -p /usr/share/keyrings \
     && curl -fsSL https://pkg.cloudflareclient.com/pubkey.gpg \
          | gpg --yes --dearmor --output /usr/share/keyrings/cloudflare-warp-archive-keyring.gpg \

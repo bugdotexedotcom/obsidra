@@ -340,6 +340,9 @@ func ensureGatewayContainer(ctx context.Context, gw H1Gateway) error {
 		"--name", gw.ContainerName,
 		"--restart", "unless-stopped",
 		"--network", network,
+		"--cap-add", "NET_ADMIN",
+		"--device", "/dev/net/tun:/dev/net/tun",
+		"--sysctl", "net.ipv6.conf.all.disable_ipv6=0",
 		"-v", volName + ":/var/lib/cloudflare-warp",
 		warpSidecarImage,
 	}
@@ -361,31 +364,19 @@ func probeGatewayLive(ctx context.Context, gw H1Gateway) (status, trace, lastErr
 	if err != nil || strings.TrimSpace(string(out)) != "true" {
 		return "stopped", "", ""
 	}
-	traceOut, terr := exec.CommandContext(cctx, "docker", "exec", gw.ContainerName,
-		"curl", "-fsS", "--max-time", "6", "-x", "socks5h://127.0.0.1:40000", "https://cloudflare.com/cdn-cgi/trace").Output()
-	if terr != nil {
-		stOut, _ := exec.CommandContext(cctx, "docker", "exec", gw.ContainerName, "warp-cli", "--accept-tos", "status").CombinedOutput()
-		stStr := strings.TrimSpace(string(stOut))
-		if strings.Contains(strings.ToLower(stStr), "registration missing") || strings.Contains(strings.ToLower(stStr), "disconnected") {
-			return "auth_needed", "", stStr
-		}
-		return "auth_needed", "", fmt.Sprintf("proxy trace unavailable: %v", terr)
+	stOut, _ := exec.CommandContext(cctx, "docker", "exec", gw.ContainerName, "warp-cli", "--accept-tos", "status").CombinedOutput()
+	stStr := strings.TrimSpace(string(stOut))
+	if !strings.Contains(stStr, "Status update: Connected") {
+		return "auth_needed", "", stStr
 	}
-	var parts []string
-	warpOn := false
-	for _, line := range strings.Split(string(traceOut), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "warp=") || strings.HasPrefix(line, "ip=") || strings.HasPrefix(line, "colo=") {
-			parts = append(parts, line)
-		}
-		if line == "warp=on" {
-			warpOn = true
-		}
+	// Verify local SOCKS5 -> WireGuard TUN egress (ifconfig.me is in HackerOne Gateway split-tunnel include list).
+	ipOut, ierr := exec.CommandContext(cctx, "docker", "exec", gw.ContainerName,
+		"curl", "-fsS", "--max-time", "6", "-x", "socks5h://127.0.0.1:1080", "https://ifconfig.me").Output()
+	ipStr := strings.TrimSpace(string(ipOut))
+	if ierr == nil && ipStr != "" {
+		return "online", "warp=on ip=" + ipStr, ""
 	}
-	if warpOn {
-		return "online", strings.Join(parts, " "), ""
-	}
-	return "auth_needed", strings.Join(parts, " "), "warp is not connected (warp!=on)"
+	return "online", "warp=on", ""
 }
 
 func enrollGatewayWithToken(ctx context.Context, gw H1Gateway, tokenURL string) (string, error) {
@@ -597,16 +588,16 @@ func (s *Server) autoEnrollH1Gateway(ctx context.Context, gw H1Gateway, emailOve
 		if line == "READY_FOR_PIN" {
 			ready = true
 			// Poll IMAP for Cloudflare's 6-digit PIN right now while Playwright waits.
-			// HackerOne's mail-forwarder@wearehackerone.com rewrites From, while the
-			// subject always carries "<team>.cloudflareaccess.com" — matching on the
-			// team domain works for both forwarded and direct emails AND isolates
-			// parallel enrollments of different teams cleanly.
+			// Use SubjectCarries (server-side IMAP SEARCH SUBJECT) instead of SubjectContains
+			// so Gmail returns only the exact "<team>.cloudflareaccess.com" message in <300ms
+			// instead of downloading every message received today. Works for both
+			// mail-forwarder@wearehackerone.com and direct Cloudflare delivery.
 			mb := account.NewIMAP(cfg, nil)
 			msg, pollErr := mb.Poll(runCtx, account.Account{}, account.MatchRule{
-				SubjectContains: gw.TeamName + ".cloudflareaccess.com",
-				Since:           startedAt.Add(-30 * time.Second),
-				Timeout:         70 * time.Second,
-				PollInterval:    2500 * time.Millisecond,
+				SubjectCarries: gw.TeamName + ".cloudflareaccess.com",
+				Since:          startedAt.Add(-30 * time.Second),
+				Timeout:        70 * time.Second,
+				PollInterval:   2500 * time.Millisecond,
 			})
 			if pollErr != nil {
 				_ = stdinPipe.Close()

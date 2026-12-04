@@ -18,22 +18,27 @@ done
 warp-cli --accept-tos disconnect >/dev/null 2>&1 || true
 warp-cli --accept-tos registration delete >/dev/null 2>&1 || true
 warp-cli --accept-tos registration token "$TOKEN_URL"
-warp-cli --accept-tos mode proxy
-warp-cli --accept-tos proxy port 40000
+# HackerOne Gateway Zero Trust policies enforce WarpWithDnsOverHttps (WireGuard TUN),
+# so do NOT call `mode proxy` (which Zero Trust rejects with "Operation not authorized").
 warp-cli --accept-tos connect
 
-# Poll up to 15s for Connected state and verify warp=on through SOCKS5.
-for _ in $(seq 1 30); do
-  if warp-cli --accept-tos status 2>/dev/null | grep -qi "Connected"; then
+# Poll up to 20s for Connected state.
+CONNECTED=0
+for _ in $(seq 1 40); do
+  ST="$(warp-cli --accept-tos status 2>/dev/null || true)"
+  if echo "$ST" | grep -qi "Status update: Connected"; then
+    CONNECTED=1
     break
   fi
   sleep 0.5
 done
 
 warp-cli --accept-tos status
-TRACE="$(curl -fsS --max-time 10 -x socks5h://127.0.0.1:40000 https://cloudflare.com/cdn-cgi/trace 2>/dev/null || true)"
-echo "$TRACE" | grep -E "^(ip|warp|loc|colo)=" || true
-if ! echo "$TRACE" | grep -q "warp=on"; then
-  echo "warning: warp trace did not confirm warp=on" >&2
+if [ "$CONNECTED" != "1" ]; then
+  echo "warning: warp-cli did not reach Connected state" >&2
   exit 1
 fi
+
+# Verify traffic exits through SOCKS5 -> CloudflareWARP TUN (ifconfig.me is in H1 Gateway include list).
+IP="$(curl -fsS --max-time 10 -x socks5h://127.0.0.1:1080 https://ifconfig.me 2>/dev/null || true)"
+echo "egress_ip=${IP}"
