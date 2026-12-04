@@ -72,3 +72,71 @@ does not ship, and a skill that cannot run is worse than none.
 
 Item 3 is the one that actually stops the published chains; items 1–2 decide how bad the
 consequence is when item 3 fails.
+
+## Verification pass: the second executor (custom tools)
+
+The first pass hardened the agent shell. A systematic audit of **every** site that
+spawns a process with model-authored content found a second executor behind it.
+
+`POST /api/tools/custom/test` (`server/customtool.go`) runs command/script specs from
+the tool editor "to debug a tool before saving it", and before this pass it did the two
+things the ArtexPot class is built on:
+
+```go
+c.Env = append(os.Environ(), sessionEnv...)   // the server's own environment
+// + no credential: the child was root
+```
+
+Measured live in the deployed container, model-authored script:
+
+```
+uid= 0 groups= [0]
+secret_env_names= ['ANTHROPIC_API_KEY','GPG_KEY','OBSIDRA_MASTER_KEY_FILE','OBSIDRA_PG_DSN','OPENAI_API_KEY']
+```
+
+Reachability matters for severity, and it is not uniform:
+
+- **Operator-authenticated only.** That route is behind `s.pg(w)` and there is no
+  model-callable tool registration for custom tools (`grep` finds none). A target
+  cannot call it directly. It is a misuse-of-operator-privilege bug, not prompt
+  injection.
+- **The agent-invoked path was target-reachable.** Custom tools an operator saves are
+  invoked *by agents at runtime* through the same `runScriptTool`. Those calls carried
+  the run's environment but not a sandbox, so a tool script that spawned anything
+  inherited root and every server secret — reachable whenever a target can steer the
+  model into calling that tool with attacker-chosen params.
+
+Fix: the custom-tool executor now goes through the same boundary as an agent — a
+dedicated uid range (`1900000-1989999`), a private per-test root it owns, and
+`actool.ChildEnv` (allowlist + `stripSensitiveEnv`) instead of `os.Environ()`. Files
+the root server stages for the child are handed over with `OwnSandboxPath`, because a
+root-owned 0600 `.py` is unreadable by the uid that must execute it (first attempt
+failed exactly there).
+
+Re-measured after the fix:
+
+```
+uid= 1915818 groups= []
+secret_env_names= []
+DOCKER_SOCK=DENIED PermissionError
+DENIED /app/data/.keys/jwt.key  master.key  /root/.obsidra/vault  /app/data/transcripts
+```
+
+### What proves it, not just the diff
+
+| Claim | Evidence |
+|---|---|
+| Test catches the original bug | Red/green: rebuilding with `NoSetGroups: true` makes `TestSandboxLive` FAIL on the docker socket; restoring `Groups: []uint32{}` makes it PASS |
+| The executor fix is live | The two live probes above, run against `bounty-engine-v17.6` in the container |
+| Hardening ran on real data | startup log: `[sandbox] data dir hardened: 27 task dirs, 501 session dirs` |
+| Nothing broke | 37/37 root pkgs, 16/16 SDK pkgs, 19/19 python; 58 transcripts written in 6h; task dirs `0700` owned by per-task uids |
+
+### Still open
+
+- `docker.sock` is mounted into the server container. The group fix means sandboxes
+  cannot reach it, but the server process still can; replacing it with a filtered
+  socket proxy removes the class instead of gating it on file modes.
+- No live agent task has run since the fix, so "a real worker task is non-root" is
+  proven at the executor level (the custom-tool command path runs the identical
+  `actool.NewBash()` under a `ToolContext` carrying the sandbox markers) but not yet
+  observed in a real task transcript.

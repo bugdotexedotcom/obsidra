@@ -14,11 +14,13 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"obsidra-sdk/permission"
 	actool "obsidra-sdk/tool"
+	"obsidra/agent"
 	"obsidra/db"
 	"obsidra/requestpolicy"
 )
@@ -160,7 +162,18 @@ func (s *Server) pgTestCustomTool(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
 	defer cancel()
-	tc := &actool.ToolContext{WorkingDir: s.m.dir} // run in the project dir, like a real call
+	// This endpoint executes model-authored command/script specs, so it runs under
+	// the same executor boundary as an agent: a dedicated sandbox uid, a private
+	// run dir, and an allowlisted child environment. Without it the server's own
+	// credentials (LLM keys, PG DSN, master-key path) and root uid were reachable
+	// from a tool a target could talk the model into authoring.
+	testID := strconv.FormatInt(time.Now().UnixNano(), 10)
+	testRoot := filepath.Join(s.m.dir, "customtool-test", testID)
+	_ = os.MkdirAll(testRoot, 0o700)
+	sb := agent.SandboxIdentityForCustomTool(s.m.dir, testRoot)
+	sb.Prepare()
+	sb.Own(filepath.Join(testRoot, ".tools"))
+	tc := &actool.ToolContext{WorkingDir: testRoot, Env: sb.Env()}
 	var res actool.Result
 	switch req.Kind {
 	case "command":
@@ -393,13 +406,21 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 		return "", err
 	}
 	f.Close()
+	// The code file is staged by the root server but executed by the sandbox uid;
+	// without this handoff the child cannot read its own program (measured EACCES).
+	actool.OwnSandboxPath(tmp, sessionEnv)
 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	c := exec.CommandContext(runCtx, interp, tmp)
 	c.Dir = workDir
-	c.Env = append(os.Environ(), sessionEnv...) // session proxy env
-	for k, v := range params {                  // mirror scalar args as TOOL_<NAME>
+	// NEVER os.Environ(): the server process holds the LLM provider keys, the
+	// Postgres DSN and the master-key path. A tool script is model-authored, so it
+	// gets the allowlisted child env plus the run's sandbox markers, and drops to
+	// the sandbox uid — a script cannot read the platform's own credentials.
+	c.Env = actool.ChildEnv(sessionEnv)
+	actool.ApplyToCommand(c, sessionEnv)
+	for k, v := range params { // mirror scalar args as TOOL_<NAME>
 		if sv, ok := scalarStr(v); ok {
 			c.Env = append(c.Env, "TOOL_"+strings.ToUpper(k)+"="+sv)
 		}

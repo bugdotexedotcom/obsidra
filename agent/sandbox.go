@@ -19,6 +19,10 @@ const (
 	sandboxTaskUIDSpan    = 900000
 	sandboxSessionUIDBase = 1000000
 	sandboxSessionUIDSpan = 900000
+	// Custom-tool tests are operator-debugged, model-authored scripts with no task
+	// context; they get their own range so a test can never touch a real task's dirs.
+	sandboxToolUIDBase = 1900000
+	sandboxToolUIDSpan = 90000
 )
 
 // SandboxIdentity is the OS identity and private directories for one agent run.
@@ -80,6 +84,43 @@ func SandboxIdentityForSession(dataDir, sessionID, rootDir string) SandboxIdenti
 		HomeDir: filepath.Join(sessionDir, ".home"),
 		TempDir: filepath.Join(sessionDir, ".tmp"),
 	}
+}
+
+// SandboxIdentityForCustomTool returns the sandbox for the custom-tool test runner.
+// These are model-authored scripts the operator executes from the tool editor: they
+// must not inherit the server's credentials nor another run's files.
+func SandboxIdentityForCustomTool(dataDir, rootDir string) SandboxIdentity {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(rootDir))
+	uid := sandboxToolUIDBase + int(h.Sum32()%sandboxToolUIDSpan)
+	toolDir := filepath.Join(dataDir, "customtool-test")
+	_ = toolDir
+	return SandboxIdentity{
+		UID:     uid,
+		GID:     uid,
+		TaskDir: rootDir,
+		RootDir: rootDir,
+		HomeDir: filepath.Join(rootDir, ".home"),
+		TempDir: filepath.Join(rootDir, ".tmp"),
+	}
+}
+
+// Prepare creates and chowns the sandbox tree. Exported because the custom-tool
+// test runner lives in another package and must set the dir up before the child
+// starts: a root-owned 0700 work dir is exactly what the child cannot traverse.
+func (s SandboxIdentity) Prepare() { s.prepare() }
+
+// Own creates dir (if needed) and gives it to the sandbox uid at 0700.
+func (s SandboxIdentity) Own(dir string) {
+	if dir == "" {
+		return
+	}
+	_ = os.MkdirAll(dir, 0o700)
+	if sandboxDisabledByEnv() || os.Geteuid() != 0 {
+		return
+	}
+	_ = os.Chmod(dir, 0o700)
+	_ = os.Chown(dir, s.UID, s.GID)
 }
 
 // Env returns the internal markers consumed by the SDK's tool sandbox. They are

@@ -175,3 +175,27 @@ func (s *ExecSandbox) RootedPath(path string) error {
 	}
 	return fmt.Errorf("path %q is outside this run's working directory", path)
 }
+
+// ChildEnv builds the environment for a child process from env, applying the
+// sandbox markers it carries: server secrets are stripped and per-run HOME/TMP
+// are set. Exported for hosts that spawn processes outside the Bash tool (the
+// custom-tool script runner), so no host path can bypass the scrub.
+func ChildEnv(env []string) []string { return withEnv(env) }
+
+// ApplyToCommand applies the sandbox identity carried by env to cmd. A nil or
+// marker-free env is a no-op (host tooling outside an agent run).
+func ApplyToCommand(cmd *exec.Cmd, env []string) {
+	if sb := SandboxFromEnv(env); sb != nil {
+		sb.apply(cmd)
+	}
+}
+
+// OwnSandboxPath hands a single path to the sandbox uid carried by env, so a file
+// the root server staged is readable by the child. No-op without markers/privilege.
+func OwnSandboxPath(path string, env []string) {
+	sb := SandboxFromEnv(env)
+	if sb == nil || os.Geteuid() != 0 {
+		return
+	}
+	_ = os.Chown(path, int(sb.UID), int(sb.GID))
+}
