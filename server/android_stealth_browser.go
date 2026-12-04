@@ -610,6 +610,47 @@ func formatCloudRegionSummary(regs []cloudRegionSummary) string {
 	return strings.Join(parts, ", ")
 }
 
+// waitForCDPVersionReady verifies that Chrome's DevTools HTTP endpoint over the
+// local ADB bridge actually responds HTTP 200 to /json/version before spawning
+// Playwright connectOverCDP (preventing 25s hangs when Chrome is wedged in the
+// background), and extracts the exact browser WebSocket path when present.
+func waitForCDPVersionReady(ctx context.Context, bridgeAddr string, maxWait time.Duration) (wsPath string, ready bool) {
+	deadline := time.Now().Add(maxWait)
+	client := &http.Client{Timeout: 3 * time.Second}
+	urlStr := "http://" + bridgeAddr + "/json/version"
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return "", false
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, urlStr, nil)
+		if err != nil {
+			return "", false
+		}
+		resp, err := client.Do(req)
+		if err == nil {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && len(body) > 0 {
+				var ver struct {
+					WebSocketDebuggerURL string `json:"webSocketDebuggerUrl"`
+				}
+				if json.Unmarshal(body, &ver) == nil && ver.WebSocketDebuggerURL != "" {
+					if u, uerr := url.Parse(ver.WebSocketDebuggerURL); uerr == nil && strings.HasPrefix(u.Path, "/devtools/") {
+						return u.Path, true
+					}
+				}
+				return "/devtools/browser", true
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return "", false
+		case <-time.After(600 * time.Millisecond):
+		}
+	}
+	return "", false
+}
+
 // RunAndroidStealthBrowse leases an idle VSPhone cloud device (using its clean
 // mobile/ISP IP — NO datacenter proxy!), bridges @chrome_devtools_remote over
 // ADB, drives real Android Chrome via Playwright CDP, and returns rendered DOM,
@@ -684,6 +725,31 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 	}
 	defer bridge.Close()
 
+	// Verify /json/version responds HTTP 200 before calling Playwright connectOverCDP.
+	// If Chrome's DevTools server is wedged/backgrounded, force-restart Chrome once
+	// and re-bridge so connectOverCDP never hangs for 25s.
+	cdpWSPath, cdpReady := waitForCDPVersionReady(ctx, bridge.Addr(), 7*time.Second)
+	if !cdpReady {
+		bridge.Close()
+		_, _ = runADBOnSerial(ctx, serial, "shell", "am force-stop com.android.chrome")
+		sockName, err = waitForAndroidChromeDevToolsSocket(ctx, serial)
+		if err != nil {
+			return nil, fmt.Errorf("restarting wedged Android Chrome: %w", err)
+		}
+		bridge, err = startADBAbstractBridge(ctx, parseADBServerAddr(), serial, sockName)
+		if err != nil {
+			return nil, fmt.Errorf("restart adb cdp bridge: %w", err)
+		}
+		defer bridge.Close()
+		cdpWSPath, cdpReady = waitForCDPVersionReady(ctx, bridge.Addr(), 8*time.Second)
+		if !cdpReady {
+			return nil, errors.New("Android Chrome DevTools /json/version did not respond after restart")
+		}
+	}
+	if cdpWSPath == "" {
+		cdpWSPath = "/devtools/browser"
+	}
+
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
 		return nil, errors.New("node binary not found for Playwright CDP bridge")
@@ -708,11 +774,8 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 	}
 
 	cfgPayload, _ := json.Marshal(map[string]any{
-		// Connect directly to the browser WebSocket endpoint over our ADB wire bridge:
-		// Android Chrome on a Unix abstract socket reports "ws://localhost/devtools/browser"
-		// (omitting the bridge port) in /json/version, so passing ws://<bridge>/devtools/browser
-		// bypasses the /json/version host-port rewrite pitfall completely.
-		"cdp_url":         "ws://" + bridge.Addr() + "/devtools/browser",
+		// Connect directly to the verified browser WebSocket path over our ADB wire bridge.
+		"cdp_url":         "ws://" + bridge.Addr() + cdpWSPath,
 		"url":             targetURL,
 		"wait_ms":         req.WaitMs,
 		"eval_js":         req.EvalJS,

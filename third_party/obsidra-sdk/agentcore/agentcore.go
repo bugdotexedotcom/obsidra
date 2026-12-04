@@ -349,6 +349,19 @@ func NewSession(opts Options) *Session {
 		s.unlock = opts.UnlockSet
 		if s.unlock == nil {
 			s.unlock = tool.NewUnlockSet(opts.DeferredTools...)
+		} else {
+			// Direct (non-deferred) tools already exposed in this session are
+			// never skill-locked: unlock them so ExecuteExtraTool doesn't falsely
+			// reject a direct tool if the model routes it through ExecuteExtraTool.
+			deferredSet := make(map[string]bool, len(opts.DeferredTools))
+			for _, name := range opts.DeferredTools {
+				deferredSet[name] = true
+			}
+			for _, t := range tools {
+				if t != nil && !deferredSet[t.Name()] {
+					s.unlock.Add(t.Name())
+				}
+			}
 		}
 		s.registry.Add(tool.NewSearchExtraTools(s.registry, opts.DeferredTools))
 		s.registry.Add(tool.NewExecuteExtraTool(s.registry, s.unlock))

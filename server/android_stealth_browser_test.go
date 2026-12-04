@@ -7,9 +7,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestADBAbstractBridgeSpeaksWireProtocolAndTunnelsHTTP(t *testing.T) {
@@ -165,5 +167,21 @@ func TestNormalizeCloudRegionMapsISOCodesToVSPhoneNames(t *testing.T) {
 		if got := normalizeCloudRegion(in); got != want {
 			t.Errorf("normalizeCloudRegion(%q) = %q, want %q", in, got, want)
 		}
+	}
+}
+
+func TestWaitForCDPVersionReadyExtractsWSPath(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/json/version" {
+			w.WriteHeader(404)
+			return
+		}
+		_, _ = w.Write([]byte(`{"Browser":"Chrome/158.0","webSocketDebuggerUrl":"ws://localhost/devtools/browser/abc-123"}`))
+	}))
+	defer srv.Close()
+	addr := strings.TrimPrefix(srv.URL, "http://")
+	wsPath, ok := waitForCDPVersionReady(context.Background(), addr, 2*time.Second)
+	if !ok || wsPath != "/devtools/browser/abc-123" {
+		t.Fatalf("waitForCDPVersionReady = (%q, %v), want (/devtools/browser/abc-123, true)", wsPath, ok)
 	}
 }
