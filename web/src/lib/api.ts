@@ -1804,10 +1804,11 @@ export const api = {
         "/mobile/cloud/vsphone/switch-root",
         body,
       ),
-    vsphoneHideApps: (padCode: string, packages: string[]) =>
+    vsphoneHideApps: (padCode: string, packages: string[], remove = false) =>
       post<{ ok: boolean; hidden_count: number }>("/mobile/cloud/vsphone/hide-apps", {
         pad_code: padCode,
         packages,
+        remove,
       }),
     vsphoneRestart: (padCode: string) =>
       post<{ ok: boolean; pad_codes: string[] }>("/mobile/cloud/vsphone/restart", { pad_code: padCode }),
