@@ -1,0 +1,1180 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"crypto/tls"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"obsidra/netguard"
+)
+
+var (
+	htmlLinkTagRe     = regexp.MustCompile(`(?is)<link\b[^>]*>`)
+	htmlAttrRelRe     = regexp.MustCompile(`(?i)\brel\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))`)
+	htmlAttrHrefRe    = regexp.MustCompile(`(?i)\bhref\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))`)
+	htmlTitleRe       = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	gtmIDRe           = regexp.MustCompile(`(?i)\bGTM-[A-Z0-9]{4,12}\b`)
+	ga4IDRe           = regexp.MustCompile(`\bG-[A-Z0-9]{6,12}\b`)
+	uaIDRe            = regexp.MustCompile(`\bUA-\d{4,10}-\d{1,4}\b`)
+	awIDRe            = regexp.MustCompile(`\bAW-\d{6,12}\b`)
+	cspHostTokenRe    = regexp.MustCompile(`(?i)(?:https?://)?(?:\*\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)`)
+	gtmURLHostRe      = regexp.MustCompile(`(?i)https?://([a-z0-9][a-z0-9.-]+\.[a-z]{2,24})`)
+	gtmAPIPathRe      = regexp.MustCompile(`["'](/api/[a-zA-Z0-9_./-]{2,80})["']`)
+	spfIP4Re          = regexp.MustCompile(`(?i)\bip4:([0-9./]+)`)
+	spfIncludeRe      = regexp.MustCompile(`(?i)\b(?:include|redirect)[:=]([a-z0-9._-]+\.[a-z]{2,24})`)
+	dmarcMailDomainRe = regexp.MustCompile(`(?i)mailto:[^@,\s;]+@([a-z0-9.-]+\.[a-z]{2,24})`)
+	lameNSProviders   = []string{"awsdns-", "cloudflare.com", "azure-dns.", "nsone.net", "digitalocean.com", "googledomains.com"}
+	cdnCNAMEHints     = []string{
+		"cloudflare", "akamai", "akamaiedge", "edgesuite", "edgekey", "fastly",
+		"cloudfront.net", "imperva", "incapdns", "edgecast", "azureedge",
+		"azurefd.net", "cdn77", "stackpath", "vercel-dns", "netlify", "sucuri",
+	}
+	cdnHeaderKeys = []string{"cf-ray", "x-akamai-transformed", "x-fastly-request-id", "x-amz-cf-id", "x-iinfo", "x-cdn", "x-vercel-id"}
+)
+
+// --- 1. Smart HTML Favicon Extractor (<link rel="icon"> + MMH3 + MD5) -------
+
+func discoverFaviconURLFromHTML(pageURL, htmlBody string) string {
+	base, err := url.Parse(strings.TrimSpace(pageURL))
+	if err != nil || base.Host == "" {
+		return ""
+	}
+	fallback := base.Scheme + "://" + base.Host + "/favicon.ico"
+	for _, tag := range htmlLinkTagRe.FindAllString(htmlBody, 60) {
+		relM := htmlAttrRelRe.FindStringSubmatch(tag)
+		if len(relM) == 0 {
+			continue
+		}
+		rel := strings.ToLower(firstNonEmpty(relM[1], relM[2], relM[3]))
+		if !strings.Contains(rel, "icon") {
+			continue
+		}
+		hrefM := htmlAttrHrefRe.FindStringSubmatch(tag)
+		if len(hrefM) == 0 {
+			continue
+		}
+		href := strings.TrimSpace(firstNonEmpty(hrefM[1], hrefM[2], hrefM[3]))
+		if href == "" || strings.HasPrefix(strings.ToLower(href), "data:") {
+			continue
+		}
+		if ref, rerr := url.Parse(href); rerr == nil {
+			resolved := base.ResolveReference(ref)
+			if resolved.Scheme == "http" || resolved.Scheme == "https" {
+				return resolved.String()
+			}
+		}
+	}
+	return fallback
+}
+
+func fetchFaviconHashes(ctx context.Context, client *http.Client, pageURL string) (iconURL string, mmh3Hash *int32, md5Hex string) {
+	pageURL = strings.TrimSpace(pageURL)
+	if pageURL == "" || netguard.Policy(pageURL) != nil {
+		return "", nil, ""
+	}
+	// First inspect HTML for <link rel="icon"> so modern SPAs with hashed icon paths work.
+	candidateURL := ""
+	if req, err := http.NewRequestWithContext(ctx, http.MethodGet, pageURL, nil); err == nil {
+		if resp, rerr := client.Do(req); rerr == nil {
+			htmlRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+			_ = resp.Body.Close()
+			if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+				candidateURL = discoverFaviconURLFromHTML(pageURL, string(htmlRaw))
+			}
+		}
+	}
+	u, err := url.Parse(pageURL)
+	if err != nil || u.Host == "" {
+		return "", nil, ""
+	}
+	defaultIcon := u.Scheme + "://" + u.Host + "/favicon.ico"
+	tryList := []string{}
+	if candidateURL != "" {
+		tryList = append(tryList, candidateURL)
+	}
+	if candidateURL != defaultIcon {
+		tryList = append(tryList, defaultIcon)
+	}
+	for _, uStr := range tryList {
+		if netguard.Policy(uStr) != nil {
+			continue
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uStr, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+		_ = resp.Body.Close()
+		ct := strings.ToLower(resp.Header.Get("Content-Type"))
+		if resp.StatusCode == 200 && len(raw) > 0 && !strings.Contains(ct, "text/html") {
+			h := shodanFaviconMMH3(raw)
+			sum := md5.Sum(raw)
+			return uStr, &h, hex.EncodeToString(sum[:])
+		}
+	}
+	return "", nil, ""
+}
+
+// --- 2. Real Google / Search-Engine Dorking (Serper -> Brave -> Tavily -> URLScan/Wayback; ZERO DDG) ---
+
+type dorkHit struct {
+	Category string `json:"category"`
+	Query    string `json:"query"`
+	URL      string `json:"url"`
+	Title    string `json:"title,omitempty"`
+	Snippet  string `json:"snippet,omitempty"`
+	Engine   string `json:"engine"`
+}
+
+func (s *Server) serperAPIKey() string {
+	if k := strings.TrimSpace(os.Getenv("SERPER_API_KEY")); k != "" {
+		return k
+	}
+	if s != nil && s.m != nil && s.m.pg != nil {
+		if v, ok, _ := s.m.pg.GetSetting("serper_api_key"); ok {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func querySerperGoogle(ctx context.Context, client *http.Client, apiKey, query string, num int) ([]dorkHit, error) {
+	if num <= 0 || num > 20 {
+		num = 10
+	}
+	body, _ := json.Marshal(map[string]any{"q": query, "num": num})
+	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost, "https://google.serper.dev/search", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-API-KEY", apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("serper HTTP %d", resp.StatusCode)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	var parsed struct {
+		Organic []struct {
+			Title   string `json:"title"`
+			Link    string `json:"link"`
+			Snippet string `json:"snippet"`
+		} `json:"organic"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	out := make([]dorkHit, 0, len(parsed.Organic))
+	for _, o := range parsed.Organic {
+		if o.Link == "" {
+			continue
+		}
+		out = append(out, dorkHit{Query: query, URL: o.Link, Title: o.Title, Snippet: o.Snippet, Engine: "serper_google"})
+	}
+	return out, nil
+}
+
+func queryBraveSearch(ctx context.Context, client *http.Client, apiKey, query string, count int) ([]dorkHit, error) {
+	if count <= 0 || count > 20 {
+		count = 10
+	}
+	u := "https://api.search.brave.com/res/v1/web/search?q=" + url.QueryEscape(query) + "&count=" + strconv.Itoa(count)
+	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Subscription-Token", apiKey)
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("brave HTTP %d", resp.StatusCode)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	var parsed struct {
+		Web struct {
+			Results []struct {
+				Title       string `json:"title"`
+				URL         string `json:"url"`
+				Description string `json:"description"`
+			} `json:"results"`
+		} `json:"web"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	out := make([]dorkHit, 0, len(parsed.Web.Results))
+	for _, r := range parsed.Web.Results {
+		if r.URL == "" {
+			continue
+		}
+		out = append(out, dorkHit{Query: query, URL: r.URL, Title: r.Title, Snippet: r.Description, Engine: "brave"})
+	}
+	return out, nil
+}
+
+func queryTavilySearch(ctx context.Context, client *http.Client, apiKey, query string, maxResults int) ([]dorkHit, error) {
+	if maxResults <= 0 || maxResults > 15 {
+		maxResults = 10
+	}
+	body, _ := json.Marshal(map[string]any{"api_key": apiKey, "query": query, "max_results": maxResults, "search_depth": "basic"})
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost, "https://api.tavily.com/search", bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, fmt.Errorf("tavily HTTP %d", resp.StatusCode)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	var parsed struct {
+		Results []struct {
+			Title   string `json:"title"`
+			URL     string `json:"url"`
+			Content string `json:"content"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	out := make([]dorkHit, 0, len(parsed.Results))
+	for _, r := range parsed.Results {
+		if r.URL == "" {
+			continue
+		}
+		snip := r.Content
+		if len(snip) > 200 {
+			snip = snip[:200]
+		}
+		out = append(out, dorkHit{Query: query, URL: r.URL, Title: r.Title, Snippet: snip, Engine: "tavily"})
+	}
+	return out, nil
+}
+
+func buildPureReconDorks(rootDomain string) []struct{ Category, Query string } {
+	return []struct{ Category, Query string }{
+		{"hidden_subdomains", fmt.Sprintf("site:*.%s -site:www.%s", rootDomain, rootDomain)},
+		{"admin_and_api_paths", fmt.Sprintf("site:%s (inurl:admin OR inurl:staging OR inurl:dev OR inurl:portal OR inurl:internal OR inurl:swagger OR inurl:api-docs OR inurl:graphql)", rootDomain)},
+		{"sensitive_artifacts", fmt.Sprintf("site:%s (filetype:json OR filetype:yaml OR filetype:yml OR filetype:xml OR filetype:wsdl OR filetype:env OR filetype:bak OR filetype:sql OR filetype:log)", rootDomain)},
+		{"external_saas_and_code", fmt.Sprintf(`(site:github.com OR site:gitlab.com OR site:postman.com OR site:atlassian.net OR site:trello.com) "%s"`, rootDomain)},
+	}
+}
+
+func (s *Server) reconActionDorkRecon(ctx context.Context, taskID int64, rootDomain string, customDorks []string) (map[string]any, error) {
+	rootLow := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rootDomain), "*."))
+	if rootLow == "" {
+		return nil, errors.New("root_domain is required for action=dork_recon")
+	}
+	client := &http.Client{Timeout: 15 * time.Second}
+
+	// Pick best real search engine (Serper real Google -> Brave -> Tavily; NEVER DDG HTML).
+	engine := ""
+	apiKey := ""
+	if k := s.serperAPIKey(); k != "" {
+		engine, apiKey = "serper_google", k
+	} else if s != nil && s.m != nil {
+		_, _, braveKey, tavilyKey, _ := s.m.WebSearch()
+		if strings.TrimSpace(braveKey) != "" {
+			engine, apiKey = "brave", strings.TrimSpace(braveKey)
+		} else if strings.TrimSpace(tavilyKey) != "" {
+			engine, apiKey = "tavily", strings.TrimSpace(tavilyKey)
+		}
+	}
+
+	queries := buildPureReconDorks(rootLow)
+	for _, cd := range customDorks {
+		if cd = strings.TrimSpace(cd); cd != "" {
+			queries = append(queries, struct{ Category, Query string }{"custom", cd})
+		}
+	}
+
+	var inScopeHits, externalLeads []dorkHit
+	seenURL := map[string]bool{}
+	discoveredSubs := map[string]bool{}
+	var engineErrors []string
+
+	if engine != "" {
+		for _, q := range queries {
+			if ctx.Err() != nil {
+				break
+			}
+			var hits []dorkHit
+			var err error
+			switch engine {
+			case "serper_google":
+				hits, err = querySerperGoogle(ctx, client, apiKey, q.Query, 10)
+			case "brave":
+				hits, err = queryBraveSearch(ctx, client, apiKey, q.Query, 10)
+			case "tavily":
+				hits, err = queryTavilySearch(ctx, client, apiKey, q.Query, 10)
+			}
+			if err != nil {
+				engineErrors = append(engineErrors, q.Category+": "+err.Error())
+				continue
+			}
+			for _, h := range hits {
+				if seenURL[h.URL] {
+					continue
+				}
+				seenURL[h.URL] = true
+				h.Category = q.Category
+				u, uerr := url.Parse(h.URL)
+				if uerr == nil && u.Hostname() != "" {
+					host := strings.ToLower(u.Hostname())
+					if host == rootLow || strings.HasSuffix(host, "."+rootLow) {
+						discoveredSubs[host] = true
+						inScopeHits = append(inScopeHits, h)
+						continue
+					}
+				}
+				externalLeads = append(externalLeads, h)
+			}
+		}
+	}
+
+	// Always supplement with zero-key Wayback CDX archived high-signal paths & subdomains!
+	waybackHosts, waybackURLs := queryWaybackCDXHighSignal(ctx, client, rootLow)
+	for _, h := range waybackHosts {
+		discoveredSubs[h] = true
+	}
+
+	subs := make([]string, 0, len(discoveredSubs))
+	for h := range discoveredSubs {
+		subs = append(subs, h)
+	}
+	sort.Strings(subs)
+
+	note := ""
+	if engine == "" {
+		note = "No Serper/Brave/Tavily search API key configured (add serper_api_key for real Google SERP dorking or enable Brave/Tavily in Settings -> Web Search); returned Wayback CDX indexed URLs & subdomains."
+	}
+
+	return map[string]any{
+		"action":                "dork_recon",
+		"root_domain":           rootLow,
+		"search_engine_used":    engine,
+		"queries_planned":       len(queries),
+		"discovered_subdomains": subs,
+		"in_scope_hits":         inScopeHits,
+		"external_saas_leads":   externalLeads,
+		"wayback_high_signal":   waybackURLs,
+		"engine_errors":         engineErrors,
+		"note":                  note,
+	}, nil
+}
+
+func queryWaybackCDXHighSignal(ctx context.Context, client *http.Client, rootDomain string) (hosts []string, urls []string) {
+	cdxURL := "https://web.archive.org/cdx/search/cdx?url=*." + url.QueryEscape(rootDomain) + "/*&output=json&fl=original,statuscode&filter=statuscode:200&collapse=urlkey&limit=120"
+	cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, cdxURL, nil)
+	if err != nil {
+		return nil, nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, nil
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	var rows [][]string
+	if json.Unmarshal(raw, &rows) != nil || len(rows) <= 1 {
+		return nil, nil
+	}
+	seenH := map[string]bool{}
+	seenU := map[string]bool{}
+	interestingRe := regexp.MustCompile(`(?i)(/api/|/v[0-9]+/|admin|swagger|openapi|graphql|internal|staging|config|actuator|\.js\.map|\.json|\.yml|\.yaml|\.wsdl|\.bak|\.sql)`)
+	for _, r := range rows[1:] {
+		if len(r) == 0 {
+			continue
+		}
+		orig := strings.TrimSpace(r[0])
+		u, err := url.Parse(orig)
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		h := strings.ToLower(u.Hostname())
+		if (h == rootDomain || strings.HasSuffix(h, "."+rootDomain)) && !seenH[h] {
+			seenH[h] = true
+			hosts = append(hosts, h)
+		}
+		if interestingRe.MatchString(orig) && !seenU[orig] && len(urls) < 40 {
+			seenU[orig] = true
+			urls = append(urls, orig)
+		}
+	}
+	sort.Strings(hosts)
+	return hosts, urls
+}
+
+// --- 3. CSP, GTM/Analytics, SPF/DMARC, NS/AXFR, PTR, OTX & HackerTarget Estate Pivot ---
+
+func parseCSPDomains(cspHeader string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, m := range cspHostTokenRe.FindAllStringSubmatch(cspHeader, 120) {
+		h := strings.ToLower(strings.TrimSpace(m[1]))
+		if h == "" || strings.HasPrefix(h, "nonce-") || strings.HasPrefix(h, "sha256-") || seen[h] {
+			continue
+		}
+		// Skip single-label or obviously non-domain tokens.
+		if !strings.Contains(h, ".") {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func extractAnalyticsIDsFromHTML(html string) (gtm, ga4, ua, aw []string) {
+	dedup := func(re *regexp.Regexp) []string {
+		seen := map[string]bool{}
+		var out []string
+		for _, m := range re.FindAllString(html, 20) {
+			up := strings.ToUpper(m)
+			if !seen[up] {
+				seen[up] = true
+				out = append(out, up)
+			}
+		}
+		sort.Strings(out)
+		return out
+	}
+	return dedup(gtmIDRe), dedup(ga4IDRe), dedup(uaIDRe), dedup(awIDRe)
+}
+
+func inspectGTMContainerJS(ctx context.Context, client *http.Client, gtmID string) (domains []string, chainedGTMs []string, apiPaths []string) {
+	u := "https://www.googletagmanager.com/gtm.js?id=" + url.QueryEscape(gtmID)
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, nil, nil
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, nil, nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return nil, nil, nil
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	body := string(raw)
+
+	seenD := map[string]bool{}
+	for _, m := range gtmURLHostRe.FindAllStringSubmatch(body, 100) {
+		h := strings.ToLower(strings.TrimSpace(m[1]))
+		if h == "" || strings.HasSuffix(h, "googletagmanager.com") || strings.HasSuffix(h, "google-analytics.com") || strings.HasSuffix(h, "doubleclick.net") || seenD[h] {
+			continue
+		}
+		seenD[h] = true
+		domains = append(domains, h)
+	}
+	seenG := map[string]bool{strings.ToUpper(gtmID): true}
+	for _, g := range gtmIDRe.FindAllString(body, 15) {
+		up := strings.ToUpper(g)
+		if !seenG[up] {
+			seenG[up] = true
+			chainedGTMs = append(chainedGTMs, up)
+		}
+	}
+	seenP := map[string]bool{}
+	for _, m := range gtmAPIPathRe.FindAllStringSubmatch(body, 30) {
+		if !seenP[m[1]] {
+			seenP[m[1]] = true
+			apiPaths = append(apiPaths, m[1])
+		}
+	}
+	sort.Strings(domains)
+	sort.Strings(chainedGTMs)
+	sort.Strings(apiPaths)
+	return domains, chainedGTMs, apiPaths
+}
+
+func parseSPFAndDMARC(txtRecords, dmarcRecords []string) (cidrs []string, includes []string, dmarcDomains []string) {
+	seenC, seenI, seenD := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	for _, rec := range txtRecords {
+		if !strings.Contains(strings.ToLower(rec), "v=spf1") {
+			continue
+		}
+		for _, m := range spfIP4Re.FindAllStringSubmatch(rec, 30) {
+			if !seenC[m[1]] {
+				seenC[m[1]] = true
+				cidrs = append(cidrs, m[1])
+			}
+		}
+		for _, m := range spfIncludeRe.FindAllStringSubmatch(rec, 30) {
+			d := strings.ToLower(strings.TrimSuffix(m[1], "."))
+			if !seenI[d] {
+				seenI[d] = true
+				includes = append(includes, d)
+			}
+		}
+	}
+	for _, rec := range dmarcRecords {
+		for _, m := range dmarcMailDomainRe.FindAllStringSubmatch(rec, 15) {
+			d := strings.ToLower(strings.TrimSuffix(m[1], "."))
+			if !seenD[d] {
+				seenD[d] = true
+				dmarcDomains = append(dmarcDomains, d)
+			}
+		}
+	}
+	sort.Strings(cidrs)
+	sort.Strings(includes)
+	sort.Strings(dmarcDomains)
+	return cidrs, includes, dmarcDomains
+}
+
+func queryOTXAndHackerTargetPassiveDNS(ctx context.Context, client *http.Client, rootDomain string) []string {
+	seen := map[string]bool{}
+	add := func(h string) {
+		h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+		if h != "" && (h == rootDomain || strings.HasSuffix(h, "."+rootDomain)) && !strings.Contains(h, "*") {
+			seen[h] = true
+		}
+	}
+	// 1. AlienVault OTX passive_dns (zero-key)
+	cctx1, cancel1 := context.WithTimeout(ctx, 10*time.Second)
+	if req, err := http.NewRequestWithContext(cctx1, http.MethodGet, "https://otx.alienvault.com/api/v1/indicators/domain/"+url.PathEscape(rootDomain)+"/passive_dns", nil); err == nil {
+		if resp, rerr := client.Do(req); rerr == nil {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+			_ = resp.Body.Close()
+			if resp.StatusCode == 200 {
+				var otx struct {
+					PassiveDNS []struct {
+						Hostname string `json:"hostname"`
+					} `json:"passive_dns"`
+				}
+				if json.Unmarshal(raw, &otx) == nil {
+					for _, e := range otx.PassiveDNS {
+						add(e.Hostname)
+					}
+				}
+			}
+		}
+	}
+	cancel1()
+
+	// 2. HackerTarget hostsearch (zero-key CSV)
+	cctx2, cancel2 := context.WithTimeout(ctx, 10*time.Second)
+	if req, err := http.NewRequestWithContext(cctx2, http.MethodGet, "https://api.hackertarget.com/hostsearch/?q="+url.QueryEscape(rootDomain), nil); err == nil {
+		if resp, rerr := client.Do(req); rerr == nil {
+			raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+			_ = resp.Body.Close()
+			if resp.StatusCode == 200 && !strings.Contains(strings.ToLower(string(raw)), "api count exceeded") {
+				for _, line := range strings.Split(string(raw), "\n") {
+					if parts := strings.Split(line, ","); len(parts) >= 1 {
+						add(parts[0])
+					}
+				}
+			}
+		}
+	}
+	cancel2()
+
+	out := make([]string, 0, len(seen))
+	for h := range seen {
+		out = append(out, h)
+	}
+	sort.Strings(out)
+	if len(out) > 200 {
+		out = out[:200]
+	}
+	return out
+}
+
+func (s *Server) reconActionEstatePivot(ctx context.Context, taskID int64, rootDomain, targetURL string) (map[string]any, error) {
+	rootLow := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rootDomain), "*."))
+	if rootLow == "" && strings.TrimSpace(targetURL) != "" {
+		if u, err := url.Parse(strings.TrimSpace(targetURL)); err == nil {
+			rootLow = strings.ToLower(u.Hostname())
+		}
+	}
+	if rootLow == "" {
+		return nil, errors.New("root_domain or target_url is required for action=estate_pivot")
+	}
+	if strings.TrimSpace(targetURL) == "" {
+		targetURL = "https://" + rootLow
+	}
+
+	httpClient := s.buildWorkbenchHTTPClient(taskID, nil, true, 12*time.Second)
+	directClient := &http.Client{Timeout: 12 * time.Second}
+
+	// 1. Single passive GET -> CSP domains + GTM/GA4/UA IDs
+	var cspDomains, gtmIDs, ga4IDs, uaIDs, awIDs []string
+	if netguard.Policy(targetURL) == nil {
+		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil); err == nil {
+			if resp, rerr := httpClient.Do(req); rerr == nil {
+				htmlRaw, _ := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
+				_ = resp.Body.Close()
+				csp := resp.Header.Get("Content-Security-Policy") + " " + resp.Header.Get("Content-Security-Policy-Report-Only")
+				cspDomains = parseCSPDomains(csp)
+				gtmIDs, ga4IDs, uaIDs, awIDs = extractAnalyticsIDsFromHTML(string(htmlRaw))
+			}
+		}
+	}
+
+	// 2. Inspect GTM containers (touches Google only!) + FOFA pivot on GTM IDs
+	gtmContainers := map[string]any{}
+	gtmFOFAPivot := map[string]any{}
+	for i, gid := range gtmIDs {
+		if i >= 3 || ctx.Err() != nil {
+			break
+		}
+		doms, chained, paths := inspectGTMContainerJS(ctx, directClient, gid)
+		gtmContainers[gid] = map[string]any{
+			"embedded_domains": doms,
+			"chained_gtms":     chained,
+			"api_paths":        paths,
+		}
+		if s != nil && s.m != nil && s.m.pg != nil {
+			if out, ferr := s.serviceIntelQuery(ctx, "fofa", fmt.Sprintf(`body="%s"`, gid), 20); ferr == nil && len(out.Sample) > 0 {
+				gtmFOFAPivot[gid] = out.Sample
+			}
+		}
+	}
+
+	// 3. DNS Infrastructure Pivot: SPF/TXT CIDRs + DMARC + NS + AXFR + PTR
+	res := net.DefaultResolver
+	dctx, dcancel := context.WithTimeout(ctx, 8*time.Second)
+	txtRecs, _ := res.LookupTXT(dctx, rootLow)
+	dmarcRecs, _ := res.LookupTXT(dctx, "_dmarc."+rootLow)
+	nsRecs, _ := res.LookupNS(dctx, rootLow)
+	aRecs, _ := res.LookupHost(dctx, rootLow)
+	dcancel()
+	spfCIDRs, spfIncludes, dmarcDomains := parseSPFAndDMARC(txtRecs, dmarcRecs)
+
+	var nameservers []string
+	var axfrHits []string
+	for _, ns := range nsRecs {
+		h := strings.ToLower(strings.TrimSuffix(ns.Host, "."))
+		if h == "" {
+			continue
+		}
+		nameservers = append(nameservers, h)
+		if digBin, derr := exec.LookPath("dig"); derr == nil && len(nameservers) <= 4 {
+			actx, acancel := context.WithTimeout(ctx, 4*time.Second)
+			out, _ := exec.CommandContext(actx, digBin, "+time=3", "+tries=1", "axfr", "@"+h, rootLow).CombinedOutput()
+			acancel()
+			txt := string(out)
+			if strings.Contains(txt, "XFR size:") && !strings.Contains(txt, "Transfer failed") {
+				axfrHits = append(axfrHits, h)
+			}
+		}
+	}
+
+	// PTR reverse-DNS on resolved A records.
+	ptrMap := map[string][]string{}
+	for i, ip := range aRecs {
+		if i >= 6 {
+			break
+		}
+		pctx, pcancel := context.WithTimeout(ctx, 3*time.Second)
+		ptrs, _ := res.LookupAddr(pctx, ip)
+		pcancel()
+		if len(ptrs) > 0 {
+			ptrMap[ip] = ptrs
+		}
+	}
+
+	// 4. Zero-key OTX + HackerTarget passive DNS historical union.
+	passiveSubs := queryOTXAndHackerTargetPassiveDNS(ctx, directClient, rootLow)
+
+	return map[string]any{
+		"action":           "estate_pivot",
+		"root_domain":      rootLow,
+		"csp_domains":      cspDomains,
+		"gtm_ids":          gtmIDs,
+		"ga4_ids":          ga4IDs,
+		"ua_ids":           uaIDs,
+		"aw_ids":           awIDs,
+		"gtm_containers":   gtmContainers,
+		"gtm_fofa_pivot":   gtmFOFAPivot,
+		"spf_ip4_cidrs":    spfCIDRs,
+		"spf_includes":     spfIncludes,
+		"dmarc_domains":    dmarcDomains,
+		"nameservers":      nameservers,
+		"axfr_vulnerable":  axfrHits,
+		"ptr_reverse_dns":  ptrMap,
+		"otx_hackertarget": passiveSubs,
+	}, nil
+}
+
+// --- 4. Direct Origin-IP Confirmation Behind CDN/WAF (hakoriginfinder style) ---
+
+func extractHTMLTitle(body string) string {
+	m := htmlTitleRe.FindStringSubmatch(body)
+	if len(m) < 2 {
+		return ""
+	}
+	t := strings.Join(strings.Fields(strings.TrimSpace(m[1])), " ")
+	if len(t) > 120 {
+		t = t[:120]
+	}
+	return t
+}
+
+func detectCDNFromHeadersOrCNAME(hdr http.Header, cnames []string) (bool, string) {
+	for _, cn := range cnames {
+		low := strings.ToLower(cn)
+		for _, hint := range cdnCNAMEHints {
+			if strings.Contains(low, hint) {
+				return true, hint
+			}
+		}
+	}
+	if hdr != nil {
+		for _, k := range cdnHeaderKeys {
+			if hdr.Get(k) != "" {
+				return true, k
+			}
+		}
+		srv := strings.ToLower(hdr.Get("Server"))
+		for _, hint := range []string{"cloudflare", "akamai", "fastly", "cloudfront", "incapsula", "vercel", "netlify"} {
+			if strings.Contains(srv, hint) {
+				return true, hint
+			}
+		}
+	}
+	return false, ""
+}
+
+func compareOriginResponse(baselineStatus int, baselineTitle string, baselineLen int, candStatus int, candTitle string, candLen int) (bool, string) {
+	if candStatus != baselineStatus {
+		return false, "status_mismatch"
+	}
+	if baselineTitle != "" && strings.EqualFold(baselineTitle, candTitle) {
+		return true, "matching_status_and_title"
+	}
+	if baselineLen > 200 {
+		diff := candLen - baselineLen
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff*100 <= baselineLen*15 {
+			return true, "matching_status_and_body_length_within_15pct"
+		}
+	}
+	return false, "content_mismatch"
+}
+
+func (s *Server) reconActionOriginCheck(ctx context.Context, taskID int64, domain string, candidateIPs []string) (map[string]any, error) {
+	domain = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(domain), "*."))
+	if domain == "" || len(candidateIPs) == 0 {
+		return nil, errors.New("root_domain and hosts (candidate_ips) are required for action=origin_check")
+	}
+	if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
+		if ok, err := s.m.Assets().TaskAllowsHostAuthorized(taskID, domain); err == nil && !ok {
+			return nil, fmt.Errorf("domain %q is outside authorized task scope", domain)
+		}
+	}
+	baseURL := "https://" + domain + "/"
+	if err := netguard.Policy(baseURL); err != nil {
+		return nil, err
+	}
+	client := &http.Client{
+		Timeout: 10 * time.Second,
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("baseline fetch %s: %w", baseURL, err)
+	}
+	baseBody, _ := io.ReadAll(io.LimitReader(resp.Body, 128<<10))
+	_ = resp.Body.Close()
+	baseTitle := extractHTMLTitle(string(baseBody))
+	isCDN, cdnVendor := detectCDNFromHeadersOrCNAME(resp.Header, nil)
+
+	var confirmed []map[string]any
+	var checked int
+	for _, rawIP := range candidateIPs {
+		if checked >= 15 || ctx.Err() != nil {
+			break
+		}
+		ip := net.ParseIP(strings.TrimSpace(rawIP))
+		if ip == nil || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
+			continue
+		}
+		checked++
+		ipURL := "https://" + ip.String() + "/"
+		ipClient := &http.Client{
+			Timeout: 8 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{ServerName: domain, InsecureSkipVerify: true},
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		}
+		creq, cerr := http.NewRequestWithContext(ctx, http.MethodGet, ipURL, nil)
+		if cerr != nil {
+			continue
+		}
+		creq.Host = domain
+		cresp, derr := ipClient.Do(creq)
+		if derr != nil {
+			continue
+		}
+		cBody, _ := io.ReadAll(io.LimitReader(cresp.Body, 128<<10))
+		_ = cresp.Body.Close()
+		cCDN, _ := detectCDNFromHeadersOrCNAME(cresp.Header, nil)
+		cTitle := extractHTMLTitle(string(cBody))
+		matched, reason := compareOriginResponse(resp.StatusCode, baseTitle, len(baseBody), cresp.StatusCode, cTitle, len(cBody))
+		if matched && !cCDN {
+			confirmed = append(confirmed, map[string]any{
+				"ip":         ip.String(),
+				"domain":     domain,
+				"verdict":    "DIRECT_ORIGIN_CONFIRMED",
+				"reason":     reason,
+				"status":     cresp.StatusCode,
+				"title":      cTitle,
+				"body_bytes": len(cBody),
+			})
+		}
+	}
+	return map[string]any{
+		"action":           "origin_check",
+		"domain":           domain,
+		"baseline_status":  resp.StatusCode,
+		"baseline_title":   baseTitle,
+		"baseline_cdn":     isCDN,
+		"cdn_vendor":       cdnVendor,
+		"ips_checked":      checked,
+		"confirmed_origin": confirmed,
+	}, nil
+}
+
+// --- 5. Odd-One-Out + Haddix Heat-Map Pure Asset Ranking Engine -------------
+
+type assetRankInput struct {
+	URL        string
+	Host       string
+	Port       int
+	Status     int
+	Title      string
+	Server     string
+	BodyBytes  int
+	CDNFronted bool
+	CDNVendor  string
+	Source     string // permute | thc | chaos | vhost | gtm | csp | asset
+}
+
+type rankedAssetItem struct {
+	URL             string   `json:"url"`
+	Host            string   `json:"host"`
+	Status          int      `json:"status"`
+	Title           string   `json:"title,omitempty"`
+	Server          string   `json:"server,omitempty"`
+	BodyBytes       int      `json:"body_bytes"`
+	CDNFronted      bool     `json:"cdn_fronted"`
+	CDNVendor       string   `json:"cdn_vendor,omitempty"`
+	ClusterSize     int      `json:"cluster_size"`
+	IsOddOneOut     bool     `json:"is_odd_one_out"`
+	RaritySignals   []string `json:"rarity_signals,omitempty"`
+	PriorityScore   int      `json:"priority_score"`
+	Source          string   `json:"source,omitempty"`
+}
+
+func assetFingerprintClusterKey(a assetRankInput) string {
+	// Bucket body length to ±512B so dynamic CSRF nonces/timestamps still collapse together.
+	bucket := a.BodyBytes / 512
+	normTitle := strings.ToLower(strings.TrimSpace(a.Title))
+	normSrv := strings.ToLower(strings.TrimSpace(a.Server))
+	return fmt.Sprintf("%d|%s|%s|%d", a.Status, normTitle, normSrv, bucket)
+}
+
+func rankAssetSnapshots(items []assetRankInput) (ranked []rankedAssetItem, collapsedClusters []map[string]any) {
+	byCluster := map[string][]assetRankInput{}
+	for _, it := range items {
+		k := assetFingerprintClusterKey(it)
+		byCluster[k] = append(byCluster[k], it)
+	}
+	highHeatKeywords := []string{
+		"swagger", "openapi", "graphql", "graphiql", "actuator", "jenkins", "argocd",
+		"grafana", "kibana", "admin", "internal", "staging", "stg", "dev", "uat", "qa",
+		"preprod", "legacy", "b2b", "partner", "portal", "console", "upload", "sso", "oauth", "auth", "api",
+	}
+	trapPrefixes := []string{"www.", "blog.", "docs.", "status.", "help.", "support.", "careers.", "marketing.", "cdn.", "static."}
+
+	for key, group := range byCluster {
+		sort.Slice(group, func(i, j int) bool { return group[i].Host < group[j].Host })
+		rep := group[0]
+		size := len(group)
+		score := 40
+		var signals []string
+		isOdd := size == 1
+		if isOdd {
+			score += 25
+			signals = append(signals, "odd_one_out_singleton")
+		} else if size >= 3 {
+			score -= 20 + min(size*2, 30)
+			signals = append(signals, fmt.Sprintf("template_cluster_x%d", size))
+			collapsedClusters = append(collapsedClusters, map[string]any{
+				"cluster_key":    key,
+				"size":           size,
+				"representative": rep.URL,
+				"title":          rep.Title,
+				"status":         rep.Status,
+			})
+		}
+		if !rep.CDNFronted {
+			score += 20
+			signals = append(signals, "direct_non_cdn_origin")
+		}
+		if rep.Port != 0 && rep.Port != 80 && rep.Port != 443 {
+			score += 30
+			signals = append(signals, fmt.Sprintf("non_standard_port_%d", rep.Port))
+		}
+		if rep.Status == 401 || rep.Status == 403 {
+			score += 12
+			signals = append(signals, fmt.Sprintf("auth_gated_%d", rep.Status))
+		} else if rep.Status >= 200 && rep.Status < 300 {
+			score += 10
+		}
+		lowMix := strings.ToLower(rep.Host + " " + rep.Title + " " + rep.Server)
+		matchedHeat := 0
+		for _, kw := range highHeatKeywords {
+			if strings.Contains(lowMix, kw) {
+				matchedHeat++
+				if matchedHeat <= 3 {
+					signals = append(signals, "heat:"+kw)
+				}
+			}
+		}
+		score += min(matchedHeat, 4) * 10
+		for _, tp := range trapPrefixes {
+			if strings.HasPrefix(strings.ToLower(rep.Host), tp) {
+				score -= 35
+				signals = append(signals, "saturated_frontdoor")
+				break
+			}
+		}
+		if rep.Source == "permute" || rep.Source == "vhost" || rep.Source == "gtm" || rep.Source == "csp" {
+			score += 15
+			signals = append(signals, "non_ct_source:"+rep.Source)
+		}
+		ranked = append(ranked, rankedAssetItem{
+			URL:           rep.URL,
+			Host:          rep.Host,
+			Status:        rep.Status,
+			Title:         rep.Title,
+			Server:        rep.Server,
+			BodyBytes:     rep.BodyBytes,
+			CDNFronted:    rep.CDNFronted,
+			CDNVendor:     rep.CDNVendor,
+			ClusterSize:   size,
+			IsOddOneOut:   isOdd,
+			RaritySignals: signals,
+			PriorityScore: score,
+			Source:        rep.Source,
+		})
+	}
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].PriorityScore != ranked[j].PriorityScore {
+			return ranked[i].PriorityScore > ranked[j].PriorityScore
+		}
+		return ranked[i].Host < ranked[j].Host
+	})
+	return ranked, collapsedClusters
+}
+
+func (s *Server) reconActionRankAssets(ctx context.Context, taskID int64, hosts []string) (map[string]any, error) {
+	// If hosts not supplied, load up to 40 authorized live/unprobed hosts from task assets.
+	candSet := map[string]bool{}
+	var targets []string
+	addTarget := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return
+		}
+		if !strings.HasPrefix(strings.ToLower(raw), "http://") && !strings.HasPrefix(strings.ToLower(raw), "https://") {
+			raw = "https://" + raw
+		}
+		if !candSet[raw] && len(targets) < 40 {
+			candSet[raw] = true
+			targets = append(targets, raw)
+		}
+	}
+	for _, h := range hosts {
+		addTarget(h)
+	}
+	if len(targets) == 0 && taskID > 0 && s != nil && s.m != nil && s.m.pg != nil {
+		rows, err := s.m.pg.QueryContext(ctx, `
+SELECT COALESCE(NULLIF(a.url,''), a.domain)
+FROM task_asset_links l JOIN assets a ON a.id = l.asset_id
+WHERE l.task_id = $1 AND a.type IN ('service','subdomain','root_domain')
+  AND COALESCE(NULLIF(a.url,''), a.domain) <> ''
+ORDER BY a.id DESC LIMIT 40`, taskID)
+		if err == nil {
+			for rows.Next() {
+				var v string
+				if rows.Scan(&v) == nil {
+					addTarget(v)
+				}
+			}
+			rows.Close()
+		}
+	}
+	if len(targets) == 0 {
+		return nil, errors.New("no hosts provided and no task assets found to rank")
+	}
+
+	client := s.buildWorkbenchHTTPClient(taskID, nil, false, 8*time.Second)
+	var snaps []assetRankInput
+	for _, uStr := range targets {
+		if ctx.Err() != nil {
+			break
+		}
+		u, err := url.Parse(uStr)
+		if err != nil || u.Hostname() == "" || netguard.Policy(uStr) != nil {
+			continue
+		}
+		host := strings.ToLower(u.Hostname())
+		if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
+			if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, host); aerr == nil && !ok {
+				continue
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uStr, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		_ = resp.Body.Close()
+		isCDN, cdnVendor := detectCDNFromHeadersOrCNAME(resp.Header, nil)
+		port := 443
+		if u.Scheme == "http" {
+			port = 80
+		}
+		if ps := u.Port(); ps != "" {
+			if p, perr := strconv.Atoi(ps); perr == nil {
+				port = p
+			}
+		}
+		snaps = append(snaps, assetRankInput{
+			URL:        uStr,
+			Host:       host,
+			Port:       port,
+			Status:     resp.StatusCode,
+			Title:      extractHTMLTitle(string(body)),
+			Server:     resp.Header.Get("Server"),
+			BodyBytes:  len(body),
+			CDNFronted: isCDN,
+			CDNVendor:  cdnVendor,
+			Source:     "asset",
+		})
+	}
+	ranked, collapsed := rankAssetSnapshots(snaps)
+	var topOdd []rankedAssetItem
+	for _, r := range ranked {
+		if r.IsOddOneOut && len(topOdd) < 15 {
+			topOdd = append(topOdd, r)
+		}
+	}
+	return map[string]any{
+		"action":                      "rank_assets",
+		"hosts_fingerprinted":         len(snaps),
+		"top_odd_one_out_gems":        topOdd,
+		"ranked_portfolio":            ranked,
+		"collapsed_template_clusters": collapsed,
+	}, nil
+}
+
+// buildMultiLevelNamespacePermutations generates 2nd/3rd-level permutations inside
+// discovered sub-namespaces (e.g. "api.cloudcctv.uplus.co.kr" -> "dev.cloudcctv.uplus.co.kr",
+// "stg.cloudcctv.uplus.co.kr", "admin.cloudcctv.uplus.co.kr") that 1-level prefix lists miss.
+func buildMultiLevelNamespacePermutations(rootDomain string, seeds []string, capLimit int) []string {
+	rootLow := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rootDomain), "*."))
+	if rootLow == "" {
+		return nil
+	}
+	suffix := "." + rootLow
+	namespaces := map[string]bool{}
+	for _, s := range seeds {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if !strings.HasSuffix(s, suffix) {
+			continue
+		}
+		left := strings.TrimSuffix(s, suffix)
+		parts := strings.Split(left, ".")
+		if len(parts) >= 2 {
+			// Take the right-most sub-namespace (e.g. "cloudcctv" from "api.cloudcctv.uplus.co.kr").
+			ns := parts[len(parts)-1] + suffix
+			if len(parts[len(parts)-1]) >= 2 {
+				namespaces[ns] = true
+			}
+		}
+	}
+	envTokens := []string{"dev", "stg", "staging", "qa", "uat", "int", "internal", "admin", "api", "v2", "legacy", "preprod"}
+	seen := map[string]bool{}
+	var out []string
+	for ns := range namespaces {
+		for _, tok := range envTokens {
+			cand := tok + "." + ns
+			if !seen[cand] {
+				seen[cand] = true
+				out = append(out, cand)
+				if capLimit > 0 && len(out) >= capLimit {
+					sort.Strings(out)
+					return out
+				}
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
+}

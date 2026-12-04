@@ -31,7 +31,7 @@ var secretSettingKeys = []string{
 	// with a master key configured, because only a fixed list is sealed and these were
 	// missing from it; the startup re-seal covers nothing that is not listed here.
 	"shodan_api_keys", "virustotal_api_keys", "securitytrails_api_key",
-	"urlscan_api_key", "leakix_api_key", "netlas_api_key", "fofa_api_key", "chaos_api_key",
+	"urlscan_api_key", "leakix_api_key", "netlas_api_key", "fofa_api_key", "chaos_api_key", "serper_api_key",
 	// Platform credentials: a token or session cookie is as sensitive as any API
 	// key, and their setting namespace would otherwise look like ordinary config.
 	"programs.hackerone.token", "programs.bugcrowd.session",

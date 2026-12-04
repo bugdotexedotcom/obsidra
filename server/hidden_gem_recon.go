@@ -585,9 +585,15 @@ LIMIT 400`, taskID)
 			}
 		}
 	}
-	// Supplement with high-value non-CT staging/dev/internal/v2/partner prefixes on the root.
+	// Supplement with high-value non-CT staging/dev/internal/v2/partner prefixes on the root
+	// AND multi-level recursive namespace permutations (e.g. dev.cloudcctv.uplus.co.kr).
 	for _, p := range defaultVhostPrefixes {
 		h := p + "." + rootDomain
+		if !known[h] {
+			candSet[h] = true
+		}
+	}
+	for _, h := range buildMultiLevelNamespacePermutations(rootDomain, seedLines, 300) {
 		if !known[h] {
 			candSet[h] = true
 		}
@@ -611,7 +617,7 @@ LIMIT 400`, taskID)
 	if len(candidates) > 0 {
 		if dnsxBin, err := exec.LookPath("dnsx"); err == nil {
 			dctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-			cmd := exec.CommandContext(dctx, dnsxBin, "-silent", "-a", "-cname", "-resp", "-json", "-t", "50", "-retry", "1")
+			cmd := exec.CommandContext(dctx, dnsxBin, "-silent", "-a", "-cname", "-resp", "-json", "-wd", rootDomain, "-t", "50", "-retry", "1")
 			cmd.Stdin = strings.NewReader(strings.Join(candidates, "\n") + "\n")
 			out, _ := cmd.Output()
 			cancel()
@@ -1310,28 +1316,13 @@ func (s *Server) reconActionIntelPivot(ctx context.Context, taskID int64, domain
 	}
 	client := s.buildWorkbenchHTTPClient(taskID, nil, true, 12*time.Second)
 
-	// 1. Compute Shodan/FOFA exact MMH3 favicon hash when target_url or domain is given.
-	var faviconHash *int32
-	faviconURL := ""
-	if strings.TrimSpace(targetURL) != "" {
-		if u, err := url.Parse(strings.TrimSpace(targetURL)); err == nil && u.Host != "" {
-			faviconURL = u.Scheme + "://" + u.Host + "/favicon.ico"
-		}
-	} else if domain != "" {
-		faviconURL = "https://" + domain + "/favicon.ico"
+	// 1. Discover favicon from HTML <link rel="icon"> (falling back to /favicon.ico)
+	// and compute BOTH Shodan/FOFA exact MMH3 and MD5 hashes.
+	pageForIcon := strings.TrimSpace(targetURL)
+	if pageForIcon == "" && domain != "" {
+		pageForIcon = "https://" + domain + "/"
 	}
-	if faviconURL != "" && netguard.Policy(faviconURL) == nil {
-		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, faviconURL, nil); err == nil {
-			if resp, rerr := client.Do(req); rerr == nil {
-				rawIcon, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
-				_ = resp.Body.Close()
-				if resp.StatusCode == 200 && len(rawIcon) > 0 {
-					h := shodanFaviconMMH3(rawIcon)
-					faviconHash = &h
-				}
-			}
-		}
-	}
+	faviconURL, faviconHash, faviconMD5 := fetchFaviconHashes(ctx, client, pageForIcon)
 
 	// 2. Passive multi-provider pivots using Obsidra's already-configured 7 recon API keys!
 	providerHits := map[string]any{}
@@ -1411,6 +1402,9 @@ func (s *Server) reconActionIntelPivot(ctx context.Context, taskID int64, domain
 	if faviconHash != nil {
 		res["favicon_url"] = faviconURL
 		res["favicon_mmh3"] = *faviconHash
+		if faviconMD5 != "" {
+			res["favicon_md5"] = faviconMD5
+		}
 	}
 	return res, nil
 }
@@ -1609,22 +1603,27 @@ func (s *Server) reconActionSpecsAndHistory(ctx context.Context, taskID int64, b
 
 func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 	return wrTool(hiddenGemReconToolName,
-		"Deterministic hidden-gem recon engine for wide-scope/wildcard programs (goes beyond crt.sh/subfinder). Actions:\n"+
-			"- permute: pattern-learned alterx + wildcard-filtered dnsx resolution + dangling CNAME takeover detection (finds non-CT staging/dev/internal/v2 hosts)\n"+
+		"Deterministic PURE-RECON & ASSET-RANKING engine for wide-scope/wildcard programs (zero exploit testing, zero DAST). Actions:\n"+
+			"- permute: multi-level alterx + wildcard-filtered dnsx (-wd) + dangling CNAME detection (finds non-CT staging/dev/internal/v2/3rd-level hosts)\n"+
 			"- ports_and_tls: naabu non-standard web/API ports (8080,8443,9443,3000,9090,...) + httpx + live TLS SAN extraction\n"+
-			"- intel_pivot: Shodan/FOFA exact MMH3 favicon hash + 7-provider service_intel pivot (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas) + THC API (ip.thc.org) + ProjectDiscovery Chaos + Postman Public Network\n"+
-			"- thc_lookup: zero-key ip.thc.org /sb/ + /cn/ paginated lookup for root domains or bare IPs (reverse-IP co-hosted domains + CNAME records)\n"+
-			"- chaos_lookup: zero-key ProjectDiscovery Chaos public bug-bounty dataset (chaos-data.projectdiscovery.io) + optional Chaos DNS API, returning novel in-scope subdomains not yet in task assets\n"+
+			"- intel_pivot: smart HTML <link rel=icon> MMH3+MD5 favicon hash + 7-provider service_intel (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas) + THC API + ProjectDiscovery Chaos + Postman Public Network\n"+
+			"- thc_lookup: zero-key ip.thc.org /sb/ + /cn/ paginated lookup for root domains or bare IPs\n"+
+			"- chaos_lookup: ProjectDiscovery Chaos public index+zip + live Chaos DNS API (returns novel in-scope subdomains)\n"+
+			"- dork_recon: real Google/search dorking (Serper -> Brave -> Tavily -> Wayback CDX; never DDG) for hidden subdomains, admin/API paths, artifacts, and external SaaS/GitHub/Postman leads\n"+
+			"- estate_pivot: horizontal expansion via CSP headers, GTM/GA4/UA containers (gtm.js + FOFA pivot), SPF CIDRs/includes, DMARC domains, NS/AXFR check, PTR reverse-DNS, and OTX/HackerTarget passive DNS\n"+
+			"- origin_check: hakoriginfinder-style direct origin-IP confirmation behind Cloudflare/Akamai (pure response fingerprinting)\n"+
 			"- vhost_and_cname: baseline-calibrated Host: virtual-host discovery on shared ALB/Nginx IPs\n"+
-			"- specs_and_history: soft-404-calibrated probe for OpenAPI/Swagger, GraphQL, Spring Actuator (/actuator/env,/heapdump), OIDC/JWKS, /.git/HEAD, metrics\n"+
-			"- cloud_and_maps: mines task JS bundles for exposed .js.map sourcemaps (sourcesContent), S3/GCS/Azure/Firebase buckets (with structural LIST & NoSuchBucket checks), RFC1918 internal IPs, and hidden admin/API routes",
+			"- specs_and_history: soft-404-calibrated inventory of OpenAPI/Swagger, GraphQL, Actuator/metrics, OIDC/JWKS, /.git/HEAD, robots/sitemap\n"+
+			"- cloud_and_maps: passive JS bundle mining for .js.map sourcemaps, S3/GCS/Azure/Firebase references, RFC1918 IPs, and unlinked API routes\n"+
+			"- rank_assets: odd-one-out fingerprint clustering + CDN vs direct-origin separation + Haddix heat-map priority ranking",
 		objSchema(map[string]any{
-			"action":         map[string]any{"type": "string", "enum": []string{"permute", "ports_and_tls", "intel_pivot", "thc_lookup", "chaos_lookup", "vhost_and_cname", "specs_and_history", "cloud_and_maps"}},
-			"root_domain":    strParam("Target root domain or bare IP (for permute, intel_pivot, thc_lookup, chaos_lookup, vhost_and_cname)"),
+			"action":         map[string]any{"type": "string", "enum": []string{"permute", "ports_and_tls", "intel_pivot", "thc_lookup", "chaos_lookup", "dork_recon", "estate_pivot", "origin_check", "vhost_and_cname", "specs_and_history", "cloud_and_maps", "rank_assets"}},
+			"root_domain":    strParam("Target root domain or bare IP (for permute, intel_pivot, thc_lookup, chaos_lookup, dork_recon, estate_pivot, origin_check, vhost_and_cname)"),
 			"cnames_only":    map[string]any{"type": "boolean", "description": "For thc_lookup: fetch only CNAME records (/cn/)"},
 			"max_pages":      map[string]any{"type": "integer", "description": "For thc_lookup: pages of 100 entries to fetch (default 3, max 5)"},
 			"seeds":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional known subdomains to learn naming grammar from (for permute)"},
-			"hosts":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Authorized hosts/IPs to scan non-standard ports and TLS SANs (for ports_and_tls)"},
+			"hosts":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Authorized hosts or candidate IPs (for ports_and_tls, origin_check, rank_assets)"},
+			"custom_dorks":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional extra search dork queries (for dork_recon)"},
 			"js_urls":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional extra .js URLs to probe for .js.map sourcemaps (for cloud_and_maps)"},
 			"ports":          strParam("Optional comma-separated ports for ports_and_tls (default: 8080,8443,8000,8008,8888,9000,9090,9443,3000,4000,5000,7001,7443,10443)"),
 			"target_url":     strParam("Full http(s) URL (for intel_pivot favicon fetch, vhost_and_cname IP/ALB endpoint, or specs_and_history base_url)"),
@@ -1638,6 +1637,7 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 				RootDomain    string   `json:"root_domain"`
 				Seeds         []string `json:"seeds"`
 				Hosts         []string `json:"hosts"`
+				CustomDorks   []string `json:"custom_dorks"`
 				JSURLs        []string `json:"js_urls"`
 				Ports         string   `json:"ports"`
 				TargetURL     string   `json:"target_url"`
@@ -1666,14 +1666,22 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 				res, err = s.reconActionTHCLookup(ctx, taskID, a.RootDomain, a.CNAMEsOnly, a.MaxPages)
 			case "chaos_lookup":
 				res, err = s.reconActionChaosLookup(ctx, taskID, a.RootDomain, a.OrgQuery)
+			case "dork_recon":
+				res, err = s.reconActionDorkRecon(ctx, taskID, a.RootDomain, a.CustomDorks)
+			case "estate_pivot":
+				res, err = s.reconActionEstatePivot(ctx, taskID, a.RootDomain, a.TargetURL)
+			case "origin_check":
+				res, err = s.reconActionOriginCheck(ctx, taskID, a.RootDomain, a.Hosts)
 			case "vhost_and_cname":
 				res, err = s.reconActionVhostAndCNAME(ctx, taskID, a.TargetURL, a.RootDomain, a.Prefixes)
 			case "specs_and_history":
 				res, err = s.reconActionSpecsAndHistory(ctx, taskID, a.TargetURL)
 			case "cloud_and_maps":
 				res, err = s.reconActionCloudAndMaps(ctx, taskID, a.JSURLs)
+			case "rank_assets":
+				res, err = s.reconActionRankAssets(ctx, taskID, a.Hosts)
 			default:
-				return actool.Errorf("action must be one of permute, ports_and_tls, intel_pivot, vhost_and_cname, specs_and_history, cloud_and_maps"), nil
+				return actool.Errorf("action must be one of permute, ports_and_tls, intel_pivot, thc_lookup, chaos_lookup, dork_recon, estate_pivot, origin_check, vhost_and_cname, specs_and_history, cloud_and_maps, rank_assets"), nil
 			}
 			if err != nil {
 				return actool.Errorf(err.Error()), nil

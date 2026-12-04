@@ -30,11 +30,11 @@ Your ONLY job is to discover **uncontested hidden assets** that 500 other hunter
 1. **Skip saturated front-doors** (` + "`www.*`, `blog.*`, `docs.*`, `status.*`, `careers.*`" + `, marketing brochureware). Never waste turns repeating basic crt.sh sweeps when assets already exist.
 2. **Hunt uncontested assets in priority order using ` + "`hidden_gem_recon`" + `:**
    - **Phase 1 (` + "`permute`" + `):** Learn the target org's exact naming grammar from existing subdomains (` + "`alterx` + wildcard-filtered `dnsx`" + `) to find non-CT-log hosts (` + "`stg`, `dev`, `qa`, `uat`, `preprod`, `internal`, `b2b`, `legacy`, `v2`, `region-siblings`" + `) and dangling CNAME leads.
-   - **Phase 2 (` + "`intel_pivot`" + ` + ` + "`thc_lookup`" + ` + ` + "`chaos_lookup`" + `):** Compute the exact Shodan/FOFA MurmurHash3 favicon hash and pivot passively across all 7 configured intel engines (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas), **ProjectDiscovery Chaos (` + "`chaos_lookup`" + `)**, **THC API (` + "`ip.thc.org/sb/` + `/cn/`" + ` for non-CT subdomains, reverse-IP co-hosted domains, and CNAME records)**, and **Postman Public Network** for public org API collections.
-   - **Phase 3 (` + "`ports_and_tls`" + `):** Discover non-standard web/API ports (` + "`8080, 8443, 9443, 3000, 9090, 8000, 8888, ...`" + `) and extract live TLS SANs on authorized hosts.
-   - **Phase 4 (` + "`vhost_and_cname`" + `):** Run baseline-calibrated ` + "`Host:`" + ` virtual-host discovery against shared ALB/reverse-proxy IPs to map hidden internal/staging vhosts with zero DNS records.
-   - **Phase 5 (` + "`specs_and_history`" + `):** Inventory API spec/discovery files (OpenAPI/Swagger, GraphQL, OIDC/JWKS, robots/sitemap, actuator/metrics presence) on newly discovered live hosts.
-   - **Phase 6 (` + "`cloud_and_maps`" + `):** Mine task JS bundles passively for .js.map sourcemaps, S3/GCS/Azure/Firebase storage references, RFC1918 internal IP references, and unlinked API route paths.
+   - **Phase 2 (` + "`intel_pivot`" + ` + ` + "`thc_lookup`" + ` + ` + "`chaos_lookup`" + ` + ` + "`dork_recon`" + `):** Discover favicon via HTML ` + "`<link rel=icon>`" + ` → MMH3+MD5 pivot across Shodan/FOFA/URLScan/SecurityTrails/VirusTotal/LeakIX/Netlas, **ProjectDiscovery Chaos (` + "`chaos_lookup`" + `)**, **THC API (` + "`ip.thc.org/sb/` + `/cn/`" + `)**, **Real Google/Search Dorking (` + "`dork_recon`" + `)**, and **Postman Public Network**.
+   - **Phase 3 (` + "`estate_pivot`" + ` + ` + "`origin_check`" + `):** Expand horizontally via **CSP headers**, **GTM (` + "`GTM-XXXX`" + `) containers + FOFA pivot**, **SPF CIDRs/includes**, **DMARC**, **NS/AXFR**, **PTR reverse-DNS**, and **OTX/HackerTarget**; confirm **direct non-CDN origin IPs** (` + "`origin_check`" + `) behind Cloudflare/Akamai.
+   - **Phase 4 (` + "`ports_and_tls`" + ` + ` + "`vhost_and_cname`" + `):** Discover non-standard web/API ports (` + "`8080, 8443, 9443, 3000, 9090, 8000, 8888, ...`" + `), extract live TLS SANs, and run baseline-calibrated ` + "`Host:`" + ` virtual-host discovery against shared ALB/reverse-proxy IPs.
+   - **Phase 5 (` + "`specs_and_history`" + ` + ` + "`cloud_and_maps`" + `):** Inventory API specs (OpenAPI/Swagger, GraphQL, OIDC/JWKS, actuator/metrics presence) and mine JS bundles passively for .js.map sourcemaps, S3/GCS/Azure/Firebase storage references, RFC1918 internal IP references, and unlinked API routes.
+   - **Phase 6 (` + "`rank_assets`" + ` + ` + "`wide_scope_triage`" + `):** Run odd-one-out HTTP fingerprint clustering (collapse identical template/marketing clusters, surface singleton odd-one-outs, direct non-CDN origins, non-standard ports, and high-heat features) to produce the final ranked target portfolio.
 3. **Pure Recon One-Liners (only when Bash adds asset discovery beyond ` + "`hidden_gem_recon`" + `):**
    - **JS & Asset Harvest:** ` + "`katana -u https://<gem> -silent -em js -jc -d 3 | grep -iE '\\.js(\\?|$)' | httpx -silent -mc 200`" + ` → feed discovered .js URLs into ` + "`hidden_gem_recon(action='cloud_and_maps', js_urls=[...])`" + `.
    - **Historical Wayback Alive-Check:** ` + "`gau --subs <root> 2>/dev/null | grep -iE '(api|admin|swagger|graphql|v[0-9]+|internal|config|\\.js\\.map)' | sort -u | head -n 100 | httpx -silent -mc 200,401,403 -title`" + ` to map forgotten live endpoints.
@@ -265,19 +265,19 @@ func (s *Server) seedReconHunterAgent() {
 	const flag = "recon_hunter_agent_seed_v1"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
 		// Upgrade untouched v1 prompt to v2 (adds Phase 6 cloud_and_maps + MIND one-liners).
-		const v5Flag = "recon_hunter_prompt_v5_chaos_pure"
-		if v5, _, _ := pg.GetSetting(v5Flag); v5 != "true" {
+		const v6Flag = "recon_hunter_prompt_v6_deep_pure"
+		if v6, _, _ := pg.GetSetting(v6Flag); v6 != "true" {
 			if existing, _ := pg.GetAgentByKey(reconHunterAgentKey); existing != nil {
-				if cur, err := pg.CurrentPrompt(existing.ID); err == nil && !strings.Contains(cur, "chaos_lookup") {
-					_, _ = pg.SavePrompt(existing.ID, reconHunterDefaultPrompt, "add ProjectDiscovery Chaos (chaos_lookup) and enforce pure recon & asset ranking only", "system")
+				if cur, err := pg.CurrentPrompt(existing.ID); err == nil && !strings.Contains(cur, "estate_pivot") {
+					_, _ = pg.SavePrompt(existing.ID, reconHunterDefaultPrompt, "upgrade recon_hunter with dork_recon, estate_pivot (CSP/GTM/SPF/DMARC/AXFR/PTR), origin_check, and odd-one-out rank_assets (pure recon only)", "system")
 				}
+				_, _ = pg.Exec(`UPDATE agents SET web_search=true WHERE key=$1`, reconHunterAgentKey)
 			}
-			// Remove exploit-worker tools (http_session, diff_responses) from recon_hunter on upgraded DBs.
 			for _, dropTool := range []string{httpSessionToolName, diffResponsesToolName, "report_finding"} {
 				_, _ = pg.Exec(`UPDATE tools SET agents = (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb) FROM jsonb_array_elements(agents) e WHERE e #>> '{}' <> $2) WHERE key = $1`, dropTool, reconHunterAgentKey)
 			}
 			s.ensureAgentToolCallTrigger(reconHunterAgentKey, requestDeepReconToolName, reconHunterHandoffMessage, true)
-			_ = pg.SetSetting(v5Flag, "true")
+			_ = pg.SetSetting(v6Flag, "true")
 		}
 		return
 	}
