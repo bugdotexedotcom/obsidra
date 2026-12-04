@@ -2,9 +2,10 @@
 
 import * as React from "react";
 
-import { ArrowDownIcon, ArrowUpIcon, PlusIcon } from "lucide-react";
+import { ArrowDownIcon, ArrowUpIcon, CameraIcon, PlusIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { EvidenceScreenshotDialog, type EvidenceScreenshotTarget } from "@/components/evidence-screenshot-dialog";
 import { TrafficEvidenceViewer } from "@/components/traffic-evidence-viewer";
 import { TrafficPickerDialog } from "@/components/traffic-picker-dialog";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -49,6 +50,7 @@ export function FindingTrafficPanel({
   const [error, setError] = React.useState("");
   const [adding, setAdding] = React.useState(false);
   const [preview, setPreview] = React.useState<string | null>(null);
+  const [screenshotTarget, setScreenshotTarget] = React.useState<EvidenceScreenshotTarget | null>(null);
   const [editing, setEditing] = React.useState<FindingTrafficBinding | null>(null);
   const [role, setRole] = React.useState<TrafficEvidenceRole>("supporting");
   const [note, setNote] = React.useState("");
@@ -161,6 +163,22 @@ export function FindingTrafficPanel({
                     <Button variant="outline" size="sm" onClick={() => setPreview(b.id)}>
                       View message
                     </Button>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() =>
+                        setScreenshotTarget({
+                          kind: "finding",
+                          findingId,
+                          bindingId: b.id,
+                          contextTask,
+                          label: `${b.snapshot.method} ${b.snapshot.url} (${b.snapshot.status})`,
+                        })
+                      }
+                    >
+                      <CameraIcon className="size-3.5" data-icon="inline-start" />
+                      Screenshot
+                    </Button>
                     {!readOnly ? (
                       <>
                         <Button
@@ -230,6 +248,7 @@ export function FindingTrafficPanel({
         contextTask={contextTask}
         onClose={() => setPreview(null)}
       />
+      <EvidenceScreenshotDialog target={screenshotTarget} onClose={() => setScreenshotTarget(null)} />
       <Dialog
         open={editing !== null}
         onOpenChange={(open) => {

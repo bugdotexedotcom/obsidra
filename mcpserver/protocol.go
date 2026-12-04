@@ -9,6 +9,7 @@
 package mcpserver
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 )
@@ -58,11 +59,12 @@ func resultResponse(id json.RawMessage, result any) response {
 	return response{JSONRPC: "2.0", ID: id, Result: result}
 }
 
-// toolContent is one MCP content block. Obsidra only ever returns text, carrying
-// JSON so the calling model reads structured data without a custom schema.
+// toolContent is one MCP content block (text or inline PNG image).
 type toolContent struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type     string `json:"type"`
+	Text     string `json:"text,omitempty"`
+	MimeType string `json:"mimeType,omitempty"`
+	Data     string `json:"data,omitempty"`
 }
 
 type callResult struct {
@@ -76,6 +78,19 @@ func textResult(v any) (callResult, error) {
 		return callResult{}, err
 	}
 	return callResult{Content: []toolContent{{Type: "text", Text: string(b)}}}, nil
+}
+
+func imageAndTextResult(png []byte, meta any) (callResult, error) {
+	b, err := json.MarshalIndent(meta, "", "  ")
+	if err != nil {
+		return callResult{}, err
+	}
+	return callResult{
+		Content: []toolContent{
+			{Type: "image", MimeType: "image/png", Data: base64.StdEncoding.EncodeToString(png)},
+			{Type: "text", Text: string(b)},
+		},
+	}, nil
 }
 
 func errorResult(format string, args ...any) callResult {

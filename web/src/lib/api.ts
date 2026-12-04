@@ -787,6 +787,51 @@ export const api = {
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   },
+  fetchFindingTrafficScreenshot: async (
+    id: string,
+    bindingId: string,
+    opts?: { theme?: "dark" | "light"; layout?: "split" | "stacked"; redact?: boolean; highlight?: string; width?: number },
+    contextTask?: string,
+  ): Promise<Blob> => {
+    const params = new URLSearchParams();
+    if (opts?.theme) params.set("theme", opts.theme);
+    if (opts?.layout) params.set("layout", opts.layout);
+    if (opts?.redact) params.set("redact", "true");
+    if (opts?.highlight?.trim()) params.set("highlight", opts.highlight.trim());
+    if (opts?.width) params.set("width", String(opts.width));
+    if (contextTask) params.set("context_task", contextTask);
+    const qs = params.toString();
+    const token = getToken();
+    const response = await fetch(
+      `/api/exploration/findings/${encodeURIComponent(id)}/traffic/${encodeURIComponent(bindingId)}/screenshot${qs ? `?${qs}` : ""}`,
+      { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+    );
+    if (response.status === 401) handleUnauthorized();
+    if (!response.ok) {
+      throw new Error(await extractErrorMessage(response, "Failed to render evidence screenshot"));
+    }
+    return response.blob();
+  },
+  fetchTrafficExchangeScreenshot: async (
+    trafficId: string,
+    opts?: { theme?: "dark" | "light"; layout?: "split" | "stacked"; redact?: boolean; highlight?: string; width?: number },
+  ): Promise<Blob> => {
+    const params = new URLSearchParams({ id: trafficId });
+    if (opts?.theme) params.set("theme", opts.theme);
+    if (opts?.layout) params.set("layout", opts.layout);
+    if (opts?.redact) params.set("redact", "true");
+    if (opts?.highlight?.trim()) params.set("highlight", opts.highlight.trim());
+    if (opts?.width) params.set("width", String(opts.width));
+    const token = getToken();
+    const response = await fetch(`/api/traffic/exchange/screenshot?${params.toString()}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (response.status === 401) handleUnauthorized();
+    if (!response.ok) {
+      throw new Error(await extractErrorMessage(response, "Failed to render evidence screenshot"));
+    }
+    return response.blob();
+  },
   // Finding chain: the subgraph (nodes + edges) traced from the finding node back to the task's origin node.
   findingLineage: (id: string) => get<{ nodes: TaskNode[]; edges: Edge[] }>(`/exploration/findings/${id}/lineage`),
   // Audit trail for a finding: report, verification, triage verdict and operator status

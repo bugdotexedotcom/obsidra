@@ -107,6 +107,7 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolRecordArtifactReceipt(),
 		s.toolFindFindingCandidates(),
 		s.toolCheckSubmissionReadiness(),
+		s.toolRenderEvidenceScreenshot(),
 		s.toolSetFindingTriage(),
 		s.toolUpdateFindingEscalation(),
 		s.toolConfirmFindingEscalation(),
@@ -601,6 +602,8 @@ func (s *Server) seedOrchestrationTools() {
 		bindings := autoAgents
 		if t.Name() == "bind_finding_traffic" {
 			bindings = json.RawMessage(`["reporter"]`)
+		} else if t.Name() == renderEvidenceScreenshotToolName {
+			bindings = json.RawMessage(`["auto","reporter","triager","worker"]`)
 		}
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
 	}
@@ -644,7 +647,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 14
+const toolSchemaRefreshVersion = 15
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {

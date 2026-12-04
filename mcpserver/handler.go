@@ -35,7 +35,11 @@ type Handler struct {
 
 // New builds the handler. name and version are reported in serverInfo.
 func New(backend Backend, auth Authenticator, name, version string) *Handler {
-	return &Handler{backend: backend, auth: auth, name: name, version: version, tools: readTools()}
+	tools := readTools()
+	if _, ok := backend.(EvidenceScreenshotter); ok {
+		tools = append(tools, evidenceScreenshotTool())
+	}
+	return &Handler{backend: backend, auth: auth, name: name, version: version, tools: tools}
 }
 
 // ServeHTTP implements the Streamable HTTP transport without SSE: one POST, one
@@ -131,6 +135,9 @@ func (h *Handler) callTool(ctx context.Context, scopes map[Scope]bool, req reque
 	out, err := t.run(ctx, h.backend, p.Arguments)
 	if err != nil {
 		return resultResponse(req.ID, errorResult("tool %q failed: %v", t.name, err))
+	}
+	if cr, ok := out.(callResult); ok {
+		return resultResponse(req.ID, cr)
 	}
 	res, err := textResult(out)
 	if err != nil {

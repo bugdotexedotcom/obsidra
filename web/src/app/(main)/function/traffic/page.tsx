@@ -8,6 +8,7 @@ import {
   ArrowDownWideNarrowIcon,
   ArrowRightIcon,
   ArrowUpNarrowWideIcon,
+  CameraIcon,
   ChevronDownIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -22,6 +23,7 @@ import {
 import { toast } from "sonner";
 
 import { ContentValue } from "@/components/content/content-value";
+import { EvidenceScreenshotDialog, type EvidenceScreenshotTarget } from "@/components/evidence-screenshot-dialog";
 import { WorkerWaveGlyph } from "@/components/fx/animated-icons";
 import { CountUp } from "@/components/fx/count-up";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
@@ -207,6 +209,7 @@ const STATUS_BUCKETS = ["2xx", "3xx", "4xx", "5xx"];
 export default function TrafficPage() {
   const [selectedFlows, setSelectedFlows] = React.useState<Set<string>>(() => new Set());
   const [linking, setLinking] = React.useState(false);
+  const [screenshotTarget, setScreenshotTarget] = React.useState<EvidenceScreenshotTarget | null>(null);
   const [page, setPage] = React.useState(0);
   const [size, setSize] = React.useState(50);
   const [host, setHost] = React.useState(""); // raw host input
@@ -1024,6 +1027,7 @@ export default function TrafficPage() {
           onBound={() => setSelectedFlows(new Set())}
         />
       ) : null}
+      <EvidenceScreenshotDialog target={screenshotTarget} onClose={() => setScreenshotTarget(null)} />
       <Sheet open={selected !== null} onOpenChange={(open) => !open && setSelected(null)}>
         <SheetContent className="w-full! max-w-none! gap-0 p-0 sm:w-[48rem]! sm:max-w-[48rem]!">
           {selected && (
@@ -1034,6 +1038,21 @@ export default function TrafficPage() {
                   <Badge variant="secondary" className={cn("font-mono tabular-nums", statusTone(selected.status))}>
                     {selected.status}
                   </Badge>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    className="h-7 gap-1.5 text-xs"
+                    onClick={() =>
+                      setScreenshotTarget({
+                        kind: "traffic",
+                        trafficId: selected.id,
+                        label: `${selected.method} ${selected.url} (${selected.status})`,
+                      })
+                    }
+                  >
+                    <CameraIcon className="size-3.5" />
+                    Screenshot
+                  </Button>
                   <span className="ml-auto text-xs text-muted-foreground tabular-nums">{fmtTime(selected.ts)}</span>
                 </div>
                 <SheetTitle className="break-all font-mono">{selected.host}</SheetTitle>

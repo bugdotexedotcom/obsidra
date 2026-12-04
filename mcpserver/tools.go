@@ -70,6 +70,64 @@ type HintResult struct {
 	Added bool   `json:"added"`
 }
 
+// EvidenceScreenshotRequest names either a bound finding evidence pair
+// (FindingID + BindingID) or a raw traffic exchange (TrafficID) to render into
+// a Caido-style shareable PNG screenshot.
+type EvidenceScreenshotRequest struct {
+	FindingID  int64    `json:"finding_id,omitempty"`
+	BindingID  int64    `json:"binding_id,omitempty"`
+	TrafficID  string   `json:"traffic_id,omitempty"`
+	Theme      string   `json:"theme,omitempty"`
+	Layout     string   `json:"layout,omitempty"`
+	Redact     bool     `json:"redact,omitempty"`
+	Highlights []string `json:"highlight,omitempty"`
+	Width      int      `json:"width,omitempty"`
+}
+
+// EvidenceScreenshotter is an optional Backend capability for rendering HTTP
+// request/response pairs as shareable inline PNG evidence screenshots.
+type EvidenceScreenshotter interface {
+	RenderEvidenceScreenshot(ctx context.Context, req EvidenceScreenshotRequest) (png []byte, meta map[string]any, err error)
+}
+
+func evidenceScreenshotTool() tool {
+	return tool{
+		name:        "screenshot_evidence",
+		description: "Render a captured HTTP request/response pair (either a finding's bound traffic evidence via finding_id+binding_id, or any recorded exchange via traffic_id) into a Caido-style shareable 2x retina PNG screenshot returned inline alongside its saved path and download URL.",
+		scope:       ScopeRead,
+		schema: objectSchema(
+			`"finding_id":{"type":"integer","description":"Standalone finding ID (pair with binding_id; omit when using traffic_id)"}` +
+				`,"binding_id":{"type":"integer","description":"Traffic binding ID on the finding (from get_finding_traffic; optional if finding has bindings, defaults to first proof binding)"}` +
+				`,"traffic_id":{"type":"string","description":"Raw captured traffic exchange ID (alternative to finding_id+binding_id)"}` +
+				`,"theme":{"type":"string","enum":["dark","light"],"description":"Color theme (default dark)"}` +
+				`,"layout":{"type":"string","enum":["split","stacked"],"description":"Side-by-side split or stacked panes (default split)"}` +
+				`,"redact":{"type":"boolean","description":"Mask Authorization, Cookie, Set-Cookie, and API-key header values (default false)"}` +
+				`,"highlight":{"type":"array","items":{"type":"string"},"description":"Optional case-insensitive proof markers to highlight in amber inside headers and bodies"}` +
+				`,"width":{"type":"integer","description":"Viewport width in px (960..1920, default 1440)"}`,
+		),
+		run: func(ctx context.Context, b Backend, args json.RawMessage) (any, error) {
+			ss, ok := b.(EvidenceScreenshotter)
+			if !ok {
+				return nil, fmt.Errorf("evidence screenshots are not supported by this backend")
+			}
+			var in EvidenceScreenshotRequest
+			if len(args) > 0 {
+				if err := json.Unmarshal(args, &in); err != nil {
+					return nil, fmt.Errorf("invalid screenshot_evidence arguments")
+				}
+			}
+			if in.FindingID <= 0 && strings.TrimSpace(in.TrafficID) == "" {
+				return nil, fmt.Errorf("either finding_id or traffic_id is required")
+			}
+			png, meta, err := ss.RenderEvidenceScreenshot(ctx, in)
+			if err != nil {
+				return nil, err
+			}
+			return imageAndTextResult(png, meta)
+		},
+	}
+}
+
 // SpawnRequest is one task-creation request from an external agent.
 type SpawnRequest struct {
 	Description string `json:"description"`
