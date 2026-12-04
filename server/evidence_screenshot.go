@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -26,9 +27,28 @@ const (
 )
 
 func parseScreenshotOptions(r *http.Request) evidence.ScreenshotOptions {
+	// Support POST JSON body for rich Caido rule arrays (highlight_rules, redaction_rules, headers_to_hide).
+	if r.Method == http.MethodPost && r.Body != nil {
+		var body mcpserver.EvidenceScreenshotRequest
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 256<<10))
+		if len(bytes.TrimSpace(raw)) > 0 && json.Unmarshal(raw, &body) == nil {
+			return screenshotOptionsFromRequest(body)
+		}
+	}
 	q := r.URL.Query()
 	width, _ := strconv.Atoi(strings.TrimSpace(q.Get("width")))
 	redact := strings.EqualFold(strings.TrimSpace(q.Get("redact")), "true") || strings.TrimSpace(q.Get("redact")) == "1"
+	showTS := strings.EqualFold(strings.TrimSpace(q.Get("show_timestamp")), "true") || strings.TrimSpace(q.Get("show_timestamp")) == "1"
+	showInfo := true
+	if raw := strings.TrimSpace(q.Get("show_response_info")); raw != "" {
+		showInfo = strings.EqualFold(raw, "true") || raw == "1"
+	}
+	useDefHide := true
+	if raw := strings.TrimSpace(q.Get("use_default_hidden")); raw != "" {
+		useDefHide = strings.EqualFold(raw, "true") || raw == "1"
+	}
+	prettyJSON := strings.EqualFold(strings.TrimSpace(q.Get("pretty_json")), "true") || strings.TrimSpace(q.Get("pretty_json")) == "1"
+
 	var highlights []string
 	for _, raw := range q["highlight"] {
 		for _, part := range strings.Split(raw, ",") {
@@ -37,12 +57,74 @@ func parseScreenshotOptions(r *http.Request) evidence.ScreenshotOptions {
 			}
 		}
 	}
+	var hideHeaders []string
+	for _, raw := range q["hide_header"] {
+		for _, part := range strings.Split(raw, ",") {
+			if s := strings.TrimSpace(part); s != "" {
+				hideHeaders = append(hideHeaders, s)
+			}
+		}
+	}
 	return evidence.NormalizeScreenshotOptions(evidence.ScreenshotOptions{
-		Theme:      q.Get("theme"),
-		Layout:     q.Get("layout"),
-		Redact:     redact,
-		Highlights: highlights,
-		Width:      width,
+		Layout:           q.Get("layout"),
+		WidthMode:        q.Get("width_mode"),
+		Width:            width,
+		HideHeaders:      hideHeaders,
+		UseDefaultHidden: useDefHide,
+		Redact:           redact,
+		RedactMode:       q.Get("redact_mode"),
+		Highlights:       highlights,
+		ShowTimestamp:    showTS,
+		ShowResponseInfo: showInfo,
+		PrettyJSON:       prettyJSON,
+	})
+}
+
+func screenshotOptionsFromRequest(req mcpserver.EvidenceScreenshotRequest) evidence.ScreenshotOptions {
+	useDefHide := true
+	if req.UseDefaultHidden != nil {
+		useDefHide = *req.UseDefaultHidden
+	}
+	showInfo := true
+	if req.ShowResponseInfo != nil {
+		showInfo = *req.ShowResponseInfo
+	}
+	var hlRules []evidence.HighlightRule
+	for _, m := range req.HighlightRules {
+		b, err := json.Marshal(m)
+		if err != nil {
+			continue
+		}
+		var r evidence.HighlightRule
+		if json.Unmarshal(b, &r) == nil && strings.TrimSpace(r.Pattern) != "" {
+			hlRules = append(hlRules, r)
+		}
+	}
+	var redRules []evidence.RedactionRule
+	for _, m := range req.RedactionRules {
+		b, err := json.Marshal(m)
+		if err != nil {
+			continue
+		}
+		var r evidence.RedactionRule
+		if json.Unmarshal(b, &r) == nil && strings.TrimSpace(r.Pattern) != "" {
+			redRules = append(redRules, r)
+		}
+	}
+	return evidence.NormalizeScreenshotOptions(evidence.ScreenshotOptions{
+		Layout:           req.Layout,
+		WidthMode:        req.WidthMode,
+		Width:            req.Width,
+		HideHeaders:      req.HeadersToHide,
+		UseDefaultHidden: useDefHide,
+		Redact:           req.Redact,
+		RedactMode:       req.RedactMode,
+		Highlights:       req.Highlights,
+		HighlightRules:   hlRules,
+		RedactionRules:   redRules,
+		ShowTimestamp:    req.ShowTimestamp,
+		ShowResponseInfo: showInfo,
+		PrettyJSON:       req.PrettyJSON,
 	})
 }
 
@@ -67,7 +149,6 @@ func (s *Server) buildFindingBindingScreenshotInput(ctx context.Context, finding
 	if finding == nil {
 		return evidence.ScreenshotInput{}, 0, db.ErrFindingNotFound
 	}
-	// If bindingID <= 0, pick the first proof/verification binding, else first binding.
 	if bindingID <= 0 {
 		ft, err := s.m.pg.GetFindingTraffic(ctx, findingID)
 		if err != nil {
@@ -90,18 +171,10 @@ func (s *Server) buildFindingBindingScreenshotInput(ctx context.Context, finding
 	err = store.WithBinding(ctx, findingID, bindingID, func(b db.FindingTrafficBinding) error {
 		reqRaw, reqCut := readEvidenceBody(store, b.Snapshot, "request", maxScreenshotReadBodyBytes)
 		respRaw, respCut := readEvidenceBody(store, b.Snapshot, "response", maxScreenshotReadBodyBytes)
-		title := strings.TrimSpace(finding.Name)
-		if title == "" {
-			title = strings.TrimSpace(finding.Summary)
-		}
 		input = evidence.ScreenshotInput{
 			Method:        b.Snapshot.Method,
 			URL:           b.Snapshot.URL,
 			Status:        b.Snapshot.Status,
-			Role:          b.Role,
-			Title:         title,
-			Severity:      finding.Severity,
-			Note:          b.Note,
 			CapturedAt:    b.Snapshot.CapturedAt,
 			ReqHead:       b.Snapshot.ReqHead,
 			ReqBody:       safeScreenshotBodyText(reqRaw, b.Snapshot.ReqLen),
@@ -148,10 +221,10 @@ func (s *Server) buildTrafficExchangeScreenshotInput(trafficID string) (evidence
 
 	var method, rawURL string
 	var status int
-	var ts int64
+	var ts, durationMs int64
 	if trDB := tr.DB(); trDB != nil {
-		_ = trDB.QueryRow(`SELECT COALESCE(method,''), COALESCE(url,''), COALESCE(status,0), COALESCE(ts,0) FROM exchanges WHERE id = ?`, trafficID).
-			Scan(&method, &rawURL, &status, &ts)
+		_ = trDB.QueryRow(`SELECT COALESCE(method,''), COALESCE(url,''), COALESCE(status,0), COALESCE(ts,0), COALESCE(duration_ms,0) FROM exchanges WHERE id = ?`, trafficID).
+			Scan(&method, &rawURL, &status, &ts, &durationMs)
 	}
 	if method == "" {
 		if firstLine, _, _ := strings.Cut(reqHead, "\n"); firstLine != "" {
@@ -174,8 +247,8 @@ func (s *Server) buildTrafficExchangeScreenshotInput(trafficID string) (evidence
 		Method:     method,
 		URL:        rawURL,
 		Status:     status,
-		Title:      "Captured Exchange #" + trafficID,
 		CapturedAt: ts,
+		DurationMs: durationMs,
 		ReqHead:    reqHead,
 		ReqBody:    reqBody,
 		RespHead:   respHead,
@@ -185,7 +258,7 @@ func (s *Server) buildTrafficExchangeScreenshotInput(trafficID string) (evidence
 	}, nil
 }
 
-// GET /api/exploration/findings/{id}/traffic/{binding_id}/screenshot
+// GET/POST /api/exploration/findings/{id}/traffic/{binding_id}/screenshot
 func (s *Server) getFindingTrafficScreenshot(w http.ResponseWriter, r *http.Request) {
 	id, ok := s.findingTrafficAccess(w, r, false)
 	if !ok {
@@ -211,7 +284,7 @@ func (s *Server) getFindingTrafficScreenshot(w http.ResponseWriter, r *http.Requ
 	writeScreenshotPNGResponse(w, r, pngBytes, filename)
 }
 
-// GET /api/traffic/exchange/screenshot?id=<exchange_id>
+// GET/POST /api/traffic/exchange/screenshot?id=<exchange_id>
 func (s *Server) getTrafficExchangeScreenshot(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.URL.Query().Get("id"))
 	if id == "" {
@@ -261,13 +334,7 @@ func sanitizeScreenshotFileToken(s string) string {
 }
 
 func (s *Server) renderAndPersistEvidenceScreenshot(ctx context.Context, req mcpserver.EvidenceScreenshotRequest) ([]byte, map[string]any, error) {
-	opts := evidence.NormalizeScreenshotOptions(evidence.ScreenshotOptions{
-		Theme:      req.Theme,
-		Layout:     req.Layout,
-		Redact:     req.Redact,
-		Highlights: req.Highlights,
-		Width:      req.Width,
-	})
+	opts := screenshotOptionsFromRequest(req)
 	var (
 		input    evidence.ScreenshotInput
 		err      error
@@ -314,35 +381,37 @@ func (s *Server) renderAndPersistEvidenceScreenshot(ctx context.Context, req mcp
 	}
 
 	meta := map[string]any{
-		"sha256":  shaHex,
-		"bytes":   len(pngBytes),
-		"theme":   opts.Theme,
-		"layout":  opts.Layout,
-		"redact":  opts.Redact,
-		"api_url": apiURL,
-		"path":    savedPath,
-		"method":  input.Method,
-		"url":     input.URL,
-		"status":  input.Status,
+		"sha256":     shaHex,
+		"bytes":      len(pngBytes),
+		"layout":     opts.Layout,
+		"width_mode": opts.WidthMode,
+		"width":      opts.Width,
+		"redact":     opts.Redact,
+		"api_url":    apiURL,
+		"path":       savedPath,
+		"method":     input.Method,
+		"url":        input.URL,
+		"status":     input.Status,
 	}
 	return pngBytes, meta, nil
 }
 
-// toolRenderEvidenceScreenshot lets reporter/triager/auto/worker agents render
-// Caido-style shareable PNG evidence screenshots of bound finding traffic or
-// captured exchanges.
 func (s *Server) toolRenderEvidenceScreenshot() actool.CoreTool {
 	return roTool(renderEvidenceScreenshotToolName,
-		"Render a Caido-style shareable 2x retina PNG evidence screenshot of a finding's bound HTTP traffic (finding_id + optional binding_id) or a raw captured exchange (traffic_id). Saves the PNG under evidence/screenshots/ and returns its path, SHA-256, and download URL.",
+		"Render a pixel-faithful Caido Screenshot Mode 2x retina PNG of a finding's bound HTTP traffic (finding_id + optional binding_id) or a raw captured exchange (traffic_id). Saves the PNG under evidence/screenshots/ and returns its path, SHA-256, and download URL.",
 		objSchema(map[string]any{
-			"finding_id": map[string]any{"type": "integer", "description": "Standalone finding ID (uses binding_id or defaults to the first proof binding)"},
-			"binding_id": map[string]any{"type": "integer", "description": "Optional traffic binding ID on the finding (from get_finding_traffic)"},
-			"traffic_id": strParam("Raw captured traffic exchange ID (alternative to finding_id)"),
-			"theme":      map[string]any{"type": "string", "enum": []string{"dark", "light"}, "description": "Color theme (default dark)"},
-			"layout":     map[string]any{"type": "string", "enum": []string{"split", "stacked"}, "description": "Side-by-side split or stacked panes (default split)"},
-			"redact":     map[string]any{"type": "boolean", "description": "Mask Authorization, Cookie, Set-Cookie, and API-key header values (default false)"},
-			"highlight":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Case-insensitive proof markers to highlight in amber inside headers and bodies"},
-			"width":      map[string]any{"type": "integer", "minimum": 960, "maximum": 1920, "description": "Viewport width in px (default 1440)"},
+			"finding_id":      map[string]any{"type": "integer", "description": "Standalone finding ID (defaults to first proof binding)"},
+			"binding_id":      map[string]any{"type": "integer", "description": "Optional traffic binding ID on the finding"},
+			"traffic_id":      strParam("Raw captured traffic exchange ID (alternative to finding_id)"),
+			"layout":          map[string]any{"type": "string", "enum": []string{"side_by_side", "stacked"}, "description": "Side by Side (default) or Stacked"},
+			"width_mode":      map[string]any{"type": "string", "enum": []string{"full", "a4", "letter", "pixel"}, "description": "Content width preset (default full=1280px)"},
+			"width":           map[string]any{"type": "integer", "minimum": 480, "maximum": 1920, "description": "Viewport width in px when width_mode=pixel"},
+			"headers_to_hide": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Header names to hide (prefix with ! to force-show)"},
+			"redact":          map[string]any{"type": "boolean", "description": "Blur/redact Authorization, Cookie, Set-Cookie, and API-key header values"},
+			"redact_mode":     map[string]any{"type": "string", "enum": []string{"blur", "opaque", "replace"}, "description": "Redaction mode (default blur)"},
+			"highlight":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Proof markers to highlight inside headers and bodies"},
+			"show_timestamp":  map[string]any{"type": "boolean", "description": "Show capture timestamp in footer"},
+			"pretty_json":     map[string]any{"type": "boolean", "description": "Pretty-print JSON body (default false, raw HTTP)"},
 		}),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var req mcpserver.EvidenceScreenshotRequest

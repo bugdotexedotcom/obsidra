@@ -790,21 +790,47 @@ export const api = {
   fetchFindingTrafficScreenshot: async (
     id: string,
     bindingId: string,
-    opts?: { theme?: "dark" | "light"; layout?: "split" | "stacked"; redact?: boolean; highlight?: string; width?: number },
+    opts?: {
+      layout?: "side_by_side" | "stacked";
+      width_mode?: "full" | "a4" | "letter" | "pixel";
+      width?: number;
+      headers_to_hide?: string[];
+      use_default_hidden?: boolean;
+      redact?: boolean;
+      redact_mode?: "blur" | "opaque" | "replace";
+      highlight_rules?: Array<{
+        pattern: string;
+        target: "request" | "response" | "both";
+        mode: "highlight" | "rectangle";
+        match_mode?: "string" | "regex";
+        color: string;
+      }>;
+      redaction_rules?: Array<{
+        pattern: string;
+        target: "request" | "response" | "both";
+        mode: "blur" | "opaque" | "replace";
+        match_mode?: "string" | "regex";
+        color?: string;
+        replacement?: string;
+      }>;
+      show_timestamp?: boolean;
+      show_response_info?: boolean;
+      pretty_json?: boolean;
+    },
     contextTask?: string,
   ): Promise<Blob> => {
-    const params = new URLSearchParams();
-    if (opts?.theme) params.set("theme", opts.theme);
-    if (opts?.layout) params.set("layout", opts.layout);
-    if (opts?.redact) params.set("redact", "true");
-    if (opts?.highlight?.trim()) params.set("highlight", opts.highlight.trim());
-    if (opts?.width) params.set("width", String(opts.width));
-    if (contextTask) params.set("context_task", contextTask);
-    const qs = params.toString();
+    const qs = contextTask ? `?context_task=${encodeURIComponent(contextTask)}` : "";
     const token = getToken();
     const response = await fetch(
-      `/api/exploration/findings/${encodeURIComponent(id)}/traffic/${encodeURIComponent(bindingId)}/screenshot${qs ? `?${qs}` : ""}`,
-      { headers: token ? { Authorization: `Bearer ${token}` } : {} },
+      `/api/exploration/findings/${encodeURIComponent(id)}/traffic/${encodeURIComponent(bindingId)}/screenshot${qs}`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify(opts ?? {}),
+      },
     );
     if (response.status === 401) handleUnauthorized();
     if (!response.ok) {
@@ -814,17 +840,42 @@ export const api = {
   },
   fetchTrafficExchangeScreenshot: async (
     trafficId: string,
-    opts?: { theme?: "dark" | "light"; layout?: "split" | "stacked"; redact?: boolean; highlight?: string; width?: number },
+    opts?: {
+      layout?: "side_by_side" | "stacked";
+      width_mode?: "full" | "a4" | "letter" | "pixel";
+      width?: number;
+      headers_to_hide?: string[];
+      use_default_hidden?: boolean;
+      redact?: boolean;
+      redact_mode?: "blur" | "opaque" | "replace";
+      highlight_rules?: Array<{
+        pattern: string;
+        target: "request" | "response" | "both";
+        mode: "highlight" | "rectangle";
+        match_mode?: "string" | "regex";
+        color: string;
+      }>;
+      redaction_rules?: Array<{
+        pattern: string;
+        target: "request" | "response" | "both";
+        mode: "blur" | "opaque" | "replace";
+        match_mode?: "string" | "regex";
+        color?: string;
+        replacement?: string;
+      }>;
+      show_timestamp?: boolean;
+      show_response_info?: boolean;
+      pretty_json?: boolean;
+    },
   ): Promise<Blob> => {
-    const params = new URLSearchParams({ id: trafficId });
-    if (opts?.theme) params.set("theme", opts.theme);
-    if (opts?.layout) params.set("layout", opts.layout);
-    if (opts?.redact) params.set("redact", "true");
-    if (opts?.highlight?.trim()) params.set("highlight", opts.highlight.trim());
-    if (opts?.width) params.set("width", String(opts.width));
     const token = getToken();
-    const response = await fetch(`/api/traffic/exchange/screenshot?${params.toString()}`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    const response = await fetch(`/api/traffic/exchange/screenshot?id=${encodeURIComponent(trafficId)}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(opts ?? {}),
     });
     if (response.status === 401) handleUnauthorized();
     if (!response.ok) {

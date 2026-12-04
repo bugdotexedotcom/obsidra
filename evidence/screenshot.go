@@ -7,26 +7,103 @@ import (
 	"errors"
 	"fmt"
 	"html"
-	"net/http"
+	"image"
+	"image/png"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
 
-// ScreenshotInput is the normalized HTTP request/response pair rendered into a
-// shareable, HackerOne/Bugcrowd-ready evidence PNG (inspired by Caido Screenshot Mode).
+// DefaultHeadersToHide matches Caido Screenshot Mode's exact DEFAULT_HEADERS_TO_HIDE
+// so noisy browser/CDN/proxy headers are cleanly stripped unless force-shown with "!Header".
+var DefaultHeadersToHide = []string{
+	"Accept",
+	"Accept-Encoding",
+	"Accept-Language",
+	"Accept-Ranges",
+	"Age",
+	"Alt-Svc",
+	"Cache-Control",
+	"CF-Cache-Status",
+	"CF-RAY",
+	"Connection",
+	"Content-Length",
+	"Date",
+	"ETag",
+	"Expect-CT",
+	"Expires",
+	"Keep-Alive",
+	"Last-Modified",
+	"NEL",
+	"Permissions-Policy",
+	"Pragma",
+	"Priority",
+	"Report-To",
+	"Sec-CH-UA",
+	"Sec-CH-UA-Arch",
+	"Sec-CH-UA-Bitness",
+	"Sec-CH-UA-Full-Version",
+	"Sec-CH-UA-Full-Version-List",
+	"Sec-CH-UA-Mobile",
+	"Sec-CH-UA-Model",
+	"Sec-CH-UA-Platform",
+	"Sec-CH-UA-Platform-Version",
+	"Sec-Fetch-Dest",
+	"Sec-Fetch-Mode",
+	"Sec-Fetch-Site",
+	"Sec-Fetch-User",
+	"Server-Timing",
+	"Strict-Transport-Security",
+	"Transfer-Encoding",
+	"Upgrade-Insecure-Requests",
+	"Vary",
+	"Via",
+	"X-Amz-Cf-Id",
+	"X-Amz-Cf-Pop",
+	"X-Amz-Id-2",
+	"X-Amz-Request-Id",
+	"X-Cache",
+	"X-Content-Type-Options",
+	"X-Frame-Options",
+	"X-Powered-By",
+	"X-Request-Id",
+	"X-Served-By",
+	"X-Timer",
+	"X-XSS-Protection",
+}
+
+// HighlightRule mirrors Caido Screenshot Mode's HighlightRule.
+type HighlightRule struct {
+	Pattern   string `json:"pattern"`
+	Target    string `json:"target,omitempty"`     // "request" | "response" | "both" (default "both")
+	Mode      string `json:"mode,omitempty"`       // "highlight" (default) | "rectangle"
+	MatchMode string `json:"match_mode,omitempty"` // "string" (default) | "regex"
+	Color     string `json:"color,omitempty"`      // hex color, default "#eab308"
+}
+
+// RedactionRule mirrors Caido Screenshot Mode's RedactionRule.
+type RedactionRule struct {
+	Pattern     string `json:"pattern"`
+	Target      string `json:"target,omitempty"`      // "request" | "response" | "both" (default "both")
+	Mode        string `json:"mode,omitempty"`        // "blur" (default) | "opaque" | "replace"
+	MatchMode   string `json:"match_mode,omitempty"`  // "string" (default) | "regex"
+	Color       string `json:"color,omitempty"`       // opaque bar color (default "#000000")
+	Replacement string `json:"replacement,omitempty"` // replace text (default "[REDACTED]")
+}
+
+// ScreenshotInput is the raw HTTP request/response pair captured by Obsidra.
 type ScreenshotInput struct {
 	Method        string
 	URL           string
+	SNI           string
 	Status        int
-	Role          string // proof | baseline | verification | supporting | ""
-	Title         string // optional finding title or exchange label
-	Severity      string // optional finding severity (critical|high|medium|low|info)
-	Note          string // optional evidence note
-	CapturedAt    int64  // unix seconds
+	CapturedAt    int64
+	DurationMs    int64
 	ReqHead       string
 	ReqBody       string
 	RespHead      string
@@ -37,60 +114,68 @@ type ScreenshotInput struct {
 	RespBytes     int64
 }
 
-// ScreenshotOptions controls visual rendering of an evidence screenshot.
+// ScreenshotOptions mirrors Caido Screenshot Mode's exact configuration model.
 type ScreenshotOptions struct {
-	Theme      string   // "dark" (default) | "light"
-	Layout     string   // "split" (default) | "stacked"
-	Redact     bool     // mask Authorization / Cookie / Set-Cookie / API-key header values
-	Highlights []string // case-insensitive substrings highlighted in amber
-	Width      int      // viewport CSS width in px (960..1920, default 1440)
+	Layout           string          `json:"layout,omitempty"`             // "side_by_side" / "split" / "horizontal" (default) | "stacked" / "vertical"
+	WidthMode        string          `json:"width_mode,omitempty"`         // "full" (1280px, default) | "a4" (595px) | "letter" (612px) | "pixel"
+	Width            int             `json:"width,omitempty"`              // custom CSS width when width_mode=="pixel" (480..1920)
+	HideHeaders      []string        `json:"headers_to_hide,omitempty"`    // custom header names (or "!Header" to force-show); nil uses DefaultHeadersToHide when UseDefaultHiddenHeaders is true
+	UseDefaultHidden bool            `json:"use_default_hidden,omitempty"` // apply DefaultHeadersToHide when HideHeaders is empty
+	Redact           bool            `json:"redact,omitempty"`             // quick-blur sensitive auth/cookie/API-key header values
+	RedactMode       string          `json:"redact_mode,omitempty"`        // "blur" (default) | "opaque" | "replace" for quick Redact
+	Highlights       []string        `json:"highlights,omitempty"`         // shorthand string highlights (applied to both panes in yellow)
+	HighlightRules   []HighlightRule `json:"highlight_rules,omitempty"`    // full Caido highlight rules
+	RedactionRules   []RedactionRule `json:"redaction_rules,omitempty"`    // full Caido redaction rules
+	ShowTimestamp    bool            `json:"show_timestamp,omitempty"`
+	ShowResponseInfo bool            `json:"show_response_info,omitempty"`
+	PrettyJSON       bool            `json:"pretty_json,omitempty"` // default false (raw HTTP like Caido), true indents JSON body
 }
 
 const (
-	maxScreenshotSideChars  = 16000
-	maxScreenshotSideLines  = 140
-	defaultScreenshotWidth  = 1440
-	minScreenshotWidth      = 960
+	maxScreenshotSideChars  = 20000
+	maxScreenshotSideLines  = 160
+	defaultFullWidth        = 1280
+	a4PresetWidth           = 595
+	letterPresetWidth       = 612
+	minScreenshotWidth      = 480
 	maxScreenshotWidth      = 1920
-	minScreenshotHeight     = 480
-	maxScreenshotHeight     = 2600
+	captureViewportHeight   = 3200
 	chromeScreenshotTimeout = 15 * time.Second
 )
 
-var sensitiveHeaderNames = map[string]bool{
-	"authorization":             true,
-	"proxy-authorization":       true,
-	"cookie":                    true,
-	"set-cookie":                true,
-	"x-api-key":                 true,
-	"api-key":                   true,
-	"apikey":                    true,
-	"x-auth-token":              true,
-	"x-access-token":            true,
-	"x-session-token":           true,
-	"x-csrf-token":              true,
-	"x-xsrf-token":              true,
-	"ocp-apim-subscription-key": true,
-	"x-functions-key":           true,
-	"x-client-secret":           true,
-	"client-secret":             true,
-	"client_secret":             true,
-}
+// sensitiveHeaderValueRegex matches values of auth/cookie/API-key headers for quick Redact.
+var sensitiveHeaderValueRegex = `(?i)^(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie|X-API-Key|API-Key|ApiKey|X-Auth-Token|X-Access-Token|X-Session-Token|X-CSRF-Token|X-XSRF-Token|Ocp-Apim-Subscription-Key|X-Functions-Key|X-Client-Secret|Client-Secret):\s*(.+)$`
 
-// NormalizeScreenshotOptions clamps/defaults theme, layout, width, and highlights.
+var reHexColor = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+
+// NormalizeScreenshotOptions resolves defaults matching Caido Screenshot Mode.
 func NormalizeScreenshotOptions(opts ScreenshotOptions) ScreenshotOptions {
-	if strings.EqualFold(strings.TrimSpace(opts.Theme), "light") {
-		opts.Theme = "light"
-	} else {
-		opts.Theme = "dark"
-	}
-	if strings.EqualFold(strings.TrimSpace(opts.Layout), "stacked") {
+	switch strings.ToLower(strings.TrimSpace(opts.Layout)) {
+	case "stacked", "vertical":
 		opts.Layout = "stacked"
-	} else {
-		opts.Layout = "split"
+	default:
+		opts.Layout = "horizontal"
 	}
-	if opts.Width <= 0 {
-		opts.Width = defaultScreenshotWidth
+
+	switch strings.ToLower(strings.TrimSpace(opts.WidthMode)) {
+	case "a4":
+		opts.WidthMode = "a4"
+		opts.Width = a4PresetWidth
+	case "letter":
+		opts.WidthMode = "letter"
+		opts.Width = letterPresetWidth
+	case "pixel":
+		opts.WidthMode = "pixel"
+		if opts.Width <= 0 {
+			opts.Width = defaultFullWidth
+		}
+	default:
+		if opts.Width > 0 && opts.Width != defaultFullWidth {
+			opts.WidthMode = "pixel"
+		} else {
+			opts.WidthMode = "full"
+			opts.Width = defaultFullWidth
+		}
 	}
 	if opts.Width < minScreenshotWidth {
 		opts.Width = minScreenshotWidth
@@ -98,173 +183,271 @@ func NormalizeScreenshotOptions(opts ScreenshotOptions) ScreenshotOptions {
 	if opts.Width > maxScreenshotWidth {
 		opts.Width = maxScreenshotWidth
 	}
-	cleanHL := make([]string, 0, len(opts.Highlights))
-	seen := map[string]bool{}
+
+	switch strings.ToLower(strings.TrimSpace(opts.RedactMode)) {
+	case "opaque":
+		opts.RedactMode = "opaque"
+	case "replace":
+		opts.RedactMode = "replace"
+	default:
+		opts.RedactMode = "blur"
+	}
+
+	// Merge shorthand string highlights into HighlightRules.
 	for _, h := range opts.Highlights {
 		h = strings.TrimSpace(h)
-		if h == "" || len(h) > 160 {
+		if h == "" || len(h) > 200 {
 			continue
 		}
-		key := strings.ToLower(h)
-		if seen[key] {
+		opts.HighlightRules = append(opts.HighlightRules, HighlightRule{
+			Pattern:   h,
+			Target:    "both",
+			Mode:      "highlight",
+			MatchMode: "string",
+			Color:     "#eab308",
+		})
+	}
+	opts.Highlights = nil
+
+	// Normalize highlight rules.
+	cleanHL := make([]HighlightRule, 0, len(opts.HighlightRules))
+	for _, r := range opts.HighlightRules {
+		r.Pattern = strings.TrimSpace(r.Pattern)
+		if r.Pattern == "" || len(r.Pattern) > 300 {
 			continue
 		}
-		seen[key] = true
-		cleanHL = append(cleanHL, h)
-		if len(cleanHL) >= 8 {
+		switch strings.ToLower(strings.TrimSpace(r.Target)) {
+		case "request":
+			r.Target = "request"
+		case "response":
+			r.Target = "response"
+		default:
+			r.Target = "both"
+		}
+		if strings.EqualFold(strings.TrimSpace(r.Mode), "rectangle") {
+			r.Mode = "rectangle"
+		} else {
+			r.Mode = "highlight"
+		}
+		if strings.EqualFold(strings.TrimSpace(r.MatchMode), "regex") {
+			r.MatchMode = "regex"
+		} else {
+			r.MatchMode = "string"
+		}
+		if !reHexColor.MatchString(strings.TrimSpace(r.Color)) {
+			r.Color = "#eab308"
+		}
+		cleanHL = append(cleanHL, r)
+		if len(cleanHL) >= 16 {
 			break
 		}
 	}
-	opts.Highlights = cleanHL
+	opts.HighlightRules = cleanHL
+
+	// Normalize redaction rules.
+	cleanRed := make([]RedactionRule, 0, len(opts.RedactionRules))
+	for _, r := range opts.RedactionRules {
+		r.Pattern = strings.TrimSpace(r.Pattern)
+		if r.Pattern == "" || len(r.Pattern) > 300 {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(r.Target)) {
+		case "request":
+			r.Target = "request"
+		case "response":
+			r.Target = "response"
+		default:
+			r.Target = "both"
+		}
+		switch strings.ToLower(strings.TrimSpace(r.Mode)) {
+		case "opaque":
+			r.Mode = "opaque"
+		case "replace":
+			r.Mode = "replace"
+		default:
+			r.Mode = "blur"
+		}
+		if strings.EqualFold(strings.TrimSpace(r.MatchMode), "regex") {
+			r.MatchMode = "regex"
+		} else {
+			r.MatchMode = "string"
+		}
+		if !reHexColor.MatchString(strings.TrimSpace(r.Color)) {
+			r.Color = "#000000"
+		}
+		if strings.TrimSpace(r.Replacement) == "" {
+			r.Replacement = "[REDACTED]"
+		}
+		cleanRed = append(cleanRed, r)
+		if len(cleanRed) >= 16 {
+			break
+		}
+	}
+	opts.RedactionRules = cleanRed
+
 	return opts
 }
 
-// RenderEvidenceHTML builds a self-contained, CSP-locked static HTML document
-// (no scripts, no external resources) for headless Chromium PNG capture.
-// Returns the HTML document and the estimated viewport height in CSS pixels.
+// FilterHTTPHeaders mirrors Caido Screenshot Mode's utils/headers.ts:
+// removes any header in headerRules unless explicitly force-shown via "!HeaderName".
+func FilterHTTPHeaders(rawHead string, headerRules []string) string {
+	if len(headerRules) == 0 || strings.TrimSpace(rawHead) == "" {
+		return rawHead
+	}
+	hideSet := map[string]bool{}
+	showSet := map[string]bool{}
+	for _, rule := range headerRules {
+		r := strings.TrimSpace(rule)
+		if r == "" {
+			continue
+		}
+		if strings.HasPrefix(r, "!") {
+			showSet[strings.ToLower(strings.TrimSpace(r[1:]))] = true
+		} else {
+			hideSet[strings.ToLower(r)] = true
+		}
+	}
+	normalized := strings.ReplaceAll(rawHead, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		colon := strings.IndexByte(line, ':')
+		if colon > 0 && !strings.HasPrefix(line, "HTTP/") {
+			name := strings.ToLower(strings.TrimSpace(line[:colon]))
+			if showSet[name] {
+				kept = append(kept, line)
+				continue
+			}
+			if hideSet[name] {
+				continue
+			}
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
+
+// RenderEvidenceHTML produces a pixel-faithful Caido Screenshot Mode HTML document
+// (UrlHeader + CodeMirror-style Request/Response panes with line numbers, exact
+// Caido HTTP syntax colors, blur/opaque/replace redactions, highlight/rectangle
+// marks, and optional timestamp/bytes footer), locked with CSP default-src 'none'.
 func RenderEvidenceHTML(in ScreenshotInput, opts ScreenshotOptions) (string, int) {
 	opts = NormalizeScreenshotOptions(opts)
 
-	reqHeadHTML, reqHeadLines := formatHTTPHeadHTML(in.ReqHead, true, opts.Redact, opts.Highlights)
-	reqBodyHTML, reqBodyLines := formatHTTPBodyHTML(in.ReqBody, in.ReqTruncated, in.ReqBytes, opts.Highlights)
-	respHeadHTML, respHeadLines := formatHTTPHeadHTML(in.RespHead, false, opts.Redact, opts.Highlights)
-	respBodyHTML, respBodyLines := formatHTTPBodyHTML(in.RespBody, in.RespTruncated, in.RespBytes, opts.Highlights)
+	hideRules := opts.HideHeaders
+	if len(hideRules) == 0 && opts.UseDefaultHidden {
+		hideRules = DefaultHeadersToHide
+	}
+	reqHead := FilterHTTPHeaders(strings.TrimSpace(in.ReqHead), hideRules)
+	respHead := FilterHTTPHeaders(strings.TrimSpace(in.RespHead), hideRules)
 
-	reqTotalLines := reqHeadLines + reqBodyLines + 3
-	respTotalLines := respHeadLines + respBodyLines + 3
-	var bodyLines int
-	if opts.Layout == "stacked" {
-		bodyLines = reqTotalLines + respTotalLines + 6
-	} else {
-		bodyLines = reqTotalLines
-		if respTotalLines > bodyLines {
-			bodyLines = respTotalLines
-		}
-	}
-	// Estimate height tightly: header chrome (~170px) + optional note (~48px) + lines*19px + footer (~54px).
-	estHeight := 210 + bodyLines*19
-	if strings.TrimSpace(in.Note) != "" {
-		estHeight += 52
-	}
-	if strings.TrimSpace(in.Title) != "" {
-		estHeight += 34
-	}
-	if estHeight < minScreenshotHeight {
-		estHeight = minScreenshotHeight
-	}
-	if estHeight > maxScreenshotHeight {
-		estHeight = maxScreenshotHeight
-	}
+	reqHighlights := filterHighlightsFor(opts.HighlightRules, "request")
+	respHighlights := filterHighlightsFor(opts.HighlightRules, "response")
+	reqRedactions := filterRedactionsFor(opts.RedactionRules, "request")
+	respRedactions := filterRedactionsFor(opts.RedactionRules, "response")
 
-	method := strings.ToUpper(strings.TrimSpace(in.Method))
-	if method == "" {
-		method = "HTTP"
-	}
-	statusText := ""
-	if in.Status > 0 {
-		if st := http.StatusText(in.Status); st != "" {
-			statusText = fmt.Sprintf("%d %s", in.Status, st)
-		} else {
-			statusText = fmt.Sprintf("%d", in.Status)
-		}
-	}
+	reqEditorHTML, reqLines := renderCaidoEditorHTML(reqHead, in.ReqBody, in.ReqTruncated, in.ReqBytes, true, opts.Redact, opts.RedactMode, opts.PrettyJSON, reqHighlights, reqRedactions)
+	respEditorHTML, respLines := renderCaidoEditorHTML(respHead, in.RespBody, in.RespTruncated, in.RespBytes, false, opts.Redact, opts.RedactMode, opts.PrettyJSON, respHighlights, respRedactions)
 
-	tsText := ""
-	if in.CapturedAt > 0 {
-		tsText = time.Unix(in.CapturedAt, 0).UTC().Format("2006-01-02 15:04:05 UTC")
-	}
+	displayURL := formatCaidoDisplayURL(in.URL)
+	sni := strings.TrimSpace(in.SNI)
 
 	var b strings.Builder
-	b.WriteString("<!doctype html>\n<html lang=\"en\" data-theme=\"")
-	b.WriteString(opts.Theme)
-	b.WriteString("\"><head><meta charset=\"utf-8\">\n")
-	// Hard CSP: zero script execution, zero network fetches — untrusted target payloads cannot run.
+	b.WriteString("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">\n")
 	b.WriteString(`<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline';">`)
 	b.WriteString("\n<style>\n")
-	b.WriteString(screenshotCSS)
+	b.WriteString(caidoScreenshotCSS)
 	b.WriteString("\n</style></head><body>\n")
-	b.WriteString(`<div class="frame"><div class="card">`)
+	b.WriteString(fmt.Sprintf(`<div id="capture-root" class="caido-root" style="width:%dpx;">`, opts.Width))
 
-	// Top macOS-style bar
-	b.WriteString(`<div class="topbar"><div class="dots"><span class="dot r"></span><span class="dot y"></span><span class="dot g"></span></div>`)
-	b.WriteString(`<div class="brand">OBSIDRA EVIDENCE</div>`)
-	if role := strings.ToLower(strings.TrimSpace(in.Role)); role != "" {
-		b.WriteString(`<span class="pill role-` + html.EscapeString(sanitizeCSSIdent(role)) + `">` + html.EscapeString(strings.ToUpper(role)) + `</span>`)
-	}
-	if sev := strings.ToLower(strings.TrimSpace(in.Severity)); sev != "" {
-		b.WriteString(`<span class="pill sev-` + html.EscapeString(sanitizeCSSIdent(sev)) + `">` + html.EscapeString(strings.ToUpper(sev)) + `</span>`)
-	}
-	if opts.Redact {
-		b.WriteString(`<span class="pill redacted">SECRETS REDACTED</span>`)
-	}
-	if tsText != "" {
-		b.WriteString(`<span class="ts">` + html.EscapeString(tsText) + `</span>`)
+	// Exact Caido UrlHeader.vue
+	b.WriteString(`<div class="url-header">`)
+	b.WriteString(`<div class="url-group"><span class="url-label">URL</span><code class="url-code">`)
+	b.WriteString(html.EscapeString(displayURL))
+	b.WriteString(`</code></div>`)
+	if sni != "" {
+		b.WriteString(`<div class="url-group"><span class="url-label">SNI</span><code class="sni-code">`)
+		b.WriteString(html.EscapeString(sni))
+		b.WriteString(`</code></div>`)
 	}
 	b.WriteString(`</div>`)
 
-	if title := strings.TrimSpace(in.Title); title != "" {
-		b.WriteString(`<div class="titlebar">` + html.EscapeString(title) + `</div>`)
-	}
-
-	// Request target bar
-	b.WriteString(`<div class="urlbar">`)
-	b.WriteString(`<span class="method m-` + html.EscapeString(sanitizeCSSIdent(strings.ToLower(method))) + `">` + html.EscapeString(method) + `</span>`)
-	b.WriteString(`<span class="url">` + applyHighlightsHTML(html.EscapeString(strings.TrimSpace(in.URL)), opts.Highlights) + `</span>`)
-	if statusText != "" {
-		b.WriteString(`<span class="status ` + statusBadgeClass(in.Status) + `">` + html.EscapeString(statusText) + `</span>`)
-	}
-	b.WriteString(`</div>`)
-
-	if note := strings.TrimSpace(in.Note); note != "" {
-		b.WriteString(`<div class="notebar"><strong>Note:</strong> ` + applyHighlightsHTML(html.EscapeString(note), opts.Highlights) + `</div>`)
-	}
-
-	// Panes
-	paneClass := "panes split"
+	// Exact Caido DataDisplay.vue panes (horizontal side-by-side or vertical stacked)
+	splitCls := "panes horizontal"
 	if opts.Layout == "stacked" {
-		paneClass = "panes stacked"
+		splitCls = "panes vertical"
 	}
-	b.WriteString(`<div class="` + paneClass + `">`)
+	b.WriteString(`<div class="` + splitCls + `">`)
 
-	// Request pane
-	b.WriteString(`<section class="pane"><header class="pane-head"><span>REQUEST</span>`)
-	if in.ReqBytes > 0 {
-		b.WriteString(`<span class="meta">` + html.EscapeString(formatByteCount(in.ReqBytes)) + ` body</span>`)
-	}
-	b.WriteString(`</header><pre class="code">`)
-	b.WriteString(reqHeadHTML)
-	if reqBodyHTML != "" {
-		b.WriteString("\n\n")
-		b.WriteString(reqBodyHTML)
-	}
-	b.WriteString(`</pre></section>`)
+	// Request panel
+	b.WriteString(`<section class="pane pane-req"><div class="pane-title">Request</div><div class="cm-editor">`)
+	b.WriteString(reqEditorHTML)
+	b.WriteString(`</div></section>`)
 
-	// Response pane
-	b.WriteString(`<section class="pane"><header class="pane-head"><span>RESPONSE</span>`)
-	if in.RespBytes > 0 {
-		b.WriteString(`<span class="meta">` + html.EscapeString(formatByteCount(in.RespBytes)) + ` body</span>`)
-	}
-	b.WriteString(`</header><pre class="code">`)
-	b.WriteString(respHeadHTML)
-	if respBodyHTML != "" {
-		b.WriteString("\n\n")
-		b.WriteString(respBodyHTML)
-	}
-	b.WriteString(`</pre></section>`)
+	// Response panel
+	b.WriteString(`<section class="pane pane-resp"><div class="pane-title">Response</div><div class="cm-editor">`)
+	b.WriteString(respEditorHTML)
+	b.WriteString(`</div></section>`)
 
-	b.WriteString(`</div></div></div></body></html>`)
+	b.WriteString(`</div>`)
+
+	// Exact Caido footer bar (timestamp | bytes | roundtripTime)
+	showTS := opts.ShowTimestamp && in.CapturedAt > 0
+	respTotalLen := int64(len(in.RespHead)) + in.RespBytes
+	if respTotalLen == 0 {
+		respTotalLen = int64(len(in.RespBody))
+	}
+	showInfo := opts.ShowResponseInfo && (respTotalLen > 0 || in.DurationMs > 0 || in.Status > 0)
+	if showTS || showInfo {
+		b.WriteString(`<div class="footer">`)
+		if showTS {
+			b.WriteString(`<span>` + html.EscapeString(time.Unix(in.CapturedAt, 0).UTC().Format("2006-01-02 15:04:05 UTC")) + `</span>`)
+		} else {
+			b.WriteString(`<span></span>`)
+		}
+		if showInfo {
+			var parts []string
+			if respTotalLen > 0 {
+				parts = append(parts, formatCommaInt(respTotalLen)+" bytes")
+			}
+			if in.DurationMs > 0 {
+				parts = append(parts, fmt.Sprintf("%dms", in.DurationMs))
+			}
+			if len(parts) > 0 {
+				b.WriteString(`<span>` + html.EscapeString(strings.Join(parts, " | ")) + `</span>`)
+			}
+		}
+		b.WriteString(`</div>`)
+	}
+
+	b.WriteString(`</div></body></html>`)
+
+	maxLines := reqLines
+	if opts.Layout == "stacked" {
+		maxLines = reqLines + respLines + 4
+	} else if respLines > maxLines {
+		maxLines = respLines
+	}
+	estHeight := 160 + maxLines*22
+	if estHeight < 300 {
+		estHeight = 300
+	}
+	if estHeight > captureViewportHeight {
+		estHeight = captureViewportHeight
+	}
 	return b.String(), estHeight
 }
 
-// RenderEvidencePNG renders an HTTP request/response pair into a 2x retina PNG
-// using headless Chromium (no JS execution, no network access).
+// RenderEvidencePNG renders a pixel-tight 2x retina PNG matching Caido Screenshot Mode
+// using headless Chromium (no JS, no network) and crops away the outer canvas sentinel
+// background so the PNG matches #capture-root's exact bounding box with zero dead void.
 func RenderEvidencePNG(ctx context.Context, in ScreenshotInput, opts ScreenshotOptions) ([]byte, error) {
 	chromeBin, err := findChromiumBinary()
 	if err != nil {
 		return nil, err
 	}
 	opts = NormalizeScreenshotOptions(opts)
-	doc, height := RenderEvidenceHTML(in, opts)
+	doc, _ := RenderEvidenceHTML(in, opts)
 
 	tmpDir, err := os.MkdirTemp("", "obsidra-shot-*")
 	if err != nil {
@@ -296,26 +479,86 @@ func RenderEvidencePNG(ctx context.Context, in ScreenshotInput, opts ScreenshotO
 		"--disable-background-networking",
 		"--hide-scrollbars",
 		"--force-device-scale-factor=2",
-		fmt.Sprintf("--window-size=%d,%d", opts.Width, height),
+		fmt.Sprintf("--window-size=%d,%d", opts.Width, captureViewportHeight),
 		"--screenshot="+pngPath,
 		"file://"+htmlPath,
 	)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	runErr := cmd.Run()
-	pngBytes, readErr := os.ReadFile(pngPath)
-	if readErr == nil && len(pngBytes) >= 64 && string(pngBytes[:8]) == "\x89PNG\r\n\x1a\n" {
-		// Accept a complete valid PNG even if Chrome's crashpad/teardown watchdog
-		// exited non-zero after flushing the screenshot file.
-		return pngBytes, nil
+	rawPNG, readErr := os.ReadFile(pngPath)
+	if readErr != nil || len(rawPNG) < 64 || string(rawPNG[:8]) != "\x89PNG\r\n\x1a\n" {
+		if runErr != nil {
+			return nil, fmt.Errorf("chromium screenshot failed: %w (%s)", runErr, strings.TrimSpace(stderr.String()))
+		}
+		if readErr != nil {
+			return nil, fmt.Errorf("read rendered png: %w", readErr)
+		}
+		return nil, errors.New("chromium did not produce a valid PNG image")
 	}
-	if runErr != nil {
-		return nil, fmt.Errorf("chromium screenshot failed: %w (%s)", runErr, strings.TrimSpace(stderr.String()))
+
+	// Tightly crop the magenta sentinel background (#ff00ff) below #capture-root so
+	// the output PNG has zero empty bottom void — identical to Caido's domToPng(root).
+	cropped, err := cropSentinelBottomPNG(rawPNG)
+	if err != nil {
+		return rawPNG, nil
 	}
-	if readErr != nil {
-		return nil, fmt.Errorf("read rendered png: %w", readErr)
+	return cropped, nil
+}
+
+// cropSentinelBottomPNG trims trailing rows of the sentinel canvas color (#ff00ff)
+// from a rendered PNG so the final image matches the exact DOM height of #capture-root.
+func cropSentinelBottomPNG(rawPNG []byte) ([]byte, error) {
+	img, err := png.Decode(bytes.NewReader(rawPNG))
+	if err != nil {
+		return nil, err
 	}
-	return nil, errors.New("chromium did not produce a valid PNG image")
+	b := img.Bounds()
+	w, h := b.Dx(), b.Dy()
+	if w <= 0 || h <= 0 {
+		return rawPNG, nil
+	}
+
+	isSentinel := func(x, y int) bool {
+		r, g, bl, _ := img.At(x, y).RGBA()
+		r8, g8, b8 := r>>8, g>>8, bl>>8
+		// Sentinel is #ff00ff (255, 0, 255); allow slight color-profile drift.
+		return r8 > 235 && g8 < 20 && b8 > 235
+	}
+
+	// Scan bottom-up sampling multiple X positions across the row.
+	lastContentY := h - 1
+	for y := h - 1; y >= 0; y-- {
+		allSentinel := true
+		for _, frac := range []int{0, 1, 2, 4, 7, 9} {
+			x := b.Min.X + (w-1)*frac/10
+			if !isSentinel(x, b.Min.Y+y) {
+				allSentinel = false
+				break
+			}
+		}
+		if !allSentinel {
+			lastContentY = y
+			break
+		}
+	}
+	if lastContentY >= h-1 {
+		return rawPNG, nil
+	}
+
+	type subImager interface {
+		SubImage(r image.Rectangle) image.Image
+	}
+	si, ok := img.(subImager)
+	if !ok {
+		return rawPNG, nil
+	}
+	croppedImg := si.SubImage(image.Rect(b.Min.X, b.Min.Y, b.Max.X, b.Min.Y+lastContentY+1))
+	var out bytes.Buffer
+	if err := png.Encode(&out, croppedImg); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
 }
 
 func findChromiumBinary() (string, error) {
@@ -344,406 +587,640 @@ func findChromiumBinary() (string, error) {
 	return "", errors.New("headless Chromium binary not found (expected /opt/google/chrome/chrome)")
 }
 
-func formatHTTPHeadHTML(raw string, isReq bool, redact bool, highlights []string) (string, int) {
-	raw = strings.ReplaceAll(strings.TrimSpace(raw), "\r\n", "\n")
-	if raw == "" {
-		return `<span class="dim">(no headers captured)</span>`, 1
-	}
-	lines := strings.Split(raw, "\n")
-	var out []string
-	for i, line := range lines {
-		if i == 0 && !strings.Contains(line, ":") {
-			// Request line or HTTP status line.
-			cls := "firstline-req"
-			if !isReq {
-				cls = "firstline-resp"
-			}
-			out = append(out, `<span class="`+cls+`">`+applyHighlightsHTML(html.EscapeString(line), highlights)+`</span>`)
-			continue
-		}
-		k, v, ok := strings.Cut(line, ":")
-		if !ok {
-			out = append(out, applyHighlightsHTML(html.EscapeString(line), highlights))
-			continue
-		}
-		key := strings.TrimSpace(k)
-		val := strings.TrimSpace(v)
-		if redact && sensitiveHeaderNames[strings.ToLower(key)] {
-			val = redactHeaderValue(key, val)
-		}
-		out = append(out, `<span class="hk">`+applyHighlightsHTML(html.EscapeString(key), highlights)+`</span><span class="hp">: </span><span class="hv">`+applyHighlightsHTML(html.EscapeString(val), highlights)+`</span>`)
-	}
-	return strings.Join(out, "\n"), len(out)
+// --- CodeMirror-faithful HTTP rendering + Caido decorations -----------------
+
+type textSpan struct {
+	from int
+	to   int
+	kind string // "redact" | "highlight"
+	hl   HighlightRule
+	red  RedactionRule
 }
 
-func redactHeaderValue(key, val string) string {
-	lowKey := strings.ToLower(strings.TrimSpace(key))
-	if lowKey == "cookie" || lowKey == "set-cookie" {
-		parts := strings.Split(val, ";")
-		out := make([]string, 0, len(parts))
-		for idx, p := range parts {
-			p = strings.TrimSpace(p)
-			if p == "" {
-				continue
+var (
+	reXMLTag      = regexp.MustCompile(`(</?)([A-Za-z_][A-Za-z0-9_.:-]*)([^>]*?)(/?>)`)
+	reJSONLine    = regexp.MustCompile(`^(\s*)("(?:\\.|[^"\\])*")(\s*:\s*)(.*)$`)
+	reSensitiveKV = regexp.MustCompile(sensitiveHeaderValueRegex)
+)
+
+func renderCaidoEditorHTML(
+	rawHead string,
+	rawBody string,
+	truncated bool,
+	totalBytes int64,
+	isReq bool,
+	quickRedact bool,
+	quickRedactMode string,
+	prettyJSON bool,
+	highlights []HighlightRule,
+	redactions []RedactionRule,
+) (string, int) {
+	headNorm := strings.ReplaceAll(strings.TrimRight(rawHead, "\r\n"), "\r\n", "\n")
+	bodyNorm := strings.ReplaceAll(rawBody, "\r\n", "\n")
+
+	if prettyJSON {
+		tb := strings.TrimSpace(bodyNorm)
+		if (strings.HasPrefix(tb, "{") && strings.HasSuffix(tb, "}")) ||
+			(strings.HasPrefix(tb, "[") && strings.HasSuffix(tb, "]")) {
+			var pretty bytes.Buffer
+			if json.Indent(&pretty, []byte(tb), "", "  ") == nil {
+				bodyNorm = pretty.String()
 			}
-			ck, cv, hasEq := strings.Cut(p, "=")
-			if !hasEq {
-				out = append(out, p)
-				continue
-			}
-			// Preserve Set-Cookie attributes (Path, Domain, SameSite, Max-Age, Expires).
-			if lowKey == "set-cookie" && idx > 0 {
-				out = append(out, p)
-				continue
-			}
-			out = append(out, strings.TrimSpace(ck)+"="+maskSecretToken(strings.TrimSpace(cv)))
 		}
-		return strings.Join(out, "; ")
 	}
-	if scheme, rest, hasSpace := strings.Cut(val, " "); hasSpace {
-		lowScheme := strings.ToLower(strings.TrimSpace(scheme))
-		if lowScheme == "bearer" || lowScheme == "basic" || lowScheme == "token" || lowScheme == "apikey" {
-			return scheme + " " + maskSecretToken(strings.TrimSpace(rest))
+
+	var rawLines []string
+	var lineIsBody []bool
+
+	if headNorm != "" {
+		for _, l := range strings.Split(headNorm, "\n") {
+			rawLines = append(rawLines, l)
+			lineIsBody = append(lineIsBody, false)
 		}
 	}
-	return maskSecretToken(val)
+	if bodyNorm != "" {
+		if len(rawLines) > 0 {
+			rawLines = append(rawLines, "")
+			lineIsBody = append(lineIsBody, false)
+		}
+		clipped := truncated
+		if len(bodyNorm) > maxScreenshotSideChars {
+			bodyNorm = bodyNorm[:maxScreenshotSideChars]
+			clipped = true
+		}
+		bLines := strings.Split(bodyNorm, "\n")
+		if len(rawLines)+len(bLines) > maxScreenshotSideLines {
+			keep := maxScreenshotSideLines - len(rawLines)
+			if keep < 1 {
+				keep = 1
+			}
+			bLines = bLines[:keep]
+			clipped = true
+		}
+		for _, l := range bLines {
+			rawLines = append(rawLines, l)
+			lineIsBody = append(lineIsBody, true)
+		}
+		if clipped {
+			note := "... [truncated]"
+			if totalBytes > 0 {
+				note = fmt.Sprintf("... [truncated; %s bytes total]", formatCommaInt(totalBytes))
+			}
+			rawLines = append(rawLines, note)
+			lineIsBody = append(lineIsBody, true)
+		}
+	}
+	if len(rawLines) == 0 {
+		rawLines = []string{""}
+		lineIsBody = []bool{false}
+	}
+
+	isJSONBody := false
+	tb := strings.TrimSpace(bodyNorm)
+	if (strings.HasPrefix(tb, "{") && strings.HasSuffix(tb, "}")) ||
+		(strings.HasPrefix(tb, "[") && strings.HasSuffix(tb, "]")) {
+		isJSONBody = json.Valid([]byte(tb))
+	}
+	isXMLBody := strings.HasPrefix(tb, "<")
+
+	var b strings.Builder
+	b.WriteString(`<div class="cm-lines">`)
+	for idx, line := range rawLines {
+		lineNo := idx + 1
+		rendered := renderSingleCaidoLine(
+			line,
+			idx == 0 && !lineIsBody[idx],
+			lineIsBody[idx],
+			isReq,
+			isJSONBody,
+			isXMLBody,
+			quickRedact,
+			quickRedactMode,
+			highlights,
+			redactions,
+		)
+		if rendered == "" {
+			rendered = "&nbsp;"
+		}
+		b.WriteString(fmt.Sprintf(`<div class="cm-row"><div class="cm-gutter">%d</div><div class="cm-line">%s</div></div>`, lineNo, rendered))
+	}
+	b.WriteString(`</div>`)
+	return b.String(), len(rawLines)
 }
 
-func maskSecretToken(s string) string {
-	n := len(s)
-	if n == 0 {
+func renderSingleCaidoLine(
+	line string,
+	isFirstLine bool,
+	isBody bool,
+	isReq bool,
+	isJSONBody bool,
+	isXMLBody bool,
+	quickRedact bool,
+	quickRedactMode string,
+	highlights []HighlightRule,
+	redactions []RedactionRule,
+) string {
+	if line == "" {
 		return ""
 	}
-	if n <= 8 {
-		return "••••••••"
+	spans := collectLineDecorations(line, isBody, quickRedact, quickRedactMode, highlights, redactions)
+	if len(spans) == 0 {
+		return syntaxHighlightLine(line, isFirstLine, isBody, isReq, isJSONBody, isXMLBody)
 	}
-	return s[:4] + "••••••" + s[n-4:]
-}
-
-var reJSONLine = regexp.MustCompile(`^(\s*)("(?:\\.|[^"\\])*")(\s*:\s*)(.*)$`)
-
-func formatHTTPBodyHTML(body string, truncated bool, totalBytes int64, highlights []string) (string, int) {
-	trimmed := strings.TrimSpace(body)
-	if trimmed == "" {
-		return "", 0
-	}
-	isJSON := false
-	if (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
-		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
-		var pretty bytes.Buffer
-		if json.Indent(&pretty, []byte(trimmed), "", "  ") == nil {
-			trimmed = pretty.String()
-			isJSON = true
+	// Render line with non-overlapping redaction/highlight spans while preserving
+	// syntax coloring on undecorated segments.
+	var out strings.Builder
+	cursor := 0
+	for _, sp := range spans {
+		if sp.from < cursor {
+			continue
 		}
-	}
-	clipped := truncated
-	if len(trimmed) > maxScreenshotSideChars {
-		trimmed = trimmed[:maxScreenshotSideChars]
-		clipped = true
-	}
-	lines := strings.Split(strings.ReplaceAll(trimmed, "\r\n", "\n"), "\n")
-	if len(lines) > maxScreenshotSideLines {
-		lines = lines[:maxScreenshotSideLines]
-		clipped = true
-	}
-
-	out := make([]string, 0, len(lines)+1)
-	for _, line := range lines {
-		if isJSON {
-			out = append(out, highlightJSONLine(line, highlights))
+		if sp.from > cursor {
+			out.WriteString(syntaxHighlightSlice(line, cursor, sp.from, isFirstLine, isBody, isReq, isJSONBody, isXMLBody))
+		}
+		segText := line[sp.from:sp.to]
+		if sp.kind == "redact" {
+			out.WriteString(renderRedactedSpan(segText, sp.red))
 		} else {
-			out = append(out, applyHighlightsHTML(html.EscapeString(line), highlights))
+			inner := syntaxHighlightSlice(line, sp.from, sp.to, isFirstLine, isBody, isReq, isJSONBody, isXMLBody)
+			out.WriteString(renderHighlightSpan(inner, sp.hl))
 		}
+		cursor = sp.to
 	}
-	if clipped {
-		note := "... [truncated for screenshot]"
-		if totalBytes > 0 {
-			note = fmt.Sprintf("... [truncated for screenshot; full body %s]", formatByteCount(totalBytes))
-		}
-		out = append(out, `<span class="dim">`+html.EscapeString(note)+`</span>`)
+	if cursor < len(line) {
+		out.WriteString(syntaxHighlightSlice(line, cursor, len(line), isFirstLine, isBody, isReq, isJSONBody, isXMLBody))
 	}
-	return strings.Join(out, "\n"), len(out)
+	return out.String()
 }
 
-func highlightJSONLine(line string, highlights []string) string {
+func collectLineDecorations(
+	line string,
+	isBody bool,
+	quickRedact bool,
+	quickRedactMode string,
+	highlights []HighlightRule,
+	redactions []RedactionRule,
+) []textSpan {
+	var redSpans []textSpan
+
+	// Quick-redact sensitive HTTP header values (using Caido's Blur/Opaque/Replace style).
+	if quickRedact && !isBody {
+		if loc := reSensitiveKV.FindStringSubmatchIndex(line); len(loc) == 4 && loc[2] >= 0 && loc[3] > loc[2] {
+			valStart, valEnd := loc[2], loc[3]
+			// Preserve auth scheme word (e.g. "Bearer ") so triage sees Bearer auth was used while blurring the token.
+			valStr := line[valStart:valEnd]
+			if sp := strings.IndexByte(valStr, ' '); sp > 0 {
+				scheme := strings.ToLower(valStr[:sp])
+				if scheme == "bearer" || scheme == "basic" || scheme == "token" || scheme == "apikey" {
+					valStart += sp + 1
+				}
+			}
+			if valEnd > valStart {
+				redSpans = append(redSpans, textSpan{
+					from: valStart,
+					to:   valEnd,
+					kind: "redact",
+					red: RedactionRule{
+						Mode:        quickRedactMode,
+						Color:       "#000000",
+						Replacement: "[REDACTED]",
+					},
+				})
+			}
+		}
+	}
+
+	// Custom redaction rules (priority over highlights, matching Caido decorations.ts).
+	for _, r := range redactions {
+		re := compileRuleRegex(r.Pattern, r.MatchMode)
+		if re == nil {
+			continue
+		}
+		for _, m := range re.FindAllStringIndex(line, -1) {
+			if m[1] > m[0] {
+				redSpans = append(redSpans, textSpan{from: m[0], to: m[1], kind: "redact", red: r})
+			}
+		}
+	}
+
+	var all []textSpan
+	all = append(all, redSpans...)
+
+	for _, h := range highlights {
+		re := compileRuleRegex(h.Pattern, h.MatchMode)
+		if re == nil {
+			continue
+		}
+		for _, m := range re.FindAllStringIndex(line, -1) {
+			if m[1] <= m[0] {
+				continue
+			}
+			overlapsRedact := false
+			for _, rs := range redSpans {
+				if m[0] < rs.to && rs.from < m[1] {
+					overlapsRedact = true
+					break
+				}
+			}
+			if !overlapsRedact {
+				all = append(all, textSpan{from: m[0], to: m[1], kind: "highlight", hl: h})
+			}
+		}
+	}
+
+	// Sort by start offset, preferring redactions on tie.
+	for i := 0; i < len(all); i++ {
+		for j := i + 1; j < len(all); j++ {
+			if all[j].from < all[i].from || (all[j].from == all[i].from && all[j].kind == "redact" && all[i].kind != "redact") {
+				all[i], all[j] = all[j], all[i]
+			}
+		}
+	}
+	return all
+}
+
+func compileRuleRegex(pattern, matchMode string) *regexp.Regexp {
+	if pattern == "" {
+		return nil
+	}
+	expr := pattern
+	if matchMode != "regex" {
+		expr = "(?i)" + regexp.QuoteMeta(pattern)
+	}
+	re, err := regexp.Compile(expr)
+	if err != nil {
+		return nil
+	}
+	return re
+}
+
+func renderRedactedSpan(text string, rule RedactionRule) string {
+	switch rule.Mode {
+	case "opaque":
+		c := rule.Color
+		if !reHexColor.MatchString(c) {
+			c = "#000000"
+		}
+		return fmt.Sprintf(`<span class="sm-red-opaque" style="background-color:%s;color:%s;">%s</span>`, c, c, html.EscapeString(text))
+	case "replace":
+		rep := rule.Replacement
+		if rep == "" {
+			rep = "[REDACTED]"
+		}
+		return `<span class="sm-red-replace">` + html.EscapeString(rep) + `</span>`
+	default: // "blur" — Caido's signature blur redaction
+		return `<span class="sm-red-blur">` + html.EscapeString(text) + `</span>`
+	}
+}
+
+func renderHighlightSpan(innerHTML string, rule HighlightRule) string {
+	c := rule.Color
+	if !reHexColor.MatchString(c) {
+		c = "#eab308"
+	}
+	if rule.Mode == "rectangle" {
+		return fmt.Sprintf(`<span class="sm-hl-rect" style="outline:2px solid %s;outline-offset:1px;">%s</span>`, c, innerHTML)
+	}
+	return fmt.Sprintf(`<span class="sm-hl" style="background-color:%s40;border-bottom:2px solid %s;">%s</span>`, c, c, innerHTML)
+}
+
+// syntaxHighlightSlice highlights line[start:end] while respecting whole-line
+// HTTP first-line / header-name context so header keys stay gold even when their
+// value is redacted/highlighted.
+func syntaxHighlightSlice(line string, start, end int, isFirstLine, isBody, isReq, isJSONBody, isXMLBody bool) string {
+	seg := line[start:end]
+	if seg == "" {
+		return ""
+	}
+	if !isBody && !isFirstLine {
+		if colon := strings.IndexByte(line, ':'); colon > 0 {
+			if end <= colon {
+				return `<span class="tok-hkey">` + html.EscapeString(seg) + `</span>`
+			}
+			if start < colon && end > colon {
+				return `<span class="tok-hkey">` + html.EscapeString(line[start:colon]) + `</span>` + html.EscapeString(line[colon:end])
+			}
+			return html.EscapeString(seg)
+		}
+	}
+	if isFirstLine && start == 0 && end == len(line) {
+		return syntaxHighlightFirstLine(line, isReq)
+	}
+	if isBody && isXMLBody {
+		return syntaxHighlightXML(seg)
+	}
+	return html.EscapeString(seg)
+}
+
+func syntaxHighlightLine(line string, isFirstLine, isBody, isReq, isJSONBody, isXMLBody bool) string {
+	if isFirstLine {
+		return syntaxHighlightFirstLine(line, isReq)
+	}
+	if !isBody {
+		if colon := strings.IndexByte(line, ':'); colon > 0 {
+			return `<span class="tok-hkey">` + html.EscapeString(line[:colon]) + `</span>` + html.EscapeString(line[colon:])
+		}
+		return html.EscapeString(line)
+	}
+	if isXMLBody {
+		return syntaxHighlightXML(line)
+	}
+	if isJSONBody {
+		return syntaxHighlightJSONLine(line)
+	}
+	return html.EscapeString(line)
+}
+
+func syntaxHighlightFirstLine(line string, isReq bool) string {
+	if isReq {
+		// e.g. GET /flag.txt HTTP/1.1 -> violet method, white path, mint HTTP/1.1
+		sp1 := strings.IndexByte(line, ' ')
+		if sp1 <= 0 {
+			return `<span class="tok-method">` + html.EscapeString(line) + `</span>`
+		}
+		method := line[:sp1]
+		rest := line[sp1+1:]
+		sp2 := strings.LastIndexByte(rest, ' ')
+		if sp2 > 0 && strings.HasPrefix(strings.ToUpper(rest[sp2+1:]), "HTTP/") {
+			path := rest[:sp2]
+			proto := rest[sp2+1:]
+			return `<span class="tok-method">` + html.EscapeString(method) + `</span> ` +
+				html.EscapeString(path) + ` <span class="tok-proto">` + html.EscapeString(proto) + `</span>`
+		}
+		return `<span class="tok-method">` + html.EscapeString(method) + `</span> ` + html.EscapeString(rest)
+	}
+	// Response status line: HTTP/1.1 400 Bad Request -> mint HTTP/1.1, white 400, violet reason
+	parts := strings.SplitN(line, " ", 3)
+	if len(parts) >= 2 && strings.HasPrefix(strings.ToUpper(parts[0]), "HTTP/") {
+		out := `<span class="tok-proto">` + html.EscapeString(parts[0]) + `</span> ` + html.EscapeString(parts[1])
+		if len(parts) == 3 {
+			out += ` <span class="tok-method">` + html.EscapeString(parts[2]) + `</span>`
+		}
+		return out
+	}
+	return html.EscapeString(line)
+}
+
+func syntaxHighlightXML(s string) string {
+	var out strings.Builder
+	last := 0
+	for _, m := range reXMLTag.FindAllStringSubmatchIndex(s, -1) {
+		if m[0] > last {
+			out.WriteString(html.EscapeString(s[last:m[0]]))
+		}
+		openBr := html.EscapeString(s[m[2]:m[3]])
+		tagName := html.EscapeString(s[m[4]:m[5]])
+		attrs := html.EscapeString(s[m[6]:m[7]])
+		closeBr := html.EscapeString(s[m[8]:m[9]])
+		out.WriteString(`<span class="tok-punct">` + openBr + `</span><span class="tok-tag">` + tagName + `</span>` + attrs + `<span class="tok-punct">` + closeBr + `</span>`)
+		last = m[1]
+	}
+	if last < len(s) {
+		out.WriteString(html.EscapeString(s[last:]))
+	}
+	return out.String()
+}
+
+func syntaxHighlightJSONLine(line string) string {
 	m := reJSONLine.FindStringSubmatch(line)
 	if len(m) != 5 {
-		return applyHighlightsHTML(html.EscapeString(line), highlights)
+		return html.EscapeString(line)
 	}
 	indent, keyTok, colon, valTok := m[1], m[2], m[3], m[4]
-	valCls := "jv"
+	valCls := ""
 	tv := strings.TrimSuffix(strings.TrimSpace(valTok), ",")
 	switch {
 	case strings.HasPrefix(tv, `"`):
-		valCls = "js"
+		valCls = "tok-str"
 	case tv == "true" || tv == "false" || tv == "null":
-		valCls = "jb"
+		valCls = "tok-method"
 	case len(tv) > 0 && ((tv[0] >= '0' && tv[0] <= '9') || tv[0] == '-'):
-		valCls = "jn"
+		valCls = "tok-num"
 	}
-	return html.EscapeString(indent) +
-		`<span class="jk">` + applyHighlightsHTML(html.EscapeString(keyTok), highlights) + `</span>` +
-		html.EscapeString(colon) +
-		`<span class="` + valCls + `">` + applyHighlightsHTML(html.EscapeString(valTok), highlights) + `</span>`
+	res := html.EscapeString(indent) + `<span class="tok-hkey">` + html.EscapeString(keyTok) + `</span>` + html.EscapeString(colon)
+	if valCls != "" {
+		res += `<span class="` + valCls + `">` + html.EscapeString(valTok) + `</span>`
+	} else {
+		res += html.EscapeString(valTok)
+	}
+	return res
 }
 
-// applyHighlightsHTML wraps case-insensitive occurrences of highlight terms
-// inside an ALREADY html-escaped string with <mark>...</mark>.
-func applyHighlightsHTML(escaped string, highlights []string) string {
-	if escaped == "" || len(highlights) == 0 {
-		return escaped
-	}
-	for _, raw := range highlights {
-		escTerm := html.EscapeString(raw)
-		if escTerm == "" {
-			continue
-		}
-		re, err := regexp.Compile("(?i)" + regexp.QuoteMeta(escTerm))
-		if err != nil {
-			continue
-		}
-		escaped = re.ReplaceAllStringFunc(escaped, func(match string) string {
-			return "<mark>" + match + "</mark>"
-		})
-	}
-	return escaped
-}
-
-func statusBadgeClass(code int) string {
-	switch {
-	case code >= 200 && code < 300:
-		return "st-2xx"
-	case code >= 300 && code < 400:
-		return "st-3xx"
-	case code >= 400 && code < 500:
-		return "st-4xx"
-	case code >= 500:
-		return "st-5xx"
-	default:
-		return "st-0"
-	}
-}
-
-func sanitizeCSSIdent(s string) string {
-	var b strings.Builder
-	for _, r := range s {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-			b.WriteRune(r)
+func filterHighlightsFor(rules []HighlightRule, target string) []HighlightRule {
+	var out []HighlightRule
+	for _, r := range rules {
+		if r.Target == "both" || r.Target == target {
+			out = append(out, r)
 		}
 	}
-	return b.String()
+	return out
 }
 
-func formatByteCount(n int64) string {
-	switch {
-	case n >= 1<<20:
-		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
-	case n >= 1<<10:
-		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
-	default:
-		return fmt.Sprintf("%d B", n)
+func filterRedactionsFor(rules []RedactionRule, target string) []RedactionRule {
+	var out []RedactionRule
+	for _, r := range rules {
+		if r.Target == "both" || r.Target == target {
+			out = append(out, r)
+		}
 	}
+	return out
 }
 
-const screenshotCSS = `
-:root {
-  --bg-outer: #090c12;
-  --bg-card: #0f141e;
-  --bg-bar: #151c29;
-  --bg-pane: #0c1018;
-  --border: #243045;
-  --text: #e2e8f0;
-  --dim: #7b8aa5;
-  --hk: #7dd3fc;
-  --hv: #cbd5e1;
-  --req-line: #a78bfa;
-  --resp-line: #34d399;
-  --jk: #93c5fd;
-  --js: #86efac;
-  --jn: #fcd34d;
-  --jb: #f472b6;
-  --mark-bg: rgba(250, 204, 21, 0.32);
-  --mark-fg: #fef08a;
+func formatCaidoDisplayURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if u, err := url.Parse(s); err == nil && u.Scheme != "" && u.Host != "" {
+		if u.Port() == "" {
+			if u.Scheme == "https" {
+				u.Host += ":443"
+			} else if u.Scheme == "http" {
+				u.Host += ":80"
+			}
+		}
+		return u.String()
+	}
+	return s
 }
-html[data-theme="light"] {
-  --bg-outer: #eef2f7;
-  --bg-card: #ffffff;
-  --bg-bar: #f8fafc;
-  --bg-pane: #ffffff;
-  --border: #d5deea;
-  --text: #0f172a;
-  --dim: #64748b;
-  --hk: #0369a1;
-  --hv: #334155;
-  --req-line: #6d28d9;
-  --resp-line: #047857;
-  --jk: #1d4ed8;
-  --js: #15803d;
-  --jn: #b45309;
-  --jb: #be185d;
-  --mark-bg: #fef08a;
-  --mark-fg: #713f12;
+
+func formatCommaInt(n int64) string {
+	s := strconv.FormatInt(n, 10)
+	if len(s) <= 3 {
+		return s
+	}
+	var out []byte
+	rem := len(s) % 3
+	if rem > 0 {
+		out = append(out, s[:rem]...)
+		if len(s) > rem {
+			out = append(out, ',')
+		}
+	}
+	for i := rem; i < len(s); i += 3 {
+		if i > rem {
+			out = append(out, ',')
+		}
+		out = append(out, s[i:i+3]...)
+	}
+	return string(out)
 }
+
+// caidoScreenshotCSS faithfully reproduces Caido's dark surface palette
+// (#25272d header/footer, #1c1e24 CodeMirror editor, #3f434e borders,
+// #32353d URL pill, line-number gutter, and Caido's HTTP syntax tokens).
+const caidoScreenshotCSS = `
 * { box-sizing: border-box; }
 html, body {
   margin: 0;
   padding: 0;
-  background: var(--bg-outer);
-  color: var(--text);
-  font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  background: #ff00ff; /* sentinel cropped after capture */
+  color: #f1f5f9;
+  font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
-.frame { padding: 24px; }
-.card {
-  background: var(--bg-card);
-  border: 1px solid var(--border);
-  border-radius: 12px;
+.caido-root {
+  display: flex;
+  flex-direction: column;
+  background: #1c1e24;
+  border: 1px solid #3f434e;
   overflow: hidden;
-  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
 }
-.topbar {
+.url-header {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 12px 16px;
-  background: var(--bg-bar);
-  border-bottom: 1px solid var(--border);
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 8px 14px;
+  background: #25272d;
+  border-bottom: 1px solid #3f434e;
 }
-.dots { display: flex; gap: 6px; margin-right: 4px; }
-.dot { width: 11px; height: 11px; border-radius: 50%; display: inline-block; }
-.dot.r { background: #ef4444; }
-.dot.y { background: #f59e0b; }
-.dot.g { background: #22c55e; }
-.brand {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.12em;
-  color: var(--dim);
-}
-.ts { margin-left: auto; font-size: 11px; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; color: var(--dim); }
-.pill {
-  font-size: 10px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  padding: 2px 8px;
-  border-radius: 999px;
-  border: 1px solid transparent;
-}
-.role-proof { background: rgba(16, 185, 129, 0.16); color: #34d399; border-color: rgba(16, 185, 129, 0.35); }
-.role-baseline { background: rgba(148, 163, 184, 0.16); color: #94a3b8; border-color: rgba(148, 163, 184, 0.35); }
-.role-verification { background: rgba(139, 92, 246, 0.16); color: #a78bfa; border-color: rgba(139, 92, 246, 0.35); }
-.role-supporting { background: rgba(59, 130, 246, 0.16); color: #60a5fa; border-color: rgba(59, 130, 246, 0.35); }
-.sev-critical { background: rgba(239, 68, 68, 0.18); color: #f87171; border-color: rgba(239, 68, 68, 0.4); }
-.sev-high { background: rgba(249, 115, 22, 0.18); color: #fb923c; border-color: rgba(249, 115, 22, 0.4); }
-.sev-medium { background: rgba(234, 179, 8, 0.18); color: #facc15; border-color: rgba(234, 179, 8, 0.4); }
-.sev-low { background: rgba(59, 130, 246, 0.18); color: #60a5fa; border-color: rgba(59, 130, 246, 0.4); }
-.redacted { background: rgba(245, 158, 11, 0.15); color: #fbbf24; border-color: rgba(245, 158, 11, 0.35); }
-.titlebar {
-  padding: 10px 16px 0;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
-}
-.urlbar {
+.url-group {
   display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 10px 16px;
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-card);
-}
-.method {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11px;
-  font-weight: 700;
-  padding: 3px 8px;
-  border-radius: 6px;
-  background: rgba(99, 102, 241, 0.18);
-  color: #818cf8;
-  flex-shrink: 0;
-}
-.m-get { background: rgba(34, 197, 94, 0.16); color: #4ade80; }
-.m-post { background: rgba(59, 130, 246, 0.16); color: #60a5fa; }
-.m-put, .m-patch { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
-.m-delete { background: rgba(239, 68, 68, 0.16); color: #f87171; }
-.url {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12.5px;
-  color: var(--text);
-  word-break: break-all;
+  min-width: 0;
+  align-items: flex-start;
+  gap: 8px;
   flex: 1;
 }
-.status {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 11px;
-  font-weight: 700;
-  padding: 3px 9px;
-  border-radius: 6px;
+.url-label {
   flex-shrink: 0;
+  padding: 5px 0;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: #9ca3af;
 }
-.st-2xx { background: rgba(34, 197, 94, 0.18); color: #4ade80; }
-.st-3xx { background: rgba(59, 130, 246, 0.18); color: #60a5fa; }
-.st-4xx { background: rgba(245, 158, 11, 0.18); color: #fbbf24; }
-.st-5xx { background: rgba(239, 68, 68, 0.18); color: #f87171; }
-.notebar {
-  padding: 8px 16px;
-  font-size: 12px;
-  color: var(--hv);
-  background: var(--bg-bar);
-  border-bottom: 1px solid var(--border);
+.url-code, .sni-code {
+  display: inline-block;
+  padding: 4px 10px;
+  border-radius: 4px;
+  background: #32353d;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.4;
+  word-break: break-all;
 }
-.panes.split {
+.url-code { color: #f1f5f9; }
+.sni-code { color: #fbbf24; }
+.panes.horizontal {
   display: grid;
   grid-template-columns: 1fr 1fr;
 }
-.panes.stacked {
+.panes.vertical {
   display: flex;
   flex-direction: column;
 }
 .pane {
   min-width: 0;
-  background: var(--bg-pane);
+  background: #1c1e24;
 }
-.panes.split .pane:first-child { border-right: 1px solid var(--border); }
-.panes.stacked .pane:first-child { border-bottom: 1px solid var(--border); }
-.pane-head {
+.panes.horizontal .pane-req {
+  border-right: 1px solid #3f434e;
+}
+.panes.vertical .pane-req {
+  border-bottom: 1px solid #3f434e;
+}
+.pane-title {
+  padding: 8px 14px;
+  font-size: 13px;
+  font-weight: 500;
+  color: #e5e7eb;
+  background: #25272d;
+  border-bottom: 1px solid #343741;
+}
+.cm-editor {
+  padding: 8px 0;
+  background: #1c1e24;
+  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.5;
+}
+.cm-lines {
+  display: flex;
+  flex-direction: column;
+}
+.cm-row {
+  display: flex;
+  align-items: flex-start;
+  min-height: 19.5px;
+}
+.cm-gutter {
+  flex: 0 0 38px;
+  padding: 0 10px 0 6px;
+  text-align: right;
+  color: #6b7280;
+  user-select: none;
+  font-size: 12px;
+  line-height: 19.5px;
+}
+.cm-line {
+  flex: 1;
+  min-width: 0;
+  padding: 0 14px 0 4px;
+  color: #f1f5f9;
+  white-space: pre-wrap;
+  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+/* Exact Caido CodeMirror HTTP syntax palette */
+.tok-method { color: #c084fc; }
+.tok-proto  { color: #4ade80; }
+.tok-hkey   { color: #eab308; }
+.tok-tag    { color: #60a5fa; }
+.tok-punct  { color: #94a3b8; }
+.tok-str    { color: #86efac; }
+.tok-num    { color: #fbbf24; }
+/* Exact Caido decorations.ts styles */
+.sm-red-blur {
+  display: inline-block;
+  filter: blur(4px);
+  user-select: none;
+  clip-path: inset(0);
+}
+.sm-red-opaque {
+  border-radius: 2px;
+  user-select: none;
+}
+.sm-red-replace {
+  background-color: #000000;
+  color: #ffffff;
+  padding: 0 4px;
+  font-family: monospace;
+  line-height: inherit;
+}
+.sm-hl {
+  border-radius: 1px;
+}
+.sm-hl-rect {
+  border-radius: 1px;
+}
+.footer {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 8px 16px;
-  font-size: 10.5px;
-  font-weight: 700;
-  letter-spacing: 0.1em;
-  color: var(--dim);
-  background: var(--bg-bar);
-  border-bottom: 1px solid var(--border);
-}
-.meta { font-weight: 500; letter-spacing: 0; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
-.code {
-  margin: 0;
-  padding: 14px 16px;
-  font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-  font-size: 12px;
-  line-height: 1.52;
-  white-space: pre-wrap;
-  word-break: break-word;
-  overflow-wrap: anywhere;
-}
-.firstline-req { color: var(--req-line); font-weight: 700; }
-.firstline-resp { color: var(--resp-line); font-weight: 700; }
-.hk { color: var(--hk); font-weight: 600; }
-.hp { color: var(--dim); }
-.hv { color: var(--hv); }
-.jk { color: var(--jk); }
-.js { color: var(--js); }
-.jn { color: var(--jn); }
-.jb { color: var(--jb); }
-.dim { color: var(--dim); font-style: italic; }
-mark {
-  background: var(--mark-bg);
-  color: var(--mark-fg);
-  padding: 0 2px;
-  border-radius: 3px;
-  font-weight: 700;
+  padding: 5px 12px;
+  background: #25272d;
+  border-top: 1px solid #3f434e;
+  font-size: 11.5px;
+  color: #9ca3af;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 `

@@ -26,7 +26,7 @@ func TestMCPScreenshotEvidenceReturnsInlineImageAndTextBlocks(t *testing.T) {
 		return map[Scope]bool{ScopeRead: true}, nil
 	}, "obsidra", "test")
 
-	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"screenshot_evidence","arguments":{"finding_id":9,"binding_id":3,"theme":"light","redact":true,"highlight":["victim@test"]}}}`
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"screenshot_evidence","arguments":{"finding_id":9,"binding_id":3,"layout":"stacked","width_mode":"a4","redact":true,"redact_mode":"blur","highlight":["victim@test"]}}}`
 	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(body))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -54,7 +54,7 @@ func TestMCPScreenshotEvidenceReturnsInlineImageAndTextBlocks(t *testing.T) {
 	if err != nil || string(decoded[:8]) != "\x89PNG\r\n\x1a\n" {
 		t.Fatalf("decoded image data invalid: err=%v len=%d", err, len(decoded))
 	}
-	if backend.gotReq.FindingID != 9 || backend.gotReq.BindingID != 3 || backend.gotReq.Theme != "light" || !backend.gotReq.Redact {
+	if backend.gotReq.FindingID != 9 || backend.gotReq.BindingID != 3 || backend.gotReq.Layout != "stacked" || backend.gotReq.WidthMode != "a4" || !backend.gotReq.Redact {
 		t.Fatalf("unexpected backend request: %+v", backend.gotReq)
 	}
 }

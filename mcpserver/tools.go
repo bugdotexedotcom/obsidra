@@ -72,16 +72,24 @@ type HintResult struct {
 
 // EvidenceScreenshotRequest names either a bound finding evidence pair
 // (FindingID + BindingID) or a raw traffic exchange (TrafficID) to render into
-// a Caido-style shareable PNG screenshot.
+// a Caido Screenshot Mode PNG.
 type EvidenceScreenshotRequest struct {
-	FindingID  int64    `json:"finding_id,omitempty"`
-	BindingID  int64    `json:"binding_id,omitempty"`
-	TrafficID  string   `json:"traffic_id,omitempty"`
-	Theme      string   `json:"theme,omitempty"`
-	Layout     string   `json:"layout,omitempty"`
-	Redact     bool     `json:"redact,omitempty"`
-	Highlights []string `json:"highlight,omitempty"`
-	Width      int      `json:"width,omitempty"`
+	FindingID        int64            `json:"finding_id,omitempty"`
+	BindingID        int64            `json:"binding_id,omitempty"`
+	TrafficID        string           `json:"traffic_id,omitempty"`
+	Layout           string           `json:"layout,omitempty"`             // side_by_side | stacked
+	WidthMode        string           `json:"width_mode,omitempty"`         // full | a4 | letter | pixel
+	Width            int              `json:"width,omitempty"`              // custom width when width_mode=pixel
+	HeadersToHide    []string         `json:"headers_to_hide,omitempty"`    // header names (or !Header to force-show)
+	UseDefaultHidden *bool            `json:"use_default_hidden,omitempty"` // default true
+	Redact           bool             `json:"redact,omitempty"`             // quick-blur sensitive auth/cookie/API-key headers
+	RedactMode       string           `json:"redact_mode,omitempty"`        // blur | opaque | replace
+	Highlights       []string         `json:"highlight,omitempty"`          // shorthand highlight markers
+	HighlightRules   []map[string]any `json:"highlight_rules,omitempty"`    // full Caido highlight rules
+	RedactionRules   []map[string]any `json:"redaction_rules,omitempty"`    // full Caido redaction rules
+	ShowTimestamp    bool             `json:"show_timestamp,omitempty"`
+	ShowResponseInfo *bool            `json:"show_response_info,omitempty"` // default true
+	PrettyJSON       bool             `json:"pretty_json,omitempty"`
 }
 
 // EvidenceScreenshotter is an optional Backend capability for rendering HTTP
@@ -93,17 +101,21 @@ type EvidenceScreenshotter interface {
 func evidenceScreenshotTool() tool {
 	return tool{
 		name:        "screenshot_evidence",
-		description: "Render a captured HTTP request/response pair (either a finding's bound traffic evidence via finding_id+binding_id, or any recorded exchange via traffic_id) into a Caido-style shareable 2x retina PNG screenshot returned inline alongside its saved path and download URL.",
+		description: "Render a captured HTTP request/response pair (finding_id+binding_id or traffic_id) into a pixel-faithful Caido Screenshot Mode 2x retina PNG (CodeMirror line numbers, Caido HTTP syntax colors, URL bar, hidden noise headers, blur/opaque/replace redactions, highlight/rectangle marks, tight crop) returned inline.",
 		scope:       ScopeRead,
 		schema: objectSchema(
 			`"finding_id":{"type":"integer","description":"Standalone finding ID (pair with binding_id; omit when using traffic_id)"}` +
-				`,"binding_id":{"type":"integer","description":"Traffic binding ID on the finding (from get_finding_traffic; optional if finding has bindings, defaults to first proof binding)"}` +
-				`,"traffic_id":{"type":"string","description":"Raw captured traffic exchange ID (alternative to finding_id+binding_id)"}` +
-				`,"theme":{"type":"string","enum":["dark","light"],"description":"Color theme (default dark)"}` +
-				`,"layout":{"type":"string","enum":["split","stacked"],"description":"Side-by-side split or stacked panes (default split)"}` +
-				`,"redact":{"type":"boolean","description":"Mask Authorization, Cookie, Set-Cookie, and API-key header values (default false)"}` +
-				`,"highlight":{"type":"array","items":{"type":"string"},"description":"Optional case-insensitive proof markers to highlight in amber inside headers and bodies"}` +
-				`,"width":{"type":"integer","description":"Viewport width in px (960..1920, default 1440)"}`,
+				`,"binding_id":{"type":"integer","description":"Traffic binding ID on the finding (optional; defaults to first proof binding)"}` +
+				`,"traffic_id":{"type":"string","description":"Raw captured traffic exchange ID (alternative to finding_id)"}` +
+				`,"layout":{"type":"string","enum":["side_by_side","stacked"],"description":"Side by Side (default) or Stacked"}` +
+				`,"width_mode":{"type":"string","enum":["full","a4","letter","pixel"],"description":"Content width preset: full (1280px, default), a4 (595px), letter (612px), or pixel"}` +
+				`,"width":{"type":"integer","description":"Viewport width in px when width_mode=pixel (480..1920)"}` +
+				`,"headers_to_hide":{"type":"array","items":{"type":"string"},"description":"Header names to hide (prefix with ! to force-show)"}` +
+				`,"redact":{"type":"boolean","description":"Blur/redact Authorization, Cookie, Set-Cookie, and API-key header values"}` +
+				`,"redact_mode":{"type":"string","enum":["blur","opaque","replace"],"description":"Redaction style (default blur)"}` +
+				`,"highlight":{"type":"array","items":{"type":"string"},"description":"Proof markers to highlight inside headers and bodies"}` +
+				`,"show_timestamp":{"type":"boolean","description":"Show capture timestamp in footer (default false)"}` +
+				`,"pretty_json":{"type":"boolean","description":"Pretty-print JSON bodies (default false, raw HTTP like Caido)"}`,
 		),
 		run: func(ctx context.Context, b Backend, args json.RawMessage) (any, error) {
 			ss, ok := b.(EvidenceScreenshotter)

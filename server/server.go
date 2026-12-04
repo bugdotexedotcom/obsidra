@@ -941,6 +941,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/traffic/all", s.deleteAllTraffic)
 	mux.HandleFunc("GET /api/traffic/exchange", s.getTrafficExchange)
 	mux.HandleFunc("GET /api/traffic/exchange/screenshot", s.getTrafficExchangeScreenshot)
+	mux.HandleFunc("POST /api/traffic/exchange/screenshot", s.getTrafficExchangeScreenshot)
 	mux.HandleFunc("GET /api/traffic/har", s.getTrafficHAR)
 	mux.HandleFunc("POST /api/traffic/replay/{id}", s.replayTraffic)
 	// Traffic a hunter captured in their own browser (DevTools panel) can be imported as
