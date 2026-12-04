@@ -271,9 +271,9 @@ export function EvidenceScreenshotDialog({
 
   return (
     <Dialog open={target !== null} onOpenChange={(open) => !open && onClose()}>
-      <DialogContent className="flex h-[92vh] w-[96vw] max-w-[1520px] flex-col gap-0 overflow-hidden p-0">
+      <DialogContent className="flex! h-[92vh]! max-h-[92vh]! w-[96vw]! max-w-[1520px]! sm:max-w-[1520px]! flex-col! gap-0! overflow-hidden! p-0!">
         {/* Top bar matching Caido Screenshot Mode */}
-        <DialogHeader className="flex flex-row items-center justify-between gap-3 border-b bg-[#25272d] px-4 py-3 text-left">
+        <DialogHeader className="flex shrink-0 flex-row items-center justify-between gap-3 border-b border-[#3f434e] bg-[#25272d] px-4 py-3 pr-12 text-left">
           <div className="flex items-center gap-3">
             <DialogTitle className="text-base font-semibold text-white">Screenshot Mode</DialogTitle>
             <Button
@@ -326,7 +326,7 @@ export function EvidenceScreenshotDialog({
               <Textarea
                 id="sm-headers"
                 rows={5}
-                className="border-[#3f434e] bg-[#1c1e24] font-mono text-[11px] leading-relaxed text-slate-100"
+                className="h-28 resize-y border-[#3f434e] bg-[#1c1e24] font-mono text-[11px] leading-relaxed text-slate-100"
                 value={headersText}
                 onChange={(e) => setHeadersText(e.target.value)}
               />
