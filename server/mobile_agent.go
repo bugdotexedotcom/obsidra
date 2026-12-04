@@ -166,6 +166,16 @@ func mobileTargetFromText(text string) string {
 		if looksLikeNetworkHost(cand) {
 			continue
 		}
+		// Reject URL hosts, email domains, and wildcard domains ("://", "@", "*.").
+		if loc[0] >= 3 && text[loc[0]-3:loc[0]] == "://" {
+			continue
+		}
+		if loc[0] >= 2 && text[loc[0]-2:loc[0]] == "*." {
+			continue
+		}
+		if loc[0] >= 1 && text[loc[0]-1] == '@' {
+			continue
+		}
 		// Android/iOS package identifiers cannot contain "-", and a candidate that is
 		// immediately followed by one is a hostname prefix (patientgpt.pennmedicine.k
 		// from patientgpt.pennmedicine.k-test.connect-visit.com), not a package.
@@ -177,14 +187,24 @@ func mobileTargetFromText(text string) string {
 	return ""
 }
 
-// looksLikeNetworkHost filters ordinary domains out of the bare-package fallback.
+// looksLikeNetworkHost filters ordinary domains (gTLDs + 2-letter ccTLDs such as
+// .co.kr, .co.uk, .jp, .to) out of the bare-package fallback.
 func looksLikeNetworkHost(s string) bool {
 	i := strings.LastIndex(s, ".")
 	if i < 0 {
 		return false
 	}
-	switch strings.ToLower(s[i+1:]) {
-	case "com", "org", "net", "edu", "gov", "io", "co", "dev", "ai", "info", "biz":
+	tld := strings.ToLower(s[i+1:])
+	// Any 2-letter alphabetic suffix (e.g. .kr, .jp, .uk, .to, .de, .io, .co, .ai, .me)
+	// is a country-code or short web TLD, not an Android/iOS reverse-DNS package suffix.
+	if len(tld) == 2 && tld[0] >= 'a' && tld[0] <= 'z' && tld[1] >= 'a' && tld[1] <= 'z' {
+		return true
+	}
+	switch tld {
+	case "com", "org", "net", "edu", "gov", "info", "biz", "dev", "app", "cloud",
+		"tech", "xyz", "site", "online", "store", "inc", "shop", "bank", "finance",
+		"health", "digital", "network", "systems", "services", "solutions", "global",
+		"pro", "top", "link", "live", "page", "zone", "run", "tools", "local", "internal":
 		return true
 	}
 	return false
@@ -246,6 +266,8 @@ func (s *Server) maybeAutoDispatchMobile(t *Task) {
 		}
 		if wildcard {
 			scopeHint = "Scope: wildcard target declared (domain subtree). Subdomains inside that subtree and their essential dependencies are authorized; do not test sibling domains."
+		} else if len(targets) > 1 {
+			scopeHint = "Scope: multiple authorized web/API targets declared alongside the mobile app. Test all declared in-scope targets and essential dependencies."
 		} else {
 			scopeHint = "Scope: single target declared. Only the declared host and the dependencies essential to testing it are authorized: do not enumerate or test subdomains or sibling hosts. If the app's own bundle/config or captured traffic points at an essential API origin outside the target (e.g. an SPA on example.com using target.api.example.railway.app), declare that exact host with declare_dependency_scope citing the evidence, then test it."
 		}

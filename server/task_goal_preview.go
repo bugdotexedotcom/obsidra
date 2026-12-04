@@ -286,7 +286,7 @@ func completeProgramRules(ctx context.Context, prov llm.Provider, description st
 	msg, finish, usage, err := prov.Complete(ctx, llm.CompletionRequest{
 		System:    []string{sys},
 		Messages:  []llm.Message{llm.UserText("Program description:\n" + description)},
-		MaxTokens: 2500,
+		MaxTokens: 8000,
 		Thinking:  "disabled",
 	})
 	rules := parsePreviewRules(msg.Text())

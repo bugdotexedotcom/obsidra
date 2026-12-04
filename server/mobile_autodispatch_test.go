@@ -24,6 +24,10 @@ func TestMobileTargetFromText(t *testing.T) {
 		// K Health policy prose says "mobile application" while the table entry is a
 		// hostname; patientgpt.pennmedicine.k must not become a package.
 		{"| URL | patientgpt.pennmedicine.k-test.connect-visit.com | critical | yes | yes | Our mobile application is freely available", ""},
+		// Live Task #4 regression (LG UPlus Bug Bounty): Korean .co.kr web domains and
+		// URLs/wildcards next to "mobile applications" must never be mistaken for packages.
+		{"LG UPlus mobile applications: uplus.co.kr, onsalemobile.uplus.co.kr, utvmobile.lguplus.co.kr, https://api.plasmascan.to/v1", ""},
+		{"Mobile app program scope: *.portal.example.co.uk and app.shop.jp and api.company.tech", ""},
 		{"", ""},
 	}
 	for _, c := range cases {
