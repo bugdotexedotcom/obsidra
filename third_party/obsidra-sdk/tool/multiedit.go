@@ -86,5 +86,6 @@ func runMultiEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Re
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
 	}
+	OwnSandboxTree(path, tc.Env)
 	return Text(fmt.Sprintf("Applied %d edits to %s (%d replacement(s))", len(in.Edits), in.FilePath, total)), nil
 }

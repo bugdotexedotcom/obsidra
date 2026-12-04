@@ -404,6 +404,7 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
 	maxID := last
+	dedupToolFire := map[string]bool{}
 	for _, e := range events {
 		if e.NodeID > maxID {
 			maxID = e.NodeID
@@ -411,9 +412,8 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		if len(want) == 0 {
 			continue
 		}
-		// A failed finding write has no committed finding to report. Keep other
-		// tool-error triggers available for user-defined automation.
-		if e.ToolIsErr && e.Tool == "report_finding" {
+		// A failed finding write or mobile handoff has nothing to trigger downstream.
+		if e.ToolIsErr && (e.Tool == "report_finding" || e.Tool == "request_mobile_pentest") {
 			continue
 		}
 		errTag := ""
@@ -425,6 +425,16 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 		for _, tr := range want {
 			if !containsFold(tr.ToolNames, e.Tool) {
 				continue
+			}
+			// Collapse duplicate request_mobile_pentest triggers for the same task
+			// arriving in the same poll window so two mobile-pentest agents never
+			// race over the same cloud device.
+			if strings.EqualFold(e.Tool, "request_mobile_pentest") && e.TaskID > 0 {
+				dk := fmt.Sprintf("%s|%s|%d", tr.AgentKey, strings.ToLower(e.Tool), e.TaskID)
+				if dedupToolFire[dk] {
+					continue
+				}
+				dedupToolFire[dk] = true
 			}
 			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("tool trigger · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
 		}

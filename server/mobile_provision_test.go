@@ -228,3 +228,48 @@ func TestConfineMobileArtifactPathBlocksTraversalAndSymlinkEscape(t *testing.T) 
 		}
 	}
 }
+
+func TestEnsureMobileDeviceFallsBackWhenRequestedRegionUnavailable(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg, dir: t.TempDir()}}
+	var seenRegions []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req mobileDeviceRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		seenRegions = append(seenRegions, req.Region)
+		if req.Region == "US" {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"ok":    false,
+				"error": "no available cloud device matching android_version='' region='US'",
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"ok":          true,
+			"serial":      "localhost:51796",
+			"device_type": "cloud_real",
+			"device_id":   "HK-PAD-1",
+			"package":     req.Package,
+		})
+	}))
+	defer srv.Close()
+	if err := f.pg.SetSetting(settingMobileDeviceAgentURL, srv.URL); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = f.pg.Exec(`DELETE FROM settings WHERE key=$1`, settingMobileDeviceAgentURL) })
+
+	dev, err := s.ensureMobileDeviceWithCapability(context.Background(), "to.plasma.one.application", "2", mobileEnsureOptions{
+		Prefer: "cloud",
+		Region: "US",
+	})
+	if err != nil {
+		t.Fatalf("expected region fallback to succeed, got err=%v", err)
+	}
+	if dev.Serial != "localhost:51796" || !strings.Contains(dev.CloudFallbackReason, `region "US"`) {
+		t.Fatalf("unexpected dev: %+v", dev)
+	}
+	if len(seenRegions) != 2 || seenRegions[0] != "US" || seenRegions[1] != "" {
+		t.Fatalf("expected [US, \"\"], got %v", seenRegions)
+	}
+}

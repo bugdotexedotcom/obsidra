@@ -190,6 +190,7 @@ func runWrite(_ context.Context, input json.RawMessage, tc *ToolContext) (Result
 	if err := os.WriteFile(path, []byte(in.Content), 0o600); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
 	}
+	OwnSandboxTree(path, tc.Env)
 	verb := "Created"
 	if existed {
 		verb = "Overwrote"
@@ -255,5 +256,6 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
 	}
+	OwnSandboxTree(path, tc.Env)
 	return Text(fmt.Sprintf("Edited %s (%d replacement(s))", in.FilePath, count)), nil
 }

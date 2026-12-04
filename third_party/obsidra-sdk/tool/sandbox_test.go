@@ -81,3 +81,22 @@ func TestFileToolsRefusePathsOutsideSandboxRoot(t *testing.T) {
 func strconvQuote(s string) string {
 	return `"` + strings.ReplaceAll(s, `\`, `\\`) + `"`
 }
+
+func TestSandboxOwnedPathsWalksUpToRootOnly(t *testing.T) {
+	root := t.TempDir()
+	nested := filepath.Join(root, "sub", "deep", "script.py")
+	got := sandboxOwnedPaths(nested, root)
+	want := []string{
+		nested,
+		filepath.Join(root, "sub", "deep"),
+		filepath.Join(root, "sub"),
+	}
+	if len(got) != len(want) {
+		t.Fatalf("sandboxOwnedPaths = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("sandboxOwnedPaths[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}

@@ -7,7 +7,17 @@ import (
 
 	actool "obsidra-sdk/tool"
 	"obsidra/db"
+	"unicode/utf8"
 )
+
+func clipCoverageRunes(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 3 || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	runes := []rune(s)
+	return strings.TrimSpace(string(runes[:maxRunes-3])) + "..."
+}
 
 // recordCoverage writes one coverage-ledger entry (db/coverage_ledger.go). It is
 // built with writeExpTool on purpose: that marks it exploration-only, so the
@@ -54,6 +64,8 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 			}
 			e := raw.CoverageEntry
 			e.Outcome = strings.ToLower(strings.TrimSpace(e.Outcome))
+			e.Reason = clipCoverageRunes(e.Reason, 500)
+			e.Evidence = clipCoverageRunes(e.Evidence, 500)
 			e.Worker, e.IntentID = t.worker, t.ownerNode
 			exhaustClaim := isRouteDiscoveryRiskArea(e.RiskArea) && (e.Outcome == db.OutcomeNoIssueFound || e.Outcome == db.OutcomeRuledOut)
 			if raw.DiscoveryArtifact != nil || exhaustClaim {

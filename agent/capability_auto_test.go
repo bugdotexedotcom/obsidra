@@ -16,6 +16,22 @@ func TestExtractHeldCapabilitiesRejectsNegativeAndInferredFacts(t *testing.T) {
 		{"No open redirect found on https://auth.example.com/login?next=", "", "observed"},
 		{"Blocked by WAF on https://app.example.com/search; XSS payload filtered", "", "observed"},
 		{"Possible SSRF on https://api.example.com/webhook (needs OOB confirmation)", "", "inferred"},
+		// Exact live regressions from Task #2 (Facts #392 and #409) that falsely stamped held verified capabilities:
+		{
+			"Identity provisioning for the business Privy app is server-side disabled (email OTP and SIWE both return 400 user_does_not_exist), so no valid Privy Bearer token could be minted and the x-business-id BOLA/object-ID tests cannot be executed on *.plasma.org",
+			"POST /api/v1/siwe/authenticate returned 400 user_does_not_exist; no Bearer token obtained.",
+			"observed",
+		},
+		{
+			"Business account/token acquisition is blocked at the producer: the public waitlist is a client-side lead form whose BFF application endpoint (POST /web/application) still requires a Bearer token (401 even with origin=website_waitlist)",
+			"Admin invite required on https://privy.business.plasma.org; authenticated endpoints return 401.",
+			"observed",
+		},
+		{
+			"Privy token minting still blocked: SIWE signup with mode=login-or-sign-up returns user_does_not_exist",
+			"https://privy.business.plasma.org returned 200 on init nonce, then 400 Account not found on authenticate.",
+			"observed",
+		},
 	}
 	for _, tc := range negatives {
 		got := ExtractHeldCapabilitiesFromText(tc.summary, tc.detail, "", tc.confidence, false)

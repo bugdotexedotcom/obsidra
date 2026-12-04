@@ -180,6 +180,22 @@ func (s *Server) ensureMobileDeviceWithCapability(ctx context.Context, appRef, t
 	if err != nil {
 		return nil, err
 	}
+	// Region fallback: when a worker guesses a region (e.g. region="US") that has
+	// no synced cloud devices in the fleet (e.g. fleet is HK/KR/VN/UK), retry once
+	// with region="" so mobile testing proceeds instead of hard-failing HTTP 500.
+	regionFallbackNote := ""
+	if (statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "") &&
+		req.Region != "" && req.DeviceID == "" &&
+		strings.Contains(strings.ToLower(out.Error+string(raw)), "no available cloud device matching") {
+		requestedRegion := req.Region
+		retryReq := req
+		retryReq.Region = ""
+		if retryOut, retryCode, retryRaw, retryErr := callDeviceAgentEnsure(ctx, base, token, retryReq); retryErr == nil &&
+			retryCode == http.StatusOK && retryOut.OK && strings.TrimSpace(retryOut.Serial) != "" {
+			out, statusCode, raw = retryOut, retryCode, retryRaw
+			regionFallbackNote = fmt.Sprintf("requested region %q had no available cloud devices; provisioned available fleet device instead", requestedRegion)
+		}
+	}
 	// Portable fallback: when the host device_agent uses a different --data-root
 	// (e.g. outside macOS Desktop TCC), boot/connect the device via /ensure without req.APK
 	// and install the container-local .apk/.xapk/.apks directly over ADB_SERVER_SOCKET.
@@ -209,6 +225,9 @@ func (s *Server) ensureMobileDeviceWithCapability(ctx context.Context, appRef, t
 		return nil, fmt.Errorf("device agent refused provisioning (HTTP %d): %s", statusCode, msg)
 	}
 	dev := mobileDeviceFromResp(out)
+	if regionFallbackNote != "" && dev.CloudFallbackReason == "" {
+		dev.CloudFallbackReason = regionFallbackNote
+	}
 	s.maybeRunMobileBootstrap(ctx, dev, opts)
 	return dev, nil
 }

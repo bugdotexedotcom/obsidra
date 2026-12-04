@@ -237,6 +237,15 @@ var negativeCapabilityMarkers = []string{
 	"no bypass", "cannot bypass", "ownership enforced", "access denied",
 	"403 forbidden", "401 unauthorized", "blocked by waf", "payload filtered",
 	"failed to ", "unable to ", "properly enforced", "rejected with 40",
+	// Producer/provisioning/blocker negatives (observed in live hunts where blocked
+	// auth/signup notes were falsely promoted into verified held capabilities):
+	"is blocked", "still blocked", "blocked at ", "server-side disabled",
+	"signup disabled", "signup is disabled", "is disabled", "could not be minted",
+	"cannot be minted", "cannot mint", "cannot be executed", "no valid ",
+	"no token", "no bearer", "still requires", "requires a bearer",
+	"requires authentication", "user_does_not_exist", "account not found",
+	"returns 400", "return 400", "returns 401", "return 401", "returns 403", "return 403",
+	"untested", "not yet tested",
 }
 
 // ExtractHeldCapabilitiesFromText parses an observed positive fact or confirmed
@@ -291,11 +300,19 @@ func ExtractHeldCapabilitiesFromText(summary, detail, vulnClass, confidence stri
 		strings.Contains(low, "api key") || strings.Contains(low, "session token") ||
 		strings.Contains(low, "access token") || strings.Contains(low, "admin session") ||
 		strings.Contains(low, "valid credential")
-	if hasToken && (isFinding || strings.Contains(low, "extracted") || strings.Contains(low, "obtained") ||
-		strings.Contains(low, "leaked") || strings.Contains(low, "returned 200") ||
-		strings.Contains(low, "authenticated") || strings.Contains(low, "valid ")) {
+	tokenNegated := !isFinding && (strings.Contains(low, "no valid ") ||
+		strings.Contains(low, "no bearer") || strings.Contains(low, "no token") ||
+		strings.Contains(low, "could not be minted") || strings.Contains(low, "still requires") ||
+		strings.Contains(low, "blocked at ") || strings.Contains(low, "still blocked"))
+	tokenAcquired := isFinding || strings.Contains(low, "extracted") || strings.Contains(low, "obtained") ||
+		strings.Contains(low, "minted ") || strings.Contains(low, "leaked") ||
+		strings.Contains(low, "logged in as") || strings.Contains(low, "returned 200")
+	if hasToken && tokenAcquired && !tokenNegated {
 		holder := "authenticated_token"
-		if strings.Contains(low, "admin") || strings.Contains(low, "staff") || strings.Contains(low, "superadmin") {
+		if strings.Contains(low, "admin session") || strings.Contains(low, "admin token") ||
+			strings.Contains(low, "admin bearer") || strings.Contains(low, "admin jwt") ||
+			strings.Contains(low, "logged in as admin") || strings.Contains(low, "superadmin") ||
+			strings.Contains(low, "staff session") {
 			holder = "admin_session"
 		}
 		add(holder, "authenticate", obj)

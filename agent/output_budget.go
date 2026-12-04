@@ -169,6 +169,7 @@ func SpillOversizedOutput(raw, spillDir, toolName, shortHash string, maxBytes in
 			fname := fmt.Sprintf("%s-%s.txt", safeTool, shortHash)
 			fullPath := filepath.Join(spillDir, fname)
 			if err := os.WriteFile(fullPath, []byte(raw), 0o600); err == nil {
+				inheritParentSandboxOwner(spillDir, fullPath)
 				totalLines := strings.Count(raw, "\n") + 1
 				spillNote = fmt.Sprintf("[single-page budget: full %d bytes (%d lines) saved byte-exact to %s — inspect slices with Read/grep instead of re-running]",
 					len(raw), totalLines, fullPath)

@@ -633,6 +633,30 @@ func (s *Server) seedBrowserTools() {
 		}
 		_, _ = s.m.PG().Exec(`UPDATE tools SET deferred=true WHERE key=$1 AND system=true`, tool.Name())
 	}
+	s.reconcileStaleBrowserLeasesOnStartup()
+}
+
+// reconcileStaleBrowserLeasesOnStartup expires browser_leases left in active,
+// awaiting_approval, or degraded states from a previous backend process so
+// workers never inherit dead pre-restart leases via lookupActiveLease.
+func (s *Server) reconcileStaleBrowserLeasesOnStartup() {
+	if s == nil || s.m == nil || s.m.PG() == nil {
+		return
+	}
+	res, err := s.m.PG().Exec(`
+UPDATE browser_leases
+SET status = 'expired',
+    awaiting_operation = '',
+    last_detail = CASE WHEN COALESCE(last_detail, '') = '' THEN 'expired on backend restart' ELSE last_detail END,
+    updated_at = now()
+WHERE status IN ('active', 'awaiting_approval', 'degraded')`)
+	if err != nil {
+		log.Printf("[browser] startup lease reconciliation failed: %v", err)
+		return
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		log.Printf("[browser] expired %d orphaned browser lease(s) from prior backend run", n)
+	}
 }
 
 // --- open ---------------------------------------------------------------------

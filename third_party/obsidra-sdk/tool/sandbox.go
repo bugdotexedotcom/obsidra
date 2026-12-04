@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 )
 
@@ -198,4 +199,50 @@ func OwnSandboxPath(path string, env []string) {
 		return
 	}
 	_ = os.Chown(path, int(sb.UID), int(sb.GID))
+}
+
+// OwnSandboxTree hands path and any intermediate directories created beneath
+// sb.RootDir to the sandbox uid/gid carried by env, so scripts created via
+// Write/Edit/MultiEdit are immediately readable and executable by Bash running
+// under the task sandbox uid. No-op without markers or root privilege.
+func OwnSandboxTree(path string, env []string) {
+	sb := SandboxFromEnv(env)
+	if sb == nil || os.Geteuid() != 0 {
+		return
+	}
+	for _, p := range sandboxOwnedPaths(path, sb.RootDir) {
+		_ = os.Chown(p, int(sb.UID), int(sb.GID))
+	}
+}
+
+func sandboxOwnedPaths(path, rootDir string) []string {
+	if strings.TrimSpace(path) == "" {
+		return nil
+	}
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return []string{path}
+	}
+	out := []string{absPath}
+	if strings.TrimSpace(rootDir) == "" {
+		return out
+	}
+	absRoot, err := filepath.Abs(rootDir)
+	if err != nil {
+		return out
+	}
+	cur := filepath.Dir(absPath)
+	for cur != "" && cur != "/" && cur != "." && cur != absRoot {
+		rel, rerr := filepath.Rel(absRoot, cur)
+		if rerr != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			break
+		}
+		out = append(out, cur)
+		next := filepath.Dir(cur)
+		if next == cur {
+			break
+		}
+		cur = next
+	}
+	return out
 }
