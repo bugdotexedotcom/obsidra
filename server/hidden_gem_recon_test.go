@@ -69,3 +69,66 @@ func TestVhostBaselineCalibrationFiltersDefaultAndCatchesHiddenAdminVhost(t *tes
 		t.Fatalf("hidden admin.example.test vhost should differ from baseline")
 	}
 }
+
+func TestExtractCloudAndHiddenIntelFromJSAndStructuralValidation(t *testing.T) {
+	js := `
+	const cfg = {
+		assets: "https://acme-prod-backups.s3.amazonaws.com/export.zip",
+		gcs: "https://storage.googleapis.com/acme-ml-models/v1",
+		fb: "https://acme-internal-rtdb.firebaseio.com",
+		stagingHost: "http://10.42.19.8:8080",
+		adminPath: "/api/v2/internal/admin/impersonate"
+	};
+	`
+	buckets, ips, routes := extractCloudAndHiddenIntelFromJS("https://app.acme.test/app.js", js)
+	if len(buckets) != 3 {
+		t.Fatalf("expected 3 cloud buckets (s3/gcs/firebase), got %+v", buckets)
+	}
+	if len(ips) != 1 || ips[0] != "10.42.19.8" {
+		t.Fatalf("expected RFC1918 IP 10.42.19.8, got %v", ips)
+	}
+	if len(routes) != 1 || routes[0] != "/api/v2/internal/admin/impersonate" {
+		t.Fatalf("expected hidden admin route, got %v", routes)
+	}
+
+	// s3Scan structural validation rules:
+	s3Ref := cloudBucketRef{Provider: "s3", Bucket: "acme-prod-backups", ProbeURL: "https://acme-prod-backups.s3.amazonaws.com/"}
+	// 1. Plain 404 (CDN) must NOT trigger takeover false positive
+	if f := classifyCloudBucketResponse(s3Ref, 404, "<html>404 Not Found</html>"); f != nil {
+		t.Fatalf("plain 404 must not trigger takeover: %+v", f)
+	}
+	// 2. Explicit NoSuchBucket on 404 -> TAKEOVER_CANDIDATE
+	if f := classifyCloudBucketResponse(s3Ref, 404, "<Error><Code>NoSuchBucket</Code></Error>"); f == nil || f.Finding != "TAKEOVER_CANDIDATE" {
+		t.Fatalf("expected TAKEOVER_CANDIDATE, got %+v", f)
+	}
+	// 3. HTTP 200 XHTML without <ListBucketResult> must NOT trigger PUBLIC_LIST
+	if f := classifyCloudBucketResponse(s3Ref, 200, "<?xml version='1.0'?><html>Hello</html>"); f != nil {
+		t.Fatalf("XHTML 200 must not trigger PUBLIC_LIST: %+v", f)
+	}
+	// 4. HTTP 200 with <ListBucketResult> -> PUBLIC_LIST
+	if f := classifyCloudBucketResponse(s3Ref, 200, "<ListBucketResult><Name>acme-prod-backups</Name></ListBucketResult>"); f == nil || f.Finding != "PUBLIC_LIST" {
+		t.Fatalf("expected PUBLIC_LIST, got %+v", f)
+	}
+	// 5. Wildcard self-CNAME guard
+	if hit := classifyDanglingCNAME("foo.s3.amazonaws.com", []string{"foo.s3.amazonaws.com"}, nil); hit != nil {
+		t.Fatalf("self-referencing CNAME must not flag takeover: %+v", hit)
+	}
+}
+
+func TestParseTHCResponseStripsANSIAndParsesPaginationAndRateLimit(t *testing.T) {
+	raw := "\x1b[32m;;Entries: 100/2450\x1b[0m\n" +
+		"\x1b[33m;;Rate Limit: You can make 42 requests\x1b[0m\n" +
+		"stg-api.example.test\n" +
+		"\x1b[36mlegacy-admin.example.test.\x1b[0m\n" +
+		";;Next Page: https://ip.thc.org/sb/example.test?l=100&p=2\n"
+	p := parseTHCResponse(raw)
+	if p.TotalEntries != 2450 || p.RateLimit != 42 {
+		t.Fatalf("unexpected header parse: %+v", p)
+	}
+	if p.NextPage != "https://ip.thc.org/sb/example.test?l=100&p=2" {
+		t.Fatalf("unexpected next page: %q", p.NextPage)
+	}
+	if len(p.Hosts) != 2 || p.Hosts[0] != "stg-api.example.test" || p.Hosts[1] != "legacy-admin.example.test" {
+		t.Fatalf("unexpected hosts: %+v", p.Hosts)
+	}
+}

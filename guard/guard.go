@@ -304,6 +304,7 @@ func egressExemptHost(host string) bool {
 		"bitbucket.org", "huggingface.co", "modelcontextprotocol.io", "anthropic.com",
 		"web.archive.org", "archive.org", "archive.ph", "r.jina.ai", "jina.ai", "commoncrawl.org", "crt.sh", "dns.google",
 		"urlscan.io", "otx.alienvault.com", "securitytrails.com", "shodan.io",
+		"ip.thc.org", "www.postman.com",
 		"censys.io", "virustotal.com", "haveibeenpwned.com", "hackerone.com",
 		"bugcrowd.com", "intigriti.com", "yeswehack.com",
 		// ---- recon & OSINT reference services ----

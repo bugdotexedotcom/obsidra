@@ -18,7 +18,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -43,20 +45,60 @@ var defaultVhostPrefixes = []string{
 
 var defaultSpecPaths = []string{
 	"/.well-known/openid-configuration",
+	"/.well-known/jwks.json",
 	"/swagger.json",
 	"/swagger/v1/swagger.json",
 	"/v2/api-docs",
 	"/v3/api-docs",
+	"/v3/api-docs/swagger-config",
 	"/openapi.json",
 	"/api/openapi.json",
 	"/graphql",
+	"/api/graphql",
+	"/graphiql",
 	"/actuator",
 	"/actuator/env",
+	"/actuator/mappings",
+	"/actuator/health",
+	"/actuator/heapdump",
+	"/debug/vars",
 	"/metrics",
 	"/api/docs",
+	"/.git/HEAD",
 	"/robots.txt",
 	"/sitemap.xml",
 }
+
+var (
+	jsS3VhostRe      = regexp.MustCompile(`(?i)\b([a-z0-9][a-z0-9\-]{1,61}[a-z0-9])\.s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com\b`)
+	jsS3PathRe       = regexp.MustCompile(`(?i)(?:^|[^a-z0-9.\-])s3(?:[.-][a-z0-9-]+)?\.amazonaws\.com/([a-z0-9][a-z0-9\-\.]{1,61}[a-z0-9])\b`)
+	ansiEscapeRe     = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-Z\\-_][0-?]*[ -/]*[@-~]|\x1b\([AB0-2]`)
+	thcRateLimitRe   = regexp.MustCompile(`You can make (\d+)`)
+	jsS3URIRe        = regexp.MustCompile(`(?i)\bs3://([a-z0-9][a-z0-9\-\.]{1,61}[a-z0-9])\b`)
+	jsGCSBucketRe    = regexp.MustCompile(`(?i)(?:storage\.googleapis\.com/|gs://)([a-z0-9][a-z0-9._\-]{1,61}[a-z0-9])\b`)
+	jsAzureBlobRe    = regexp.MustCompile(`(?i)\b([a-z0-9]{3,24})\.blob\.core\.windows\.net/([a-z0-9][a-z0-9\-]{1,61}[a-z0-9])`)
+	jsFirebaseRe     = regexp.MustCompile(`(?i)https://([a-z0-9][a-z0-9\-]{1,61}[a-z0-9])\.firebaseio\.com\b`)
+	jsRFC1918Re      = regexp.MustCompile(`\b(?:10\.(?:[0-9]{1,3}\.){2}[0-9]{1,3}|172\.(?:1[6-9]|2[0-9]|3[0-1])\.[0-9]{1,3}\.[0-9]{1,3}|192\.168\.[0-9]{1,3}\.[0-9]{1,3})\b`)
+	jsHiddenRouteRe  = regexp.MustCompile(`["'](/[a-zA-Z0-9_/-]*(?:admin|internal|private|debug|manage|config|actuator|swagger|openapi|graphql|api/v[0-9]|backoffice)[a-zA-Z0-9_/-]*)["']`)
+	bucketMissingSig = []string{
+		"NoSuchBucket",
+		"The specified bucket does not exist",
+		"ContainerNotFound",
+		"The specified container does not exist",
+		"BucketNotFound",
+	}
+	takeoverBodySigs = []string{
+		"NoSuchBucket",
+		"There isn't a GitHub Pages site here",
+		"Fastly error: unknown domain",
+		"No such app",
+		"The specified bucket does not exist",
+		"ContainerNotFound",
+		"404 Web Site not found",
+		"Sorry, this shop is currently unavailable",
+		"Repository not found",
+	}
+)
 
 var takeoverCNAMESuffixes = []string{
 	".s3.amazonaws.com", ".s3-website", ".cloudfront.net",
@@ -143,13 +185,18 @@ func classifyDanglingCNAME(host string, cnames, addrs []string) *danglingCNAMEHi
 	if len(cnames) == 0 {
 		return nil
 	}
+	normHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	for _, cn := range cnames {
 		low := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(cn), "."))
+		// Guard against wildcard self-reference trap (s3Scan rule).
+		if low == "" || low == normHost {
+			continue
+		}
 		for _, suf := range takeoverCNAMESuffixes {
 			if strings.HasSuffix(low, suf) || strings.Contains(low, suf) {
 				if len(addrs) == 0 {
 					return &danglingCNAMEHit{
-						Host:     host,
+						Host:     normHost,
 						CNAME:    low,
 						Provider: strings.TrimPrefix(suf, "."),
 						HasA:     false,
@@ -159,6 +206,251 @@ func classifyDanglingCNAME(host string, cnames, addrs []string) *danglingCNAMEHi
 		}
 	}
 	return nil
+}
+
+// --- Action 6: JS Source Maps + Cloud Bucket (s3Scan structural validation) + Internal IP/Route Mining ---
+
+type cloudBucketRef struct {
+	Provider string `json:"provider"` // s3 | gcs | azure | firebase
+	Bucket   string `json:"bucket"`
+	ProbeURL string `json:"probe_url"`
+	Source   string `json:"source"`
+}
+
+type cloudBucketFinding struct {
+	Provider string `json:"provider"`
+	Bucket   string `json:"bucket"`
+	ProbeURL string `json:"probe_url"`
+	Status   int    `json:"status"`
+	Finding  string `json:"finding"` // PUBLIC_LIST | TAKEOVER_CANDIDATE | FIREBASE_PUBLIC_READ | EXISTS_PRIVATE
+	Evidence string `json:"evidence"`
+	Source   string `json:"source"`
+}
+
+func extractCloudAndHiddenIntelFromJS(sourceURL, body string) (buckets []cloudBucketRef, internalIPs []string, hiddenRoutes []string) {
+	seenB := map[string]bool{}
+	addB := func(prov, name, probe string) {
+		name = strings.ToLower(strings.TrimSpace(name))
+		key := prov + "|" + name
+		if name == "" || seenB[key] {
+			return
+		}
+		seenB[key] = true
+		buckets = append(buckets, cloudBucketRef{Provider: prov, Bucket: name, ProbeURL: probe, Source: sourceURL})
+	}
+	for _, m := range jsS3VhostRe.FindAllStringSubmatch(body, 20) {
+		addB("s3", m[1], "https://"+m[1]+".s3.amazonaws.com/")
+	}
+	for _, m := range jsS3PathRe.FindAllStringSubmatch(body, 20) {
+		addB("s3", m[1], "https://"+m[1]+".s3.amazonaws.com/")
+	}
+	for _, m := range jsS3URIRe.FindAllStringSubmatch(body, 20) {
+		addB("s3", m[1], "https://"+m[1]+".s3.amazonaws.com/")
+	}
+	for _, m := range jsGCSBucketRe.FindAllStringSubmatch(body, 20) {
+		addB("gcs", m[1], "https://storage.googleapis.com/"+m[1]+"/")
+	}
+	for _, m := range jsAzureBlobRe.FindAllStringSubmatch(body, 20) {
+		addB("azure", m[1]+"/"+m[2], "https://"+m[1]+".blob.core.windows.net/"+m[2]+"?restype=container&comp=list")
+	}
+	for _, m := range jsFirebaseRe.FindAllStringSubmatch(body, 20) {
+		addB("firebase", m[1], "https://"+m[1]+".firebaseio.com/.json?shallow=true")
+	}
+
+	seenIP := map[string]bool{}
+	for _, ip := range jsRFC1918Re.FindAllString(body, 30) {
+		if !seenIP[ip] {
+			seenIP[ip] = true
+			internalIPs = append(internalIPs, ip)
+		}
+	}
+	seenR := map[string]bool{}
+	for _, m := range jsHiddenRouteRe.FindAllStringSubmatch(body, 40) {
+		r := m[1]
+		if len(r) >= 4 && len(r) <= 120 && !seenR[r] {
+			seenR[r] = true
+			hiddenRoutes = append(hiddenRoutes, r)
+		}
+	}
+	return buckets, internalIPs, hiddenRoutes
+}
+
+// classifyCloudBucketResponse applies s3Scan's strict structural confirmation rules
+// (zero false positives: requires <ListBucketResult / <EnumerationResults for LIST,
+// explicit missing-bucket provider error on 404/400 for TAKEOVER, and real JSON for Firebase).
+func classifyCloudBucketResponse(ref cloudBucketRef, status int, body string) *cloudBucketFinding {
+	if ref.Provider == "firebase" {
+		trimmed := strings.TrimSpace(body)
+		if status == 200 && len(trimmed) > 2 && (strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) &&
+			!strings.Contains(strings.ToLower(trimmed), "permission denied") && trimmed != "null" {
+			return &cloudBucketFinding{
+				Provider: ref.Provider, Bucket: ref.Bucket, ProbeURL: ref.ProbeURL, Status: status,
+				Finding: "FIREBASE_PUBLIC_READ", Evidence: "HTTP 200 non-empty JSON on /.json?shallow=true", Source: ref.Source,
+			}
+		}
+		return nil
+	}
+	if status == 200 && (strings.Contains(body, "<ListBucketResult") || strings.Contains(body, "<EnumerationResults")) {
+		marker := "<ListBucketResult>"
+		if strings.Contains(body, "<EnumerationResults") {
+			marker = "<EnumerationResults>"
+		}
+		return &cloudBucketFinding{
+			Provider: ref.Provider, Bucket: ref.Bucket, ProbeURL: ref.ProbeURL, Status: status,
+			Finding: "PUBLIC_LIST", Evidence: "HTTP 200 containing structural XML marker " + marker, Source: ref.Source,
+		}
+	}
+	if status == 404 || status == 400 {
+		for _, sig := range bucketMissingSig {
+			if strings.Contains(body, sig) {
+				return &cloudBucketFinding{
+					Provider: ref.Provider, Bucket: ref.Bucket, ProbeURL: ref.ProbeURL, Status: status,
+					Finding: "TAKEOVER_CANDIDATE", Evidence: fmt.Sprintf("HTTP %d with explicit provider error %q", status, sig), Source: ref.Source,
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (s *Server) reconActionCloudAndMaps(ctx context.Context, taskID int64, jsURLs []string) (map[string]any, error) {
+	client := s.buildWorkbenchHTTPClient(taskID, nil, false, 10*time.Second)
+
+	// Load up to 40 persisted task js_files (disk bodies + URLs) plus any caller-provided jsURLs.
+	type jsEntry struct {
+		URL  string
+		Path string
+	}
+	var entries []jsEntry
+	seenURL := map[string]bool{}
+	for _, u := range jsURLs {
+		u = strings.TrimSpace(u)
+		if u != "" && !seenURL[u] {
+			seenURL[u] = true
+			entries = append(entries, jsEntry{URL: u})
+		}
+	}
+	if taskID > 0 && s != nil && s.m != nil && s.m.pg != nil {
+		rows, err := s.m.pg.QueryContext(ctx, `
+SELECT url, COALESCE(path,'') FROM js_files
+WHERE task_id = $1 AND url <> ''
+ORDER BY bytes DESC LIMIT 40`, taskID)
+		if err == nil {
+			for rows.Next() {
+				var u, p string
+				if rows.Scan(&u, &p) == nil && u != "" && !seenURL[u] {
+					seenURL[u] = true
+					entries = append(entries, jsEntry{URL: u, Path: p})
+				}
+			}
+			rows.Close()
+		}
+	}
+
+	var exposedMaps []map[string]any
+	var allBuckets []cloudBucketRef
+	seenB := map[string]bool{}
+	seenIP := map[string]bool{}
+	var internalIPs []string
+	seenR := map[string]bool{}
+	var hiddenRoutes []string
+
+	for i, e := range entries {
+		if ctx.Err() != nil {
+			break
+		}
+		// 1. Check .js.map sourcemap exposure (KingOfBugBountyTips exact sourcesContent check) on first 20 bundles.
+		if i < 20 && strings.HasSuffix(strings.ToLower(strings.Split(e.URL, "?")[0]), ".js") {
+			mapURL := strings.Split(e.URL, "?")[0] + ".map"
+			if netguard.Policy(mapURL) == nil {
+				if u, uerr := url.Parse(mapURL); uerr == nil && u.Hostname() != "" {
+					allowed := true
+					if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
+						if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, u.Hostname()); aerr == nil && !ok {
+							allowed = false
+						}
+					}
+					if allowed {
+						if req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, mapURL, nil); rerr == nil {
+							if resp, derr := client.Do(req); derr == nil {
+								raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+								_ = resp.Body.Close()
+								if resp.StatusCode == 200 && strings.Contains(string(raw), `"sourcesContent"`) {
+									exposedMaps = append(exposedMaps, map[string]any{
+										"url": mapURL, "status": 200, "evidence": "HTTP 200 containing sourcesContent",
+									})
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+
+		// 2. Mine local JS body for S3/GCS/Azure/Firebase buckets, RFC1918 IPs, and hidden admin/API routes.
+		if e.Path != "" {
+			if raw, rerr := os.ReadFile(e.Path); rerr == nil && len(raw) > 0 {
+				if len(raw) > 2<<20 {
+					raw = raw[:2<<20]
+				}
+				bks, ips, routes := extractCloudAndHiddenIntelFromJS(e.URL, string(raw))
+				for _, bk := range bks {
+					k := bk.Provider + "|" + bk.Bucket
+					if !seenB[k] {
+						seenB[k] = true
+						allBuckets = append(allBuckets, bk)
+					}
+				}
+				for _, ip := range ips {
+					if !seenIP[ip] && len(internalIPs) < 30 {
+						seenIP[ip] = true
+						internalIPs = append(internalIPs, ip)
+					}
+				}
+				for _, r := range routes {
+					if !seenR[r] && len(hiddenRoutes) < 50 {
+						seenR[r] = true
+						hiddenRoutes = append(hiddenRoutes, r)
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Read-only structural verification (LIST / TAKEOVER / FIREBASE_PUBLIC_READ) on discovered buckets (max 15).
+	directClient := &http.Client{Timeout: 8 * time.Second}
+	var bucketFindings []cloudBucketFinding
+	for i, bk := range allBuckets {
+		if i >= 15 || ctx.Err() != nil {
+			break
+		}
+		if netguard.Policy(bk.ProbeURL) != nil {
+			continue
+		}
+		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, bk.ProbeURL, nil)
+		if rerr != nil {
+			continue
+		}
+		resp, derr := directClient.Do(req)
+		if derr != nil {
+			continue
+		}
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<10))
+		_ = resp.Body.Close()
+		if f := classifyCloudBucketResponse(bk, resp.StatusCode, string(body)); f != nil {
+			bucketFindings = append(bucketFindings, *f)
+		}
+	}
+
+	return map[string]any{
+		"action":           "cloud_and_maps",
+		"js_files_scanned": len(entries),
+		"exposed_maps":     exposedMaps,
+		"buckets_found":    allBuckets,
+		"bucket_findings":  bucketFindings,
+		"internal_ips":     internalIPs,
+		"hidden_js_routes": hiddenRoutes,
+	}, nil
 }
 
 func randomCanaryLabel() string {
@@ -479,7 +771,166 @@ func (s *Server) reconActionPortsAndTLS(ctx context.Context, taskID int64, hosts
 	}, nil
 }
 
-// --- Action 3: MMH3 Favicon + 7-Provider Intel + Postman Public Network -----
+// --- THC Subdomain & Reverse-IP Lookup API (ip.thc.org, inspired by dawgyg/thc_recon) ---
+
+type thcParsedPage struct {
+	TotalEntries int
+	RateLimit    int
+	NextPage     string
+	Hosts        []string
+}
+
+func parseTHCResponse(raw string) thcParsedPage {
+	out := thcParsedPage{RateLimit: -1}
+	for _, rawLine := range strings.Split(raw, "\n") {
+		line := strings.TrimSpace(ansiEscapeRe.ReplaceAllString(rawLine, ""))
+		if line == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, ";;Entries:"):
+			if parts := strings.Split(line, "/"); len(parts) >= 2 {
+				fields := strings.Fields(parts[1])
+				if len(fields) > 0 {
+					if n, err := strconv.Atoi(fields[0]); err == nil {
+						out.TotalEntries = n
+					}
+				}
+			}
+		case strings.HasPrefix(line, ";;Rate Limit:"):
+			if m := thcRateLimitRe.FindStringSubmatch(line); len(m) == 2 {
+				if n, err := strconv.Atoi(m[1]); err == nil {
+					out.RateLimit = n
+				}
+			}
+		case strings.HasPrefix(line, ";;Next Page:"):
+			if idx := strings.Index(line, ":"); idx >= 0 {
+				cand := strings.TrimSpace(line[idx+1:])
+				if strings.HasPrefix(cand, "https://ip.thc.org/") {
+					out.NextPage = cand
+				}
+			}
+		case !strings.HasPrefix(line, ";;"):
+			h := strings.ToLower(strings.TrimSuffix(line, "."))
+			if h != "" && !strings.ContainsAny(h, " \t") {
+				out.Hosts = append(out.Hosts, h)
+			}
+		}
+	}
+	return out
+}
+
+func queryTHCEndpoint(ctx context.Context, client *http.Client, baseURL string, maxPages int) (hosts []string, totalEntries int) {
+	if maxPages <= 0 || maxPages > 5 {
+		maxPages = 3
+	}
+	seen := map[string]bool{}
+	nextURL := baseURL + "?l=100"
+	for page := 0; page < maxPages && nextURL != "" && ctx.Err() == nil; page++ {
+		cctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		req, err := http.NewRequestWithContext(cctx, http.MethodGet, nextURL, nil)
+		if err != nil {
+			cancel()
+			break
+		}
+		req.Header.Set("User-Agent", "Obsidra-ReconHunter/1.0")
+		resp, err := client.Do(req)
+		if err != nil {
+			cancel()
+			break
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+		_ = resp.Body.Close()
+		cancel()
+		if resp.StatusCode == 404 || resp.StatusCode >= 400 {
+			break
+		}
+		parsed := parseTHCResponse(string(raw))
+		if parsed.TotalEntries > totalEntries {
+			totalEntries = parsed.TotalEntries
+		}
+		for _, h := range parsed.Hosts {
+			if !seen[h] {
+				seen[h] = true
+				hosts = append(hosts, h)
+			}
+		}
+		nextURL = parsed.NextPage
+		if nextURL != "" {
+			delay := 600 * time.Millisecond
+			if parsed.RateLimit >= 0 && parsed.RateLimit < 15 {
+				delay = 1500 * time.Millisecond
+			}
+			select {
+			case <-ctx.Done():
+				return hosts, totalEntries
+			case <-time.After(delay):
+			}
+		}
+	}
+	sort.Strings(hosts)
+	return hosts, totalEntries
+}
+
+func (s *Server) reconActionTHCLookup(ctx context.Context, taskID int64, target string, cnamesOnly bool, maxPages int) (map[string]any, error) {
+	target = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(target), "*."))
+	if target == "" {
+		return nil, errors.New("root_domain (domain or IP address) is required for action=thc_lookup")
+	}
+	client := &http.Client{Timeout: 18 * time.Second}
+	isIP := net.ParseIP(target) != nil
+
+	var sbHosts, cnHosts []string
+	var sbTotal, cnTotal int
+	if !cnamesOnly {
+		sbHosts, sbTotal = queryTHCEndpoint(ctx, client, "https://ip.thc.org/sb/"+url.PathEscape(target), maxPages)
+	}
+	if !isIP {
+		cnHosts, cnTotal = queryTHCEndpoint(ctx, client, "https://ip.thc.org/cn/"+url.PathEscape(target), maxPages)
+	}
+
+	// Split results cleanly into authorized in-scope vs passive out-of-scope so workers never drift.
+	var inScope, passiveOther []string
+	seen := map[string]bool{}
+	classify := func(list []string) {
+		for _, h := range list {
+			if seen[h] {
+				continue
+			}
+			seen[h] = true
+			if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
+				if ok, err := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); err == nil && !ok {
+					passiveOther = append(passiveOther, h)
+					continue
+				}
+			}
+			inScope = append(inScope, h)
+		}
+	}
+	classify(sbHosts)
+	classify(cnHosts)
+	sort.Strings(inScope)
+	sort.Strings(passiveOther)
+	if len(inScope) > 300 {
+		inScope = inScope[:300]
+	}
+	if len(passiveOther) > 100 {
+		passiveOther = passiveOther[:100]
+	}
+
+	return map[string]any{
+		"action":                     "thc_lookup",
+		"target":                     target,
+		"mode":                       map[bool]string{true: "reverse_ip", false: "domain_and_cnames"}[isIP],
+		"thc_sb_total_available":     sbTotal,
+		"thc_cn_total_available":     cnTotal,
+		"in_scope_hosts":             inScope,
+		"cname_hosts":                cnHosts,
+		"passive_out_of_scope_hosts": passiveOther,
+	}, nil
+}
+
+// --- Action 3: MMH3 Favicon + 7-Provider Intel + THC API + Postman Public Network ---
 
 func queryPostmanPublicNetwork(ctx context.Context, client *http.Client, query string) []map[string]any {
 	query = strings.TrimSpace(query)
@@ -606,7 +1057,21 @@ func (s *Server) reconActionIntelPivot(ctx context.Context, taskID int64, domain
 		runProvider("virustotal", domain)
 	}
 
-	// 3. Postman Public Network search for leaked org/domain collections & staging APIs.
+	// 3. THC Subdomain & CNAME API (ip.thc.org — zero-key high-yield non-CT source, dawgyg/thc_recon).
+	var thcSB, thcCN []string
+	if domain != "" {
+		thcClient := &http.Client{Timeout: 12 * time.Second}
+		thcSB, _ = queryTHCEndpoint(ctx, thcClient, "https://ip.thc.org/sb/"+url.PathEscape(domain), 2)
+		thcCN, _ = queryTHCEndpoint(ctx, thcClient, "https://ip.thc.org/cn/"+url.PathEscape(domain), 2)
+		if len(thcSB) > 150 {
+			thcSB = thcSB[:150]
+		}
+		if len(thcCN) > 100 {
+			thcCN = thcCN[:100]
+		}
+	}
+
+	// 4. Postman Public Network search for leaked org/domain collections & staging APIs.
 	pmQuery := strings.TrimSpace(orgQuery)
 	if pmQuery == "" {
 		pmQuery = domain
@@ -618,6 +1083,8 @@ func (s *Server) reconActionIntelPivot(ctx context.Context, taskID int64, domain
 		"domain":           domain,
 		"provider_hits":    providerHits,
 		"provider_notes":   providerNotes,
+		"thc_subdomains":   thcSB,
+		"thc_cnames":       thcCN,
 		"postman_public":   postmanHits,
 		"scope_compliance": "Passive intelligence only: verify every discovered host/IP against task scope before active probing.",
 	}
@@ -769,7 +1236,12 @@ func (s *Server) reconActionSpecsAndHistory(ctx context.Context, taskID int64, b
 			break
 		}
 		full := baseURL + p
-		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, full, nil)
+		method := http.MethodGet
+		if strings.HasSuffix(p, "heapdump") {
+			// Corben Leo rule: verify /actuator/heapdump via HEAD so we never pull a 500MB dump.
+			method = http.MethodHead
+		}
+		req, rerr := http.NewRequestWithContext(ctx, method, full, nil)
 		if rerr != nil {
 			continue
 		}
@@ -782,9 +1254,15 @@ func (s *Server) reconActionSpecsAndHistory(ctx context.Context, taskID int64, b
 		if resp.StatusCode == 404 || resp.StatusCode == 410 || resp.StatusCode == 429 || resp.StatusCode >= 500 {
 			continue
 		}
+		if p == "/.git/HEAD" && !strings.HasPrefix(strings.TrimSpace(string(body)), "ref: refs/") {
+			continue
+		}
+		if p == "/actuator/heapdump" && resp.StatusCode != 200 {
+			continue
+		}
 		sum := sha256.Sum256(body)
 		fp := vhostProbeFingerprint{Status: resp.StatusCode, Length: len(body), SHA256: hex.EncodeToString(sum[:8])}
-		if !vhostDiffersFromBaseline(fp, soft404) {
+		if method == http.MethodGet && !vhostDiffersFromBaseline(fp, soft404) {
 			continue
 		}
 		snippet := string(body)
@@ -814,14 +1292,19 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 		"Deterministic hidden-gem recon engine for wide-scope/wildcard programs (goes beyond crt.sh/subfinder). Actions:\n"+
 			"- permute: pattern-learned alterx + wildcard-filtered dnsx resolution + dangling CNAME takeover detection (finds non-CT staging/dev/internal/v2 hosts)\n"+
 			"- ports_and_tls: naabu non-standard web/API ports (8080,8443,9443,3000,9090,...) + httpx + live TLS SAN extraction\n"+
-			"- intel_pivot: Shodan/FOFA exact MMH3 favicon hash + 7-provider service_intel pivot (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas) + Postman Public Network search\n"+
+			"- intel_pivot: Shodan/FOFA exact MMH3 favicon hash + 7-provider service_intel pivot (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas) + THC API (ip.thc.org) + Postman Public Network\n"+
+			"- thc_lookup: zero-key ip.thc.org /sb/ + /cn/ paginated lookup for root domains or bare IPs (reverse-IP co-hosted domains + CNAME records for takeover hunting)\n"+
 			"- vhost_and_cname: baseline-calibrated Host: virtual-host discovery on shared ALB/Nginx IPs\n"+
-			"- specs_and_history: soft-404-calibrated probe for OpenAPI/Swagger, GraphQL, Actuator, OIDC discovery, metrics, robots/sitemap",
+			"- specs_and_history: soft-404-calibrated probe for OpenAPI/Swagger, GraphQL, Spring Actuator (/actuator/env,/heapdump), OIDC/JWKS, /.git/HEAD, metrics\n"+
+			"- cloud_and_maps: mines task JS bundles for exposed .js.map sourcemaps (sourcesContent), S3/GCS/Azure/Firebase buckets (with structural LIST & NoSuchBucket takeover checks), RFC1918 internal IPs, and hidden admin/API routes",
 		objSchema(map[string]any{
-			"action":         map[string]any{"type": "string", "enum": []string{"permute", "ports_and_tls", "intel_pivot", "vhost_and_cname", "specs_and_history"}},
-			"root_domain":    strParam("Target root domain (for permute, intel_pivot, vhost_and_cname)"),
+			"action":         map[string]any{"type": "string", "enum": []string{"permute", "ports_and_tls", "intel_pivot", "thc_lookup", "vhost_and_cname", "specs_and_history", "cloud_and_maps"}},
+			"root_domain":    strParam("Target root domain or bare IP (for permute, intel_pivot, thc_lookup, vhost_and_cname)"),
+			"cnames_only":    map[string]any{"type": "boolean", "description": "For thc_lookup: fetch only CNAME records (/cn/)"},
+			"max_pages":      map[string]any{"type": "integer", "description": "For thc_lookup: pages of 100 entries to fetch (default 3, max 5)"},
 			"seeds":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional known subdomains to learn naming grammar from (for permute)"},
 			"hosts":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Authorized hosts/IPs to scan non-standard ports and TLS SANs (for ports_and_tls)"},
+			"js_urls":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional extra .js URLs to probe for .js.map sourcemaps (for cloud_and_maps)"},
 			"ports":          strParam("Optional comma-separated ports for ports_and_tls (default: 8080,8443,8000,8008,8888,9000,9090,9443,3000,4000,5000,7001,7443,10443)"),
 			"target_url":     strParam("Full http(s) URL (for intel_pivot favicon fetch, vhost_and_cname IP/ALB endpoint, or specs_and_history base_url)"),
 			"org_query":      strParam("Optional organization/brand search term for Postman Public Network (for intel_pivot)"),
@@ -834,11 +1317,14 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 				RootDomain    string   `json:"root_domain"`
 				Seeds         []string `json:"seeds"`
 				Hosts         []string `json:"hosts"`
+				JSURLs        []string `json:"js_urls"`
 				Ports         string   `json:"ports"`
 				TargetURL     string   `json:"target_url"`
 				OrgQuery      string   `json:"org_query"`
 				Prefixes      []string `json:"prefixes"`
 				MaxCandidates int      `json:"max_candidates"`
+				CNAMEsOnly    bool     `json:"cnames_only"`
+				MaxPages      int      `json:"max_pages"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf(fmt.Sprintf("invalid input: %v", err)), nil
@@ -855,12 +1341,16 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 				res, err = s.reconActionPortsAndTLS(ctx, taskID, a.Hosts, a.Ports)
 			case "intel_pivot":
 				res, err = s.reconActionIntelPivot(ctx, taskID, a.RootDomain, a.TargetURL, a.OrgQuery)
+			case "thc_lookup":
+				res, err = s.reconActionTHCLookup(ctx, taskID, a.RootDomain, a.CNAMEsOnly, a.MaxPages)
 			case "vhost_and_cname":
 				res, err = s.reconActionVhostAndCNAME(ctx, taskID, a.TargetURL, a.RootDomain, a.Prefixes)
 			case "specs_and_history":
 				res, err = s.reconActionSpecsAndHistory(ctx, taskID, a.TargetURL)
+			case "cloud_and_maps":
+				res, err = s.reconActionCloudAndMaps(ctx, taskID, a.JSURLs)
 			default:
-				return actool.Errorf("action must be one of permute, ports_and_tls, intel_pivot, vhost_and_cname, specs_and_history"), nil
+				return actool.Errorf("action must be one of permute, ports_and_tls, intel_pivot, vhost_and_cname, specs_and_history, cloud_and_maps"), nil
 			}
 			if err != nil {
 				return actool.Errorf(err.Error()), nil

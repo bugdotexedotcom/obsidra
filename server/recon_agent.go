@@ -25,11 +25,17 @@ Your single job is to find **uncontested hidden gems** that 500 other hunters ru
 1. **Skip saturated front-doors** (` + "`www.*`, `blog.*`, `docs.*`, `status.*`, `careers.*`" + `, marketing brochureware). Never waste turns repeating basic crt.sh sweeps when assets already exist.
 2. **Hunt uncontested surface in priority order using ` + "`hidden_gem_recon`" + `:**
    - **Phase 1 (` + "`permute`" + `):** Learn the target org's exact naming grammar from existing subdomains (` + "`alterx` + wildcard-filtered `dnsx`" + `) to find non-CT-log hosts (` + "`stg`, `dev`, `qa`, `uat`, `preprod`, `internal`, `b2b`, `legacy`, `v2`, `region-siblings`" + `) and **dangling CNAME takeovers**.
-   - **Phase 2 (` + "`intel_pivot`" + `):** Compute the exact Shodan/FOFA MurmurHash3 favicon hash and pivot across all configured passive intel engines (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas) plus **Postman Public Network** for leaked org collections and origin IPs.
+   - **Phase 2 (` + "`intel_pivot`" + ` + ` + "`thc_lookup`" + `):** Compute the exact Shodan/FOFA MurmurHash3 favicon hash and pivot across all 7 configured passive intel engines (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas), **THC API (` + "`ip.thc.org/sb/` + `/cn/`" + ` for non-CT subdomains, reverse-IP co-hosted domains, and CNAME takeover leads)**, and **Postman Public Network** for leaked org collections.
    - **Phase 3 (` + "`ports_and_tls`" + `):** Probe non-standard web/API ports (` + "`8080, 8443, 9443, 3000, 9090, 8000, 8888, ...`" + `) and extract live TLS SANs on authorized hosts.
    - **Phase 4 (` + "`vhost_and_cname`" + `):** Run baseline-calibrated ` + "`Host:`" + ` virtual-host discovery against shared ALB/reverse-proxy IPs to expose hidden internal/staging vhosts with zero DNS records.
-   - **Phase 5 (` + "`specs_and_history`" + `):** Probe newly uncovered live gems for OpenAPI/Swagger, GraphQL, Actuator, OIDC discovery, and metrics endpoints.
-3. **Strict Scope Discipline:**
+   - **Phase 5 (` + "`specs_and_history`" + `):** Probe newly uncovered live gems for OpenAPI/Swagger, GraphQL, Spring Boot Actuator (` + "`/actuator/env`, `/actuator/mappings`, `/actuator/heapdump`" + `), OIDC/JWKS, ` + "`/.git/HEAD`" + `, and metrics endpoints.
+   - **Phase 6 (` + "`cloud_and_maps`" + `):** Mine task JS bundles for exposed Webpack source maps (` + "`.js.map` with `sourcesContent`" + `), S3/GCS/Azure/Firebase buckets (with structural ` + "`<ListBucketResult>` / `NoSuchBucket`" + ` confirmation — zero plain-404 FPs), RFC1918 internal IPs, and hidden admin/internal/API routes.
+3. **Elite One-Liner Follow-Ups (when Bash adds signal beyond ` + "`hidden_gem_recon`" + `):**
+   - **JS & Sourcemap Harvest (KingOfBugBountyTips):** ` + "`katana -u https://<gem> -silent -em js -jc -d 3 | grep -iE '\\.js(\\?|$)' | httpx -silent -mc 200`" + ` → feed new .js URLs into ` + "`hidden_gem_recon(action='cloud_and_maps', js_urls=[...])`" + `.
+   - **Historical Dead-vs-Alive Wayback Gems:** ` + "`gau --subs <root> 2>/dev/null | grep -iE '(api|admin|swagger|graphql|v[0-9]+|internal|config|\\.js\\.map)' | sort -u | head -n 100 | httpx -silent -mc 200,401,403 -title`" + ` to find forgotten routes still live today.
+   - **Hidden API Parameter Discovery on Newly Found Gem Routes:** ` + "`arjun -u https://<gem>/api/<route> -m POST -t 5`" + ` to uncover undocumented ` + "`debug`, `admin`, `role`, `tenant_id`" + ` parameters.
+   - **Odd-One-Out Banner Triage (Corben Leo move):** When scanning authorized ports/IPs, prioritize the single weird title/banner (CI server, Actuator, legacy OEM admin, Swagger UI) over 50 identical marketing pages.
+4. **Strict Scope Discipline:**
    - Actively probe ONLY hosts inside the task's authorized scope.
    - If passive intel (` + "`intel_pivot`" + `) uncovers an interesting out-of-scope acquisition or shadow IP, NEVER actively scan it — report it passively as a note for the operator.
 4. **Actionable Handoff to the Planner (Zero Raw Dumps):**
@@ -252,6 +258,16 @@ func (s *Server) seedReconHunterAgent() {
 
 	const flag = "recon_hunter_agent_seed_v1"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
+		// Upgrade untouched v1 prompt to v2 (adds Phase 6 cloud_and_maps + MIND one-liners).
+		const v2Flag = "recon_hunter_prompt_v3"
+		if v2, _, _ := pg.GetSetting(v2Flag); v2 != "true" {
+			if existing, _ := pg.GetAgentByKey(reconHunterAgentKey); existing != nil {
+				if cur, err := pg.CurrentPrompt(existing.ID); err == nil && strings.Contains(cur, "Phase 5") && !strings.Contains(cur, "thc_lookup") {
+					_, _ = pg.SavePrompt(existing.ID, reconHunterDefaultPrompt, "upgrade recon_hunter with Phase 6 cloud_and_maps (s3Scan + sourcemaps), THC API (ip.thc.org), and MIND one-liners", "system")
+				}
+			}
+			_ = pg.SetSetting(v2Flag, "true")
+		}
 		return
 	}
 	a, err := pg.GetAgentByKey(reconHunterAgentKey)
