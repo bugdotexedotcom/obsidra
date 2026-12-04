@@ -143,9 +143,15 @@ func (w *singlePageTool) Call(ctx context.Context, input json.RawMessage, tc *ac
 
 	// 2. Single-page ceiling with byte-exact spill-to-disk pointer.
 	if len(raw) <= w.maxBytes {
+		if untrustedTargetTools[w.inner.Name()] {
+			return actool.Text(WrapUntrustedTargetData(w.inner.Name(), raw)), nil
+		}
 		return res, nil
 	}
 	spilled := SpillOversizedOutput(raw, w.spillDir, w.inner.Name(), shortHash, w.maxBytes)
+	if untrustedTargetTools[w.inner.Name()] {
+		spilled = WrapUntrustedTargetData(w.inner.Name(), spilled)
+	}
 	return actool.Text(spilled), nil
 }
 

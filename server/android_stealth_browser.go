@@ -506,6 +506,9 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 	if err := finalizeAndroidStealthResult(&parsed, targetURL); err != nil {
 		return &parsed, err
 	}
+	if strings.TrimSpace(parsed.TextExcerpt) != "" {
+		parsed.TextExcerpt = agent.WrapUntrustedTargetData("android_stealth_browse:"+parsed.FinalURL, parsed.TextExcerpt)
+	}
 	return &parsed, nil
 }
 

@@ -110,6 +110,9 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolRenderEvidenceScreenshot(),
 		s.toolAndroidStealthBrowse(),
 		s.toolObsidraMail(),
+		s.toolHTTPRequest(),
+		s.toolHTTPSession(),
+		s.toolDiffResponses(),
 		s.toolSetFindingTriage(),
 		s.toolUpdateFindingEscalation(),
 		s.toolConfirmFindingEscalation(),
@@ -599,6 +602,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedDefaultH1Gateways()
 	s.seedAndroidStealthBrowserTool()
 	s.seedObsidraMailTool()
+	s.seedHTTPWorkbenchTools()
 	// task-op + platform tools default-bind to the built-in Auto agent (it exists to
 	// operate the platform). SeedTool applies on first insert; rows already seeded in old DBs are bound by seedAutoDefaultBindings.
 	autoAgents, _ := json.Marshal([]string{"auto"})
