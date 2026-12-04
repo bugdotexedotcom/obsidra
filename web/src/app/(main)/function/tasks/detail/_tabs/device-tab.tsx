@@ -36,6 +36,7 @@ import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
+import { VSPhoneRootControls } from "@/components/vsphone-root-controls";
 import { api } from "@/lib/api";
 import type { TrafficDetail, TrafficExchange } from "@/lib/types";
 import { copyText } from "@/lib/utils";
@@ -798,6 +799,7 @@ export function DeviceTab({
 
   // Installed Apps & APK Drag-and-Drop state
   const [installedApps, setInstalledApps] = React.useState<string[]>([]);
+  const [vsphoneOpenAPIConfigured, setVsphoneOpenAPIConfigured] = React.useState(false);
   const [appFilter, setAppFilter] = React.useState("");
   const [loadingApps, setLoadingApps] = React.useState(false);
   const [apkDragging, setApkDragging] = React.useState(false);
@@ -843,6 +845,7 @@ export function DeviceTab({
         const adb = res.local_adb?.devices ?? [];
         setDevices(list);
         setRawAdbDevices(adb);
+        setVsphoneOpenAPIConfigured(Boolean(res.vsphone_openapi_configured));
         setSelectedId((prev) => {
           if (prev && (list.some((d) => d.id === prev) || adb.includes(prev))) return prev;
           const own = list.find((d) => d.leased_by === taskId);
@@ -2244,6 +2247,16 @@ export function DeviceTab({
                 ) : (
                   <p className="font-mono text-xs text-muted-foreground">No cloud device selected.</p>
                 )}
+
+                {selectedCloud ? (
+                  <VSPhoneRootControls
+                    padCode={selectedCloud.pad_code || selectedCloud.id}
+                    adbPackages={installedApps}
+                    openAPIConfigured={vsphoneOpenAPIConfigured}
+                    onConfiguredChange={setVsphoneOpenAPIConfigured}
+                    onLogAction={(text) => pushAction("operator", text)}
+                  />
+                ) : null}
 
                 <div className="flex-1 rounded-md border border-border bg-background/40 p-3">
                   <div className="mb-2 text-xs font-medium text-muted-foreground">Action Log</div>

@@ -1745,6 +1745,7 @@ export const api = {
         device_preference: string;
         vsphone_token_set?: boolean;
         vsphone_user_id?: string;
+        vsphone_openapi_configured?: boolean;
         local_adb?: { socket?: string; reachable?: boolean; devices?: string[] };
         host_device_agent?: {
           url?: string;
@@ -1779,6 +1780,37 @@ export const api = {
       }>("/mobile/devices"),
     syncFleet: () =>
       post<{ ok: boolean; synced_count: number; total_cloud_devices: number }>("/mobile/cloud/vsphone/sync"),
+    saveSettings: (body: {
+      device_preference?: "auto" | "cloud" | "local";
+      device_agent_url?: string;
+      device_agent_token?: string;
+      vsphone_token?: string;
+      vsphone_user_id?: string;
+      vsphone_access_key?: string;
+      vsphone_secret_key?: string;
+    }) => put<{ vsphone_openapi_configured?: boolean; vsphone_token_set?: boolean }>("/mobile/settings", body),
+    vsphoneInstalledApps: (padCode: string) =>
+      post<{ ok: boolean; pad_code: string; apps: Array<{ app_name: string; package_name: string }> }>(
+        "/mobile/cloud/vsphone/installed-apps",
+        { pad_code: padCode },
+      ),
+    vsphoneSwitchRoot: (body: {
+      pad_code: string;
+      root_status: 0 | 1;
+      global_root: boolean;
+      packages?: string[];
+    }) =>
+      post<{ ok: boolean; pad_codes: string[]; root_status: number; global_root: boolean; packages?: string[] }>(
+        "/mobile/cloud/vsphone/switch-root",
+        body,
+      ),
+    vsphoneHideApps: (padCode: string, packages: string[]) =>
+      post<{ ok: boolean; hidden_count: number }>("/mobile/cloud/vsphone/hide-apps", {
+        pad_code: padCode,
+        packages,
+      }),
+    vsphoneRestart: (padCode: string) =>
+      post<{ ok: boolean; pad_codes: string[] }>("/mobile/cloud/vsphone/restart", { pad_code: padCode }),
     rtcToken: (padCode: string) =>
       post<{ ok: boolean; pad_code: string; token: string; user_id: string; base_url: string }>(
         "/mobile/cloud/rtc-token",

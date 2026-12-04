@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -354,5 +355,76 @@ func TestMobileCloudBootstrapReportsAccurateOK(t *testing.T) {
 	}
 	if okVal, _ := out2["ok"].(bool); !okVal {
 		t.Fatalf("successful CA-only bootstrap returned ok=false: %s", rec2.Body.String())
+	}
+}
+
+func TestMobileVSPhoneOpenAPISwitchRootAndHideApps(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg, dir: t.TempDir()}}
+
+	var gotPath, gotAK, gotSign, gotTS, gotBody string
+	fakeVS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotAK = r.Header.Get("X-Access-Key")
+		gotTS = r.Header.Get("X-Timestamp")
+		gotSign = r.Header.Get("X-Sign")
+		b, _ := io.ReadAll(r.Body)
+		gotBody = string(b)
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 200, "msg": "success", "data": map[string]any{"taskId": 999}})
+	}))
+	defer fakeVS.Close()
+
+	prevHost := vsphoneOpenAPIHost
+	vsphoneOpenAPIHost = fakeVS.URL
+	t.Cleanup(func() { vsphoneOpenAPIHost = prevHost })
+
+	mux := http.NewServeMux()
+	s.registerMobileCloudRoutes(mux)
+
+	// 1. Save write-only OpenAPI keys and verify neither secret leaks in GET/PUT response.
+	putReq := httptest.NewRequest(http.MethodPut, "/api/mobile/settings", strings.NewReader(`{"vsphone_access_key":"ak_test_123","vsphone_secret_key":"sk_super_secret"}`))
+	putRec := httptest.NewRecorder()
+	mux.ServeHTTP(putRec, putReq)
+	t.Cleanup(func() {
+		_, _ = f.pg.Exec(`DELETE FROM settings WHERE key IN ($1,$2)`, settingMobileVSPhoneAccessKey, settingMobileVSPhoneSecretKey)
+	})
+	if putRec.Code != http.StatusOK {
+		t.Fatalf("PUT settings status=%d body=%s", putRec.Code, putRec.Body.String())
+	}
+	if strings.Contains(putRec.Body.String(), "sk_super_secret") || strings.Contains(putRec.Body.String(), "ak_test_123") {
+		t.Fatalf("settings leaked OpenAPI keys: %s", putRec.Body.String())
+	}
+	if !strings.Contains(putRec.Body.String(), `"vsphone_openapi_configured":true`) {
+		t.Fatalf("expected vsphone_openapi_configured=true, got %s", putRec.Body.String())
+	}
+
+	// 2. Per-app Close ROOT (root_status=0, global_root=false, 2 packages)
+	rootReq := httptest.NewRequest(http.MethodPost, "/api/mobile/cloud/vsphone/switch-root", strings.NewReader(
+		`{"pad_code":"ATP5CJ511QD2Q1KJ","root_status":0,"global_root":false,"packages":["to.plasma.one.application","com.ripio.android"]}`,
+	))
+	rootRec := httptest.NewRecorder()
+	mux.ServeHTTP(rootRec, rootReq)
+	if rootRec.Code != http.StatusOK {
+		t.Fatalf("switch-root status=%d body=%s", rootRec.Code, rootRec.Body.String())
+	}
+	if gotPath != "/vsphone/api/padApi/switchRoot" || gotAK != "ak_test_123" {
+		t.Fatalf("unexpected OpenAPI request path=%q ak=%q", gotPath, gotAK)
+	}
+	wantSign := vsphoneV2Sign("sk_super_secret", gotTS, gotPath, gotBody)
+	if gotSign != wantSign {
+		t.Fatalf("X-Sign mismatch: got=%q want=%q", gotSign, wantSign)
+	}
+	if !strings.Contains(gotBody, `"packageName":"to.plasma.one.application,com.ripio.android"`) || !strings.Contains(gotBody, `"rootStatus":0`) {
+		t.Fatalf("unexpected switchRoot body: %s", gotBody)
+	}
+
+	// 3. Hide Apps (setHideAppList)
+	hideReq := httptest.NewRequest(http.MethodPost, "/api/mobile/cloud/vsphone/hide-apps", strings.NewReader(
+		`{"pad_code":"ATP5CJ511QD2Q1KJ","packages":["com.evil.hijack"]}`,
+	))
+	hideRec := httptest.NewRecorder()
+	mux.ServeHTTP(hideRec, hideReq)
+	if hideRec.Code != http.StatusOK || gotPath != "/vsphone/api/padApi/setHideAppList" {
+		t.Fatalf("hide-apps status=%d path=%q body=%s", hideRec.Code, gotPath, hideRec.Body.String())
 	}
 }

@@ -3,15 +3,24 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
 
-const vsphoneAPIBase = "https://api.vsphone.com/vsphone/api"
+const (
+	vsphoneAPIBase                = "https://api.vsphone.com/vsphone/api"
+	settingMobileVSPhoneAccessKey = "mobile_vsphone_access_key"
+	settingMobileVSPhoneSecretKey = "mobile_vsphone_secret_key"
+)
+
+var vsphoneOpenAPIHost = "https://api.vsphone.com"
 
 // registerMobileCloudRoutes mounts the unified mobile & cloud device control plane.
 func (s *Server) registerMobileCloudRoutes(mux *http.ServeMux) {
@@ -26,6 +35,11 @@ func (s *Server) registerMobileCloudRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/list", s.mobileVSPhoneList)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/sync", s.mobileVSPhoneSync)
 	mux.HandleFunc("POST /api/mobile/cloud/vsphone/refresh", s.mobileVSPhoneRefresh)
+	mux.HandleFunc("POST /api/mobile/cloud/vsphone/installed-apps", s.mobileVSPhoneInstalledApps)
+	mux.HandleFunc("POST /api/mobile/cloud/vsphone/switch-root", s.mobileVSPhoneSwitchRoot)
+	mux.HandleFunc("POST /api/mobile/cloud/vsphone/hide-apps", s.mobileVSPhoneHideApps)
+	mux.HandleFunc("POST /api/mobile/cloud/vsphone/hide-process", s.mobileVSPhoneHideProcess)
+	mux.HandleFunc("POST /api/mobile/cloud/vsphone/restart", s.mobileVSPhoneRestart)
 	mux.HandleFunc("POST /api/mobile/cloud/rtc-token", s.mobileCloudRTCToken)
 	s.registerMobileStreamRoutes(mux)
 }
@@ -43,11 +57,26 @@ func (s *Server) vsphoneConfig() (token, userID string) {
 	return token, userID
 }
 
+func (s *Server) vsphoneOpenAPIConfig() (accessKey, secretKey string) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return "", ""
+	}
+	if v, _, _ := s.m.pg.GetSetting(settingMobileVSPhoneAccessKey); strings.TrimSpace(v) != "" {
+		accessKey = strings.TrimSpace(v)
+	}
+	if v, _, _ := s.m.pg.GetSetting(settingMobileVSPhoneSecretKey); strings.TrimSpace(v) != "" {
+		secretKey = strings.TrimSpace(v)
+	}
+	return accessKey, secretKey
+}
+
 func (s *Server) mobileDevicesStatus(w http.ResponseWriter, r *http.Request) {
 	status := s.checkMobileDoctor(r.Context())
 	vsTok, vsUID := s.vsphoneConfig()
+	ak, sk := s.vsphoneOpenAPIConfig()
 	status["vsphone_token_set"] = vsTok != ""
 	status["vsphone_user_id"] = vsUID
+	status["vsphone_openapi_configured"] = ak != "" && sk != ""
 	writeJSON(w, http.StatusOK, status)
 }
 
@@ -62,6 +91,8 @@ func (s *Server) mobileSettingsPut(w http.ResponseWriter, r *http.Request) {
 		DeviceAgentToken *string `json:"device_agent_token"`
 		VSPhoneToken     *string `json:"vsphone_token"`
 		VSPhoneUserID    *string `json:"vsphone_user_id"`
+		VSPhoneAccessKey *string `json:"vsphone_access_key"`
+		VSPhoneSecretKey *string `json:"vsphone_secret_key"`
 	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req); err != nil {
 		writeErr(w, http.StatusBadRequest, "invalid json body")
@@ -98,6 +129,18 @@ func (s *Server) mobileSettingsPut(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.VSPhoneUserID != nil {
 		if err := s.m.pg.SetSetting(settingMobileVSPhoneUserID, strings.TrimSpace(*req.VSPhoneUserID)); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if req.VSPhoneAccessKey != nil {
+		if err := s.m.pg.SetSetting(settingMobileVSPhoneAccessKey, strings.TrimSpace(*req.VSPhoneAccessKey)); err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+	if req.VSPhoneSecretKey != nil {
+		if err := s.m.pg.SetSetting(settingMobileVSPhoneSecretKey, strings.TrimSpace(*req.VSPhoneSecretKey)); err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
@@ -433,4 +476,280 @@ func (s *Server) mobileVSPhoneRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, code, out)
+}
+
+// --- VSPhone OpenAPI v2 (per-app ROOT, Hide Apps, Process Hide, Restart) ----
+
+func vsphoneV2Sign(secretKey, ts, path, body string) string {
+	sum := sha256.Sum256([]byte(secretKey + ts + path + body))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Server) callVSPhoneOpenAPI(ctx context.Context, path string, payload any) (map[string]any, error) {
+	ak, sk := s.vsphoneOpenAPIConfig()
+	if ak == "" || sk == "" {
+		return nil, fmt.Errorf("VSPhone OpenAPI keys not configured; enter your Access Key & Secret Key in Device Settings")
+	}
+	bodyBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	sign := vsphoneV2Sign(sk, ts, path, string(bodyBytes))
+	cctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodPost, strings.TrimRight(vsphoneOpenAPIHost, "/")+path, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Access-Key", ak)
+	req.Header.Set("X-Timestamp", ts)
+	req.Header.Set("X-Sign", sign)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := (&http.Client{Timeout: 25 * time.Second}).Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("vsphone OpenAPI %s failed: %w", path, err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, fmt.Errorf("vsphone OpenAPI %s returned unreadable body (HTTP %d)", path, resp.StatusCode)
+	}
+	code, _ := parsed["code"].(float64)
+	if resp.StatusCode != http.StatusOK || int(code) != 200 {
+		msg, _ := parsed["msg"].(string)
+		return nil, fmt.Errorf("vsphone OpenAPI %s rejected (code=%d): %s", path, int(code), msg)
+	}
+	return parsed, nil
+}
+
+func cleanPadCodes(single string, many []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		out = append(out, v)
+	}
+	add(single)
+	for _, m := range many {
+		add(m)
+	}
+	return out
+}
+
+func (s *Server) mobileVSPhoneInstalledApps(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PadCode string `json:"pad_code"`
+		AppName string `json:"app_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil || strings.TrimSpace(req.PadCode) == "" {
+		writeErr(w, http.StatusBadRequest, "pad_code is required")
+		return
+	}
+	padCode := strings.TrimSpace(req.PadCode)
+	res, err := s.callVSPhoneOpenAPI(r.Context(), "/vsphone/api/padApi/getListInstalledApp", map[string]any{
+		"padCodeList": []string{padCode},
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	type appEntry struct {
+		AppName     string `json:"app_name"`
+		PackageName string `json:"package_name"`
+	}
+	var apps []appEntry
+	seen := map[string]bool{}
+	extractFromList := func(items []any) {
+		for _, item := range items {
+			m, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			// Handle either flat app object or nested pad wrapper {padCode, appList: [...]}
+			if nested, ok := m["appList"].([]any); ok {
+				for _, sub := range nested {
+					if sm, ok := sub.(map[string]any); ok {
+						pkg := strings.TrimSpace(fmt.Sprint(sm["packageName"]))
+						if pkg == "" || pkg == "<nil>" || seen[pkg] {
+							continue
+						}
+						seen[pkg] = true
+						name := strings.TrimSpace(fmt.Sprint(sm["appName"]))
+						if name == "" || name == "<nil>" {
+							name = pkg
+						}
+						apps = append(apps, appEntry{AppName: name, PackageName: pkg})
+					}
+				}
+				continue
+			}
+			pkg := strings.TrimSpace(fmt.Sprint(m["packageName"]))
+			if pkg == "" || pkg == "<nil>" || seen[pkg] {
+				continue
+			}
+			seen[pkg] = true
+			name := strings.TrimSpace(fmt.Sprint(m["appName"]))
+			if name == "" || name == "<nil>" {
+				name = pkg
+			}
+			apps = append(apps, appEntry{AppName: name, PackageName: pkg})
+		}
+	}
+	if dataSlice, ok := res["data"].([]any); ok {
+		extractFromList(dataSlice)
+	} else if dataMap, ok := res["data"].(map[string]any); ok {
+		if arr, ok := dataMap[padCode].([]any); ok {
+			extractFromList(arr)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pad_code": padCode, "apps": apps, "raw": res["data"]})
+}
+
+func (s *Server) mobileVSPhoneSwitchRoot(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PadCode    string   `json:"pad_code"`
+		PadCodes   []string `json:"pad_codes"`
+		RootStatus int      `json:"root_status"` // 0 = Close ROOT, 1 = Open ROOT
+		GlobalRoot bool     `json:"global_root"`
+		Packages   []string `json:"packages"`
+		Package    string   `json:"package_name"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	pads := cleanPadCodes(req.PadCode, req.PadCodes)
+	if len(pads) == 0 {
+		writeErr(w, http.StatusBadRequest, "pad_code or pad_codes is required")
+		return
+	}
+	if req.RootStatus != 0 && req.RootStatus != 1 {
+		writeErr(w, http.StatusBadRequest, "root_status must be 0 (close) or 1 (open)")
+		return
+	}
+	var pkgList []string
+	for _, p := range req.Packages {
+		if p = strings.TrimSpace(p); p != "" {
+			pkgList = append(pkgList, p)
+		}
+	}
+	if p := strings.TrimSpace(req.Package); p != "" {
+		pkgList = append(pkgList, p)
+	}
+	if !req.GlobalRoot && len(pkgList) == 0 {
+		writeErr(w, http.StatusBadRequest, "select at least one package_name when global_root is false")
+		return
+	}
+	payload := map[string]any{
+		"padCodes":   pads,
+		"rootStatus": req.RootStatus,
+		"globalRoot": req.GlobalRoot,
+	}
+	if !req.GlobalRoot {
+		payload["packageName"] = strings.Join(pkgList, ",")
+	}
+	res, err := s.callVSPhoneOpenAPI(r.Context(), "/vsphone/api/padApi/switchRoot", payload)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":          true,
+		"pad_codes":   pads,
+		"root_status": req.RootStatus,
+		"global_root": req.GlobalRoot,
+		"packages":    pkgList,
+		"data":        res["data"],
+	})
+}
+
+func (s *Server) mobileVSPhoneHideApps(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PadCode  string   `json:"pad_code"`
+		PadCodes []string `json:"pad_codes"`
+		Packages []string `json:"packages"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	pads := cleanPadCodes(req.PadCode, req.PadCodes)
+	if len(pads) == 0 {
+		writeErr(w, http.StatusBadRequest, "pad_code or pad_codes is required")
+		return
+	}
+	appInfos := make([]map[string]string, 0, len(req.Packages))
+	for _, p := range req.Packages {
+		if p = strings.TrimSpace(p); p != "" {
+			appInfos = append(appInfos, map[string]string{"packageName": p})
+		}
+	}
+	res, err := s.callVSPhoneOpenAPI(r.Context(), "/vsphone/api/padApi/setHideAppList", map[string]any{
+		"padCodes": pads,
+		"appInfos": appInfos,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pad_codes": pads, "hidden_count": len(appInfos), "data": res["data"]})
+}
+
+func (s *Server) mobileVSPhoneHideProcess(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PadCode     string   `json:"pad_code"`
+		PadCodes    []string `json:"pad_codes"`
+		PackageName string   `json:"package_name"`
+		Hide        bool     `json:"hide"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	pads := cleanPadCodes(req.PadCode, req.PadCodes)
+	pkg := strings.TrimSpace(req.PackageName)
+	if len(pads) == 0 || pkg == "" {
+		writeErr(w, http.StatusBadRequest, "pad_code and package_name are required")
+		return
+	}
+	res, err := s.callVSPhoneOpenAPI(r.Context(), "/vsphone/api/padApi/toggleProcessHide", map[string]any{
+		"padCodes":    pads,
+		"packageName": pkg,
+		"show":        req.Hide,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pad_codes": pads, "package_name": pkg, "hide": req.Hide, "data": res["data"]})
+}
+
+func (s *Server) mobileVSPhoneRestart(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PadCode  string   `json:"pad_code"`
+		PadCodes []string `json:"pad_codes"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid json body")
+		return
+	}
+	pads := cleanPadCodes(req.PadCode, req.PadCodes)
+	if len(pads) == 0 {
+		writeErr(w, http.StatusBadRequest, "pad_code or pad_codes is required")
+		return
+	}
+	res, err := s.callVSPhoneOpenAPI(r.Context(), "/vsphone/api/padApi/restart", map[string]any{
+		"padCodes": pads,
+	})
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pad_codes": pads, "data": res["data"]})
 }
