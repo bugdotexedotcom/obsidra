@@ -154,6 +154,9 @@ COPY skills/ /app/skills/
 # Bundled high-signal wordlists for ffuf/subdomain recon; the worker guidance names
 # these paths so content discovery works out of the box.
 COPY wordlists/ /opt/wordlists/
+# Lightweight runtime utilities used by mobile/web workers (placed after heavy layers to preserve build cache).
+RUN apt-get update && apt-get install -y --no-install-recommends file procps python3-socks \
+    && rm -rf /var/lib/apt/lists/*
 # data/ (SQLite + jwt.key) persistence point
 VOLUME ["/app/data"]
 # 8788 is the capture proxy: internal only. Exposing it makes host port-forwarders

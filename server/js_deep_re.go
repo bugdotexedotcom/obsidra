@@ -19,8 +19,8 @@ const (
 	jsDeepREMaxFilesPerTask  = 12
 	jsDeepREMaxSlicesPerFile = 3
 	jsDeepREMaxSliceBytes    = 14000
-	jsDeepRECallTimeout      = 90 * time.Second
-	jsDeepREMaxTokens        = 4096
+	jsDeepRECallTimeout      = 120 * time.Second
+	jsDeepREMaxTokens        = 6144
 )
 
 // JSDeepREDossier is the structured reverse-engineering output persisted under
@@ -223,6 +223,7 @@ func (s *Server) deepAnalyzeJSFile(ctx context.Context, taskID, expID int64, fil
 			System:    []string{jsDeepRESystemPrompt},
 			Messages:  []llm.Message{llm.UserText(userPrompt)},
 			MaxTokens: jsDeepREMaxTokens,
+			Thinking:  "disabled",
 		})
 		cancel()
 		if callErr != nil {

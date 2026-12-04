@@ -2023,6 +2023,12 @@ func (s *Server) seed(t *Task, text string) {
 		}
 		if rootID > 0 {
 			_ = as.SetTaskAssetSource(taskID, rootID, "task", "initialized from the task description or goal", nil)
+			// Promote the operator-supplied initial target's task_scope row from
+			// 'auto' to 'manual' so later AddTaskDependencyScope calls cannot
+			// accidentally de-authorize the task's own primary target.
+			if s.m.pg != nil && host != "" {
+				_, _ = s.m.pg.Exec(`UPDATE task_scope SET source='manual' WHERE task_id=$1 AND lower(domain)=lower($2) AND source='auto'`, taskID, host)
+			}
 		}
 	}
 	// anchor the seeded assets to this task's begin root as lineage/provenance
