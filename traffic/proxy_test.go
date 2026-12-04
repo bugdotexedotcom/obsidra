@@ -130,11 +130,18 @@ func TestHostPolicyHeadersAndRateLimit(t *testing.T) {
 			"X-HackerOne": "bugdotexe",
 			"User-Agent":  "HackerOne/bugdotexe",
 		},
+		ForceOverrideIdentityHeaders: true,
+	})
+	tr.SetHostPolicy("no-alias.example.test", HostTrafficPolicy{
+		RequiredHeaders: map[string]string{
+			"X-HackerOne": "bugdotexe",
+		},
+		ForceOverrideIdentityHeaders: false,
 	})
 
 	req, _ := http.NewRequest(http.MethodGet, "https://wallet-backend-sandbox.apps.sandbox.nwb.youniqx.com/v1/me", nil)
 	req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/126.0")
-	// Simulate a worker writing the literal placeholder from the policy prompt.
+	// Opted-in researcher_alias task: placeholder "researcher" must be overridden to bugdotexe.
 	req.Header.Set("X-HackerOne", "researcher")
 	tr.applyHostPolicyHeaders(req.URL.Hostname(), req)
 
@@ -143,6 +150,14 @@ func TestHostPolicyHeadersAndRateLimit(t *testing.T) {
 	}
 	if got := req.Header.Get("User-Agent"); got != "HackerOne/bugdotexe" {
 		t.Fatalf("User-Agent = %q, want HackerOne/bugdotexe", got)
+	}
+
+	// Non-alias task: existing explicit header value must NOT be overwritten.
+	noAliasReq, _ := http.NewRequest(http.MethodGet, "https://no-alias.example.test/v1/me", nil)
+	noAliasReq.Header.Set("X-HackerOne", "custom-test")
+	tr.applyHostPolicyHeaders(noAliasReq.URL.Hostname(), noAliasReq)
+	if got := noAliasReq.Header.Get("X-HackerOne"); got != "custom-test" {
+		t.Fatalf("non-alias task overwrote X-HackerOne = %q, want custom-test", got)
 	}
 
 	// Unrelated host must NOT receive the program's headers.

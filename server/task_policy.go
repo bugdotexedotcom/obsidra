@@ -487,7 +487,11 @@ WHERE ts.task_id = $1 AND ts.kind = 'company' AND cps.eligible_for_submission = 
 	if serr != nil {
 		return
 	}
-	pol := traffic.HostTrafficPolicy{MaxRPS: rps, RequiredHeaders: headers}
+	pol := traffic.HostTrafficPolicy{
+		MaxRPS:                       rps,
+		RequiredHeaders:              headers,
+		ForceOverrideIdentityHeaders: strings.EqualFold(strings.TrimSpace(t.AccountIdentity), "researcher_alias"),
+	}
 	registered := 0
 	for _, r := range scopeRows {
 		dom := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(r.Domain), "."))

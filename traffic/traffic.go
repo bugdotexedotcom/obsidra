@@ -216,9 +216,10 @@ type Traffic struct {
 // HostTrafficPolicy holds deterministic wire-level policy rules for a target host or
 // domain suffix: mandatory researcher headers and a per-host request-rate cap.
 type HostTrafficPolicy struct {
-	MaxRPS          float64
-	Burst           float64
-	RequiredHeaders map[string]string
+	MaxRPS                       float64
+	Burst                        float64
+	RequiredHeaders              map[string]string
+	ForceOverrideIdentityHeaders bool // true ONLY when task explicitly opted into researcher_alias
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -728,7 +729,11 @@ func (t *Traffic) SetHostPolicy(host string, pol HostTrafficPolicy) {
 	if pol.MaxRPS <= 0 && len(pol.RequiredHeaders) == 0 {
 		return
 	}
-	copied := HostTrafficPolicy{MaxRPS: pol.MaxRPS, Burst: pol.Burst}
+	copied := HostTrafficPolicy{
+		MaxRPS:                       pol.MaxRPS,
+		Burst:                        pol.Burst,
+		ForceOverrideIdentityHeaders: pol.ForceOverrideIdentityHeaders,
+	}
 	if len(pol.RequiredHeaders) > 0 {
 		copied.RequiredHeaders = make(map[string]string, len(pol.RequiredHeaders))
 		for k, v := range pol.RequiredHeaders {
@@ -759,6 +764,9 @@ func (t *Traffic) SetHostPolicy(host string, pol HostTrafficPolicy) {
 				}
 			}
 		}
+		if prev.ForceOverrideIdentityHeaders {
+			copied.ForceOverrideIdentityHeaders = true
+		}
 	}
 	t.hostPolicies[key] = copied
 	t.hostPolicyMu.Unlock()
@@ -787,6 +795,9 @@ func (t *Traffic) hostPolicyFor(host string) (HostTrafficPolicy, bool) {
 			merged.MaxRPS = p.MaxRPS
 			merged.Burst = p.Burst
 		}
+		if p.ForceOverrideIdentityHeaders {
+			merged.ForceOverrideIdentityHeaders = true
+		}
 		for k, v := range p.RequiredHeaders {
 			if merged.RequiredHeaders == nil {
 				merged.RequiredHeaders = map[string]string{}
@@ -810,7 +821,23 @@ func (t *Traffic) hostPolicyFor(host string) (HostTrafficPolicy, bool) {
 	return merged, matched
 }
 
+func isPlaceholderIdentityHeaderValue(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return true
+	}
+	switch s {
+	case "researcher", "handle", "username", "h1username", "your-username", "your_username",
+		"yourh1username", "<handle>", "<username>", "<your-handle>", "<your-username>",
+		"<yourh1username>", "your-handle", "your_handle":
+		return true
+	}
+	return strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">")
+}
+
 // applyHostPolicyHeaders injects any missing mandatory program policy headers onto req.
+// When ForceOverrideIdentityHeaders is enabled (task opted into researcher_alias at creation),
+// it also replaces placeholder identity header values like "researcher" or "<handle>".
 func (t *Traffic) applyHostPolicyHeaders(host string, req *http.Request) {
 	if req == nil {
 		return
@@ -832,9 +859,8 @@ func (t *Traffic) applyHostPolicyHeaders(host string, req *http.Request) {
 			}
 			continue
 		}
-		if req.Header.Get(k) == "" || !strings.EqualFold(strings.TrimSpace(req.Header.Get(k)), v) {
-			// Mandatory program identity headers are authoritative: override
-			// placeholders like "researcher" or "<handle>" too.
+		cur := req.Header.Get(k)
+		if cur == "" || (pol.ForceOverrideIdentityHeaders && isPlaceholderIdentityHeaderValue(cur)) {
 			req.Header.Set(k, v)
 		}
 	}
