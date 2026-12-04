@@ -97,3 +97,16 @@ func TestValidateStealthBrowseURL(t *testing.T) {
 		}
 	}
 }
+
+func TestFinalizeAndroidStealthResultFlagsChromeErrorPages(t *testing.T) {
+	r := AndroidStealthBrowseResult{
+		OK:       true,
+		FinalURL: "chrome-error://chromewebdata/",
+		Title:    "one.plasma.to",
+		Status:   0,
+	}
+	err := finalizeAndroidStealthResult(&r, "https://one.plasma.to/")
+	if err == nil || r.OK {
+		t.Fatalf("expected chrome-error page to fail, got ok=%v err=%v", r.OK, err)
+	}
+}

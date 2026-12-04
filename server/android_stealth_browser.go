@@ -491,10 +491,26 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 		parsed.Region, _ = out.Meta["region"].(string)
 		parsed.PublicIP, _ = out.Meta["public_ip"].(string)
 	}
-	if !parsed.OK {
-		return &parsed, fmt.Errorf("android chrome CDP error: %s", parsed.Error)
+	if err := finalizeAndroidStealthResult(&parsed, targetURL); err != nil {
+		return &parsed, err
 	}
 	return &parsed, nil
+}
+
+func finalizeAndroidStealthResult(res *AndroidStealthBrowseResult, requestedURL string) error {
+	if res == nil {
+		return errors.New("empty android chrome CDP response")
+	}
+	if !res.OK {
+		return fmt.Errorf("android chrome CDP error: %s", res.Error)
+	}
+	finalLow := strings.ToLower(strings.TrimSpace(res.FinalURL))
+	if strings.HasPrefix(finalLow, "chrome-error://") || (res.Status == 0 && (finalLow == "" || finalLow == "about:blank")) {
+		res.OK = false
+		res.Error = fmt.Sprintf("Android Chrome failed to load %s (landed on %s, status=0: DNS/TLS/network unreachable)", requestedURL, res.FinalURL)
+		return errors.New(res.Error)
+	}
+	return nil
 }
 
 // --- REST API & Agent Tool Registration -------------------------------------

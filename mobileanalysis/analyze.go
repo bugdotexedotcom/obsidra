@@ -242,6 +242,15 @@ var vendorDocHosts = []string{
 	"googleapis.com", "gstatic.com", "google-analytics.com", "googletagmanager.com",
 	"firebase.google.com", "firebase.com", "localhost", "127.0.0.1", "0.0.0.0",
 	"example.com", "example.org",
+	// Mobile attribution, analytics, crash reporting, push, and ad SDKs that
+	// ship inside every commercial APK and must never pollute task scope/routes.
+	"appsflyersdk.com", "appsflyer.com", "adjust.com", "branch.io", "app.link",
+	"amplitude.com", "mixpanel.com", "segment.io", "segment.com", "sentry.io",
+	"bugsnag.com", "crashlytics.com", "app-measurement.com", "doubleclick.net",
+	"googlesyndication.com", "googleadservices.com", "braze.com", "onesignal.com",
+	"datadoghq.com", "newrelic.com", "instabug.com", "urbanairship.com",
+	"clevertap.com", "moengage.com", "kochava.com", "singular.net", "airbridge.io",
+	"adcolony.com", "applovin.com", "unity3d.com", "vungle.com", "pangle-global.com",
 }
 
 // isVendorDocHost reports whether host belongs to framework/vendor documentation or

@@ -72,6 +72,30 @@ func TestURLExtractionTrimsGluedBytesAndSeparatesVendorNoise(t *testing.T) {
 	}
 }
 
+func TestIsVendorDocHostFiltersMobileAnalyticsAndAdSDKs(t *testing.T) {
+	for _, noise := range []string{
+		"privacy-sandbox.appsflyersdk.com",
+		"inapps.appsflyer.com",
+		"app.adjust.com",
+		"api2.branch.io",
+		"api.amplitude.com",
+		"api.mixpanel.com",
+		"o12345.ingest.sentry.io",
+		"app-measurement.com",
+		"googleads.g.doubleclick.net",
+		"sdk.iad-01.braze.com",
+	} {
+		if !isVendorDocHost(noise) {
+			t.Errorf("isVendorDocHost(%q) = false, want true", noise)
+		}
+	}
+	for _, realBackend := range []string{"api.plasma.to", "pay-biz-bff.prod-use1.plasma.org", "ucrm.lguplus.co.kr"} {
+		if isVendorDocHost(realBackend) {
+			t.Errorf("isVendorDocHost(%q) = true, want false", realBackend)
+		}
+	}
+}
+
 // mobile_pipeline passes BOTH the apktool-decoded manifest path and the decoded
 // directory; the directory walk re-parsed the same manifest, so every exported
 // component was reported twice (18 rows for 9 components on the real APK).
