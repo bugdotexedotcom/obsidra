@@ -37,3 +37,27 @@ func TestNewClassAliasesAndSignalsResolve(t *testing.T) {
 		t.Fatalf("classifier = %q, want mass-assignment", got)
 	}
 }
+
+func TestUnlistedAndModernClassesCompeteFairlyOnFrontier(t *testing.T) {
+	// Novel/unlisted classes must NOT be starved to score 100.
+	novel := IntentValueOf(IntentValueInput{Class: "custom-protocol-smuggle"})
+	if novel.Score < 300 {
+		t.Fatalf("novel unlisted class score = %.2f, want >= 300 so it competes fairly", novel.Score)
+	}
+	for raw, want := range map[string]string{
+		"payment bypass":   "payment-bypass",
+		"billing bypass":   "payment-bypass",
+		"quota bypass":     "payment-bypass",
+		"prompt injection": "prompt-injection",
+		"saml":             "saml",
+		"bfla":             "bfla",
+		"websocket":        "websocket",
+	} {
+		if got := NormalizeIntentClass(raw); got != want {
+			t.Errorf("NormalizeIntentClass(%q) = %q, want %q", raw, got, want)
+		}
+		if v := IntentValueOf(IntentValueInput{Class: want}); v.Score < 300 {
+			t.Errorf("modern class %q score = %.2f, want >= 300", want, v.Score)
+		}
+	}
+}

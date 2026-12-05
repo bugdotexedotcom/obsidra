@@ -297,6 +297,54 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 		}
 	}
 
+	// Class-agnostic Held Capability x Target Capability Gate / Required Capability synthesis:
+	// Pairs ANY worker-recorded held capability (billing/entitlement, AI/LLM, SAML, mobile,
+	// GraphQL, custom business logic, etc.) against observed target gates or unmet prerequisites
+	// without requiring the primitive to appear in a hardcoded vulnerability-class switch.
+	for _, hc := range in.HeldCapabilities {
+		summary := strings.TrimSpace(fmt.Sprint(hc["summary"]))
+		if summary == "" || summary == "<nil>" {
+			continue
+		}
+		verb := strings.TrimSpace(fmt.Sprint(hc["verb"]))
+		object := strings.TrimSpace(fmt.Sprint(hc["object"]))
+		hcText := strings.ToLower(summary + " " + verb + " " + object)
+		for _, rc := range in.RequiredCapabilities {
+			rcSummary := strings.TrimSpace(fmt.Sprint(rc["summary"]))
+			if rcSummary == "" || rcSummary == "<nil>" {
+				continue
+			}
+			rcText := strings.ToLower(rcSummary + " " + fmt.Sprint(rc["object"]) + " " + fmt.Sprint(rc["verb"]))
+			if tokensOverlap(hcText, rcText) {
+				add(ChainOpportunity{
+					ID:             "cap-req-" + clipChainStr(verb+"-"+object, 40),
+					Pattern:        "held_capability_satisfies_required_prerequisite",
+					Score:          91,
+					ExpectedImpact: "High / Critical Multi-Hop Chain Closure",
+					Step1:          clipChainStr(summary, 160),
+					Step2:          clipChainStr(rcSummary, 160),
+					Action:         "Pivot the verified held capability directly into the blocked prerequisite and prove the downstream trust boundary breaks.",
+				})
+				break
+			}
+		}
+		for _, g := range in.CapabilityGates {
+			gateText := strings.ToLower(g.GateCode + " " + g.Principal + " " + g.URLTemplate)
+			if tokensOverlap(hcText, gateText) {
+				add(ChainOpportunity{
+					ID:             "cap-gate-" + g.GateCode + "-" + clipChainStr(verb, 24),
+					Pattern:        "held_capability_to_target_gate",
+					Score:          89,
+					ExpectedImpact: "High / Critical Authorization or Entitlement Gate Bypass",
+					Step1:          clipChainStr(summary, 160),
+					Step2:          fmt.Sprintf("Gate %q (principal=%s) on %s %s", g.GateCode, g.Principal, g.Method, g.URLTemplate),
+					Action:         "Apply the held capability directly against the gated endpoint or its sibling mutation routes with a paired baseline/control.",
+				})
+				break
+			}
+		}
+	}
+
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].Score != out[j].Score {
 			return out[i].Score > out[j].Score

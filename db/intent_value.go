@@ -90,11 +90,27 @@ var intentClassPriors = map[string]classPrior{
 	"user-enumeration":             {400, 0.30},
 	"insufficient-anti-automation": {800, 0.25},
 	"captcha-bypass":               {800, 0.25},
+	// Modern / cross-domain high-payout classes so novel surfaces compete fairly.
+	"bfla":                   {3500, 0.22},
+	"payment-bypass":         {4000, 0.16},
+	"tenant-isolation":       {4500, 0.18},
+	"saml":                   {3500, 0.15},
+	"scim":                   {3000, 0.15},
+	"websocket":              {2000, 0.15},
+	"grpc":                   {2500, 0.15},
+	"prompt-injection":       {3000, 0.18},
+	"postmessage":            {2000, 0.18},
+	"webhook-bypass":         {2500, 0.16},
+	"mobile-deeplink":        {2500, 0.16},
+	"cryptographic-weakness": {3000, 0.12},
+	"ci-cd":                  {4000, 0.12},
 }
 
-// defaultPrior is used when the intent names no known class: a generic exploration whose
-// value cannot be estimated yet must not outrank a scored one by default.
-var defaultPrior = classPrior{1000, 0.10}
+// defaultPrior is a fair, neutral prior for novel/unlisted vulnerability classes
+// so emerging bug classes (custom business logic, protocol quirks, new stacks)
+// compete on the frontier via grounded/priority/payout signals rather than being
+// starved below classic classes.
+var defaultPrior = classPrior{2200, 0.16}
 
 // IntentValueInput is what the planner (or the store) can supply per intent.
 type IntentValueInput struct {

@@ -346,6 +346,33 @@ func ExtractHeldCapabilitiesFromText(summary, detail, vulnClass, confidence stri
 		add("attacker", "file_read", obj)
 	}
 
+	// 5. Class-agnostic entitlement, session, state-mutation, execution, and internal-surface primitives
+	if vc == "payment-bypass" || vc == "business-logic" ||
+		strings.Contains(sumLow, "payment bypass") || strings.Contains(sumLow, "billing bypass") ||
+		strings.Contains(sumLow, "quota bypass") || strings.Contains(sumLow, "plan bypass") ||
+		strings.Contains(sumLow, "paywall bypass") || strings.Contains(sumLow, "entitlement bypass") ||
+		strings.Contains(sumLow, "free tier") && strings.Contains(sumLow, "bypass") {
+		add("attacker", "entitlement_bypass", obj)
+	}
+	if vc == "oauth-oidc" || vc == "saml" || vc == "account-takeover" ||
+		strings.Contains(sumLow, "session hijack") || strings.Contains(sumLow, "cookie") && (strings.Contains(sumLow, "stolen") || strings.Contains(sumLow, "forged") || strings.Contains(sumLow, "valid")) ||
+		strings.Contains(sumLow, "saml") && strings.Contains(sumLow, "accepted") {
+		add("attacker", "session_control", obj)
+	}
+	if vc == "race-condition" || vc == "bfla" || vc == "tenant-isolation" ||
+		strings.Contains(sumLow, "double spend") || strings.Contains(sumLow, "race won") ||
+		strings.Contains(sumLow, "unauthorized write") || strings.Contains(sumLow, "state mutation") {
+		add("attacker", "state_mutation", obj)
+	}
+	if vc == "command-injection" || vc == "ssti" || vc == "deserialization" ||
+		strings.Contains(sumLow, "code execution") || strings.Contains(sumLow, "rce") ||
+		strings.Contains(sumLow, "template injection") {
+		add("attacker", "code_execution", obj)
+	}
+	if vc == "prompt-injection" || strings.Contains(sumLow, "prompt injection") || strings.Contains(sumLow, "tool invocation") && strings.Contains(sumLow, "hijack") {
+		add("attacker", "ai_tool_control", obj)
+	}
+
 	return out
 }
 

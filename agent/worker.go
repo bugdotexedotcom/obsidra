@@ -525,7 +525,7 @@ func renderClassMethodologyContract(class string) string {
 	case "open-redirect", "csrf", "cors":
 		return "[Methodology contract (" + class + ")]: Verify the decisive response header (Location, Access-Control-Allow-Origin + Access-Control-Allow-Credentials, or state-changing cookie acceptance) in captured traffic and quote the exact header/body line; for login CSRF / session-swap prove concrete post-swap victim impact rather than claiming ATO."
 	default:
-		return "[Methodology contract (" + class + ")]: Establish a baseline request and a negative control before claiming an anomaly; bind proof traffic or record a structured lead with propose_hypothesis."
+		return "[Methodology contract (" + class + ")]: (1) Establish a paired baseline and negative control before claiming Rung 1 (rule out rolling timestamps, cache jitter, and public-by-design behavior); (2) If testing multi-principal isolation, verify both directions (A->B and B->A) and prove how an external attacker obtains any victim identifier/trigger; (3) For blind/out-of-band sinks, mint and verify a task oob_create/oob_hits callback; (4) Prove concrete before/after impact across a real trust or entitlement boundary and bind verbatim traffic_get receipts."
 	}
 }
 

@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -112,6 +113,48 @@ func TestRecommendUntestedClassesForSurfaceDoesNotSuppressGloballyAcrossHosts(t 
 	for _, r := range recsDone {
 		if r["class"] == "oauth-oidc" || r["class"] == "race-condition" {
 			t.Fatalf("fully tested class %q must not stay recommended; got %v", r["class"], recsDone)
+		}
+	}
+}
+
+func TestDynamicSkillCatalogMatchingAndBroadenedSurfaceRecommendations(t *testing.T) {
+	tmp := t.TempDir()
+	skillDir := filepath.Join(tmp, "llm-agent-prompt-injection")
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte("---\nname: llm-agent-prompt-injection\ndescription: Indirect prompt injection and assistant tool hijack testing\n---\n# Playbook\nTest tool outputs."), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prevRoot := currentSkillRoot()
+	SetSkillRoot(tmp)
+	defer SetSkillRoot(prevRoot)
+
+	slugs := SelectSkillsForIntent("prompt-injection", "test sidekick assistant indirect prompt injection", 2)
+	found := false
+	for _, s := range slugs {
+		if s == "llm-agent-prompt-injection" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected dynamic catalog match llm-agent-prompt-injection, got %v", slugs)
+	}
+
+	recs := RecommendUntestedClassesForSurface([]db.CanonicalRoute{
+		{ID: 1, Authority: "app.target.com", Method: "POST", PathTemplate: "/api/billing/subscription/plan"},
+		{ID: 2, Authority: "app.target.com", Method: "POST", PathTemplate: "/api/assistant/chat"},
+		{ID: 3, Authority: "app.target.com", Method: "POST", PathTemplate: "/api/webhooks/preview"},
+		{ID: 4, Authority: "app.target.com", Method: "GET", PathTemplate: "/api/orgs/{id}/invoices"},
+	}, nil, map[string]int{})
+	got := map[string]bool{}
+	for _, r := range recs {
+		got[r["class"]] = true
+	}
+	for _, want := range []string{"payment-bypass", "prompt-injection", "ssrf", "idor"} {
+		if !got[want] {
+			t.Fatalf("missing broadened surface recommendation %q in %+v", want, recs)
 		}
 	}
 }

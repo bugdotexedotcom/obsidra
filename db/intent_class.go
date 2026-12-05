@@ -68,6 +68,19 @@ var intentClassAliases = map[string]string{
 	"host header injection": "host-header-injection", "host header attack": "host-header-injection",
 	"user enumeration": "user-enumeration", "username enumeration": "user-enumeration", "email enumeration": "user-enumeration", "account enumeration": "user-enumeration",
 	"captcha bypass": "captcha-bypass", "captcha-bypass": "captcha-bypass", "anti-automation": "insufficient-anti-automation", "rate limiting": "insufficient-anti-automation", "rate-limiting": "insufficient-anti-automation",
+	"bfla": "bfla", "bola": "idor",
+	"payment bypass": "payment-bypass", "billing bypass": "payment-bypass", "quota bypass": "payment-bypass", "entitlement bypass": "payment-bypass", "pricing bypass": "payment-bypass", "paywall bypass": "payment-bypass",
+	"tenant isolation": "tenant-isolation", "cross-tenant": "tenant-isolation", "multi-tenant": "tenant-isolation",
+	"saml": "saml", "saml bypass": "saml", "xml signature": "saml",
+	"scim": "scim", "scim provisioning": "scim",
+	"websocket": "websocket", "websockets": "websocket", "cswsh": "websocket",
+	"grpc": "grpc", "protobuf": "grpc",
+	"prompt injection": "prompt-injection", "indirect prompt injection": "prompt-injection", "llm": "prompt-injection", "ai agent": "prompt-injection", "llm tool abuse": "prompt-injection",
+	"postmessage": "postmessage", "post-message": "postmessage",
+	"webhook": "webhook-bypass", "webhook bypass": "webhook-bypass", "webhook spoofing": "webhook-bypass",
+	"deep link": "mobile-deeplink", "deeplink": "mobile-deeplink", "mobile deeplink": "mobile-deeplink", "intent redirection": "mobile-deeplink",
+	"crypto": "cryptographic-weakness", "cryptography": "cryptographic-weakness", "weak crypto": "cryptographic-weakness",
+	"ci/cd": "ci-cd", "cicd": "ci-cd", "supply chain": "ci-cd",
 }
 
 // NormalizeIntentClass maps a planner-supplied class onto its canonical name. An unknown

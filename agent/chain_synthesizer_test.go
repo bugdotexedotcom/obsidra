@@ -109,3 +109,24 @@ func TestSynthesizeChainOpportunitiesEmitsStageCScalePassForMediumFindings(t *te
 		t.Fatalf("expected stage_c_medium_scale_pass for confirmed medium finding, got %+v", opps)
 	}
 }
+
+func TestSynthesizeChainOpportunitiesPairsArbitraryHeldCapabilitiesAgainstGates(t *testing.T) {
+	opps := SynthesizeChainOpportunities(ChainSynthesisInput{
+		HeldCapabilities: []map[string]any{
+			{"summary": "attacker bypassed billing plan quota check on enterprise tier", "verb": "entitlement_bypass", "object": "billing.target.com"},
+		},
+		CapabilityGates: []db.CapabilityGateRow{
+			{Method: "POST", URLTemplate: "/v1/billing/enterprise/export", GateCode: "enterprise_plan_required", Principal: "billing_admin"},
+		},
+	}, 8)
+	found := false
+	for _, o := range opps {
+		if o.Pattern == "held_capability_to_target_gate" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected class-agnostic held_capability_to_target_gate opportunity, got %+v", opps)
+	}
+}
