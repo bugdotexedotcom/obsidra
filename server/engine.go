@@ -772,6 +772,18 @@ var writeTools = map[string]bool{
 	"bind_finding_traffic": true, "update_finding_report": true,
 }
 
+// stallExemptReadTools are read-only inspection and evidence-gathering tools.
+// Blocking them on [auto stall check] prevents workers from reading screenshots,
+// captured traffic, JS bundles, or prior worker traces needed to bank a fact.
+var stallExemptReadTools = map[string]bool{
+	"analyze_image": true, "list_assets": true, "list_untested_assets": true,
+	"list_facts": true, "list_findings": true, "list_hypotheses": true, "list_capabilities": true,
+	"get_worker_trace": true, "search_all_worker_traces": true,
+	"traffic_search": true, "traffic_get": true,
+	"js_search": true, "js_list": true,
+	"SearchExtraTools": true, "Read": true, "LS": true, "Grep": true, "Glob": true,
+}
+
 // InnerHooks exposes the underlying guard HookRunner without steerHooks' parent
 // drainSteer/writeGate/probedNoWriteNudge state, so sub-probes can stay isolated.
 func (h steerHooks) InnerHooks() harness.HookRunner { return h.inner }
@@ -781,7 +793,7 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 		return true, "[planner live correction] " + msg +
 			"\n(This is the planner's immediate instruction for this intent; the tool call was not executed, so adjust your next step accordingly. If it conflicts with what you were about to do, this wins.)", nil
 	}
-	if !writeTools[name] && h.gate != nil && h.gate.wrote != nil && !h.gate.wrote.Load() &&
+	if !writeTools[name] && !stallExemptReadTools[name] && h.gate != nil && h.gate.wrote != nil && !h.gate.wrote.Load() &&
 		h.gate.probeCount != nil && h.gate.stallNudged != nil {
 		hitProbes := h.gate.stallThreshold > 0 && h.gate.probeCount.Load() >= h.gate.stallThreshold
 		hitTime := h.gate.stallAfter > 0 && !h.gate.startedAt.IsZero() && time.Since(h.gate.startedAt) >= h.gate.stallAfter
@@ -801,7 +813,7 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result 
 			if !isErr {
 				h.gate.wrote.Store(true)
 			}
-		} else {
+		} else if !stallExemptReadTools[name] {
 			h.gate.probed.Store(true)
 			if h.gate.probeCount != nil {
 				h.gate.probeCount.Add(1)

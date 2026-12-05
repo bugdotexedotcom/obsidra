@@ -135,8 +135,30 @@ func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
 			}
 			var matches []CoreTool
 			seen := map[string]bool{}
+			// Build searchable catalog covering deferred tools first, then any
+			// directly-loaded tools in reg (excluding the meta tools themselves)
+			// so searching for a direct tool like "android_stealth_browse" or
+			// "http_request" returns its schema instead of claiming it doesn't exist.
+			allSearchable := make([]string, 0, len(ordered)+16)
+			allSearchable = append(allSearchable, ordered...)
+			if reg != nil {
+				var directNames []string
+				for _, t := range reg.List() {
+					n := t.Name()
+					if deferredSet[n] || n == SearchExtraToolsName || n == ExecuteExtraToolName {
+						continue
+					}
+					directNames = append(directNames, n)
+				}
+				sort.Strings(directNames)
+				allSearchable = append(allSearchable, directNames...)
+			}
+			searchableSet := make(map[string]bool, len(allSearchable))
+			for _, n := range allSearchable {
+				searchableSet[n] = true
+			}
 			addByFullName := func(name string) {
-				if seen[name] || !deferredSet[name] {
+				if seen[name] || !searchableSet[name] {
 					return
 				}
 				if t, ok := reg.Get(name); ok {
@@ -145,7 +167,7 @@ func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
 				}
 			}
 			// addByQuery resolves one query token: exact full-name first, then
-			// case-insensitive suffix match against each deferred tool name so that
+			// case-insensitive suffix match against each searchable tool name so that
 			// short MCP tool names like "list_projects" also find
 			// "mcp__scopesentry__list_projects".
 			addByQuery := func(token string) {
@@ -160,7 +182,7 @@ func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
 				}
 				// 2. suffix / substring match (case-insensitive) for short names
 				lower := strings.ToLower(token)
-				for _, name := range ordered {
+				for _, name := range allSearchable {
 					lname := strings.ToLower(name)
 					// match if full name equals, ends with __token, or contains token
 					if lname == lower ||
@@ -178,7 +200,7 @@ func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
 				// Multi-token keyword search: every space-separated token must appear
 				// in the normalised haystack (__ replaced by space for MCP tool names).
 				tokens := strings.Fields(strings.ToLower(q))
-				for _, name := range ordered {
+				for _, name := range allSearchable {
 					t, ok := reg.Get(name)
 					if !ok {
 						continue
@@ -203,11 +225,15 @@ func NewSearchExtraTools(reg *Registry, deferred []string) CoreTool {
 				return Text("No matching deferred tools for query: " + q), nil
 			}
 			var b strings.Builder
-			fmt.Fprintf(&b, "Found %d deferred tool(s). Invoke with %s({\"tool_name\":\"<name>\",\"params\":{...}}):\n",
+			fmt.Fprintf(&b, "Found %d tool(s). Invoke deferred tools with %s({\"tool_name\":\"<name>\",\"params\":{...}}) (or call direct tools directly):\n",
 				len(matches), ExecuteExtraToolName)
 			for _, t := range matches {
 				schemaJSON, _ := json.Marshal(t.InputSchema())
-				fmt.Fprintf(&b, "\n## %s\n%s\nparams schema: %s\n", t.Name(), t.Description(), string(schemaJSON))
+				note := ""
+				if !deferredSet[t.Name()] {
+					note = " (already directly callable — call directly or via " + ExecuteExtraToolName + ")"
+				}
+				fmt.Fprintf(&b, "\n## %s%s\n%s\nparams schema: %s\n", t.Name(), note, t.Description(), string(schemaJSON))
 			}
 			return Text(b.String()), nil
 		},

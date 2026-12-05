@@ -633,28 +633,51 @@ class Provisioner:
         data = None
         # 1. Permanent AK/SK path via official `vs api adb` (request 7-day / 10080-min TTL)
         if self.vs_cli:
-            try:
-                cli_res = self._vs_cli_json([
-                    "api", "adb", "--params",
-                    json.dumps({"padCode": pad_code, "enable": True, "expireMinutes": 10080}),
-                ], timeout=30)
-                if isinstance(cli_res, dict) and cli_res.get("status") == "succeeded":
-                    d = cli_res.get("data")
-                    if isinstance(d, list) and d:
-                        d = d[0]
-                    if isinstance(d, dict) and d.get("command") and d.get("key"):
-                        data = d
-            except Exception as exc:
-                self.log("vs api adb fallback for %s: %s" % (pad_code, exc))
+            for attempt in range(2):
+                try:
+                    cli_res = self._vs_cli_json([
+                        "api", "adb", "--params",
+                        json.dumps({"padCode": pad_code, "enable": True, "expireMinutes": 10080}),
+                    ], timeout=30)
+                    if isinstance(cli_res, dict) and cli_res.get("status") == "succeeded":
+                        d = cli_res.get("data")
+                        if isinstance(d, list) and d:
+                            d = d[0]
+                        if isinstance(d, dict) and d.get("command") and d.get("key"):
+                            data = d
+                            break
+                except Exception as exc:
+                    self.log("vs api adb attempt %d for %s: %s" % (attempt + 1, pad_code, exc))
+                if data is None and attempt == 0:
+                    # VSPhone API returns empty/incomplete data when online ADB is off on the pad;
+                    # enable it automatically via open-online-adb and retry once.
+                    try:
+                        self._vs_cli_json([
+                            "api", "open-online-adb", "--params",
+                            json.dumps({"padCodes": [pad_code], "openStatus": 1}),
+                        ], timeout=25)
+                        time.sleep(2.0)
+                    except Exception as exc:
+                        self.log("vs api open-online-adb for %s: %s" % (pad_code, exc))
 
         # 2. Web token fallback if `vs` CLI unavailable or returned incomplete data
         if data is None:
             if not (self.vsphone_account.get("token") or "").strip():
                 raise RuntimeError("vs api adb returned incomplete credentials for %s and no web token fallback set" % pad_code)
             res = self._vsphone_api_call("userEquipment/padAdb", {"padCode": pad_code, "enabled": True})
-            if res.get("code") != 200 or not isinstance(res.get("data"), dict):
+            d = res.get("data") if isinstance(res, dict) else None
+            if res.get("code") == 200 and (not isinstance(d, dict) or not (d.get("command") or "").strip() or not (d.get("key") or "").strip()):
+                # Auto-enable online ADB on pads where VSPhone returned code=200 with empty data, then retry once.
+                try:
+                    self._vsphone_api_call("userEquipment/openOnlineAdb", {"padCodes": [pad_code], "openStatus": 1})
+                    time.sleep(2.0)
+                    res = self._vsphone_api_call("userEquipment/padAdb", {"padCode": pad_code, "enabled": True})
+                    d = res.get("data") if isinstance(res, dict) else None
+                except Exception as exc:
+                    self.log("vsphone openOnlineAdb retry for %s: %s" % (pad_code, exc))
+            if res.get("code") != 200 or not isinstance(d, dict):
                 raise RuntimeError("vsphone padAdb failed for %s (code=%s msg=%s)" % (pad_code, res.get("code"), res.get("msg")))
-            data = res["data"]
+            data = d
 
         raw_cmd = (data.get("command") or "").strip()
         key = (data.get("key") or "").strip()

@@ -20,6 +20,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	actool "obsidra-sdk/tool"
@@ -651,6 +652,97 @@ func waitForCDPVersionReady(ctx context.Context, bridgeAddr string, maxWait time
 	return "", false
 }
 
+type cloudDeviceLeaseInfo struct {
+	ID             string
+	Serial         string
+	LeasedBy       string
+	TunnelAlive    bool
+	Region         string
+	AndroidVersion string
+	PublicIP       string
+}
+
+func fetchCloudDeviceLease(ctx context.Context, base, token, devID string) (cloudDeviceLeaseInfo, bool) {
+	devID = strings.TrimSpace(devID)
+	if devID == "" {
+		return cloudDeviceLeaseInfo{}, false
+	}
+	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, strings.TrimRight(base, "/")+"/health", nil)
+	if err != nil {
+		return cloudDeviceLeaseInfo{}, false
+	}
+	if token != "" {
+		req.Header.Set("X-Obsidra-Device-Token", token)
+	}
+	resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
+	if err != nil {
+		return cloudDeviceLeaseInfo{}, false
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	var h struct {
+		CloudDevices []struct {
+			ID             string `json:"id"`
+			PadCode        string `json:"pad_code"`
+			Serial         string `json:"serial"`
+			LeasedBy       string `json:"leased_by"`
+			TunnelAlive    bool   `json:"tunnel_alive"`
+			Region         string `json:"region"`
+			AndroidVersion string `json:"android_version"`
+			Meta           struct {
+				PublicIP string `json:"public_ip"`
+			} `json:"meta"`
+		} `json:"cloud_devices"`
+	}
+	if json.Unmarshal(raw, &h) != nil {
+		return cloudDeviceLeaseInfo{}, false
+	}
+	for _, d := range h.CloudDevices {
+		if strings.EqualFold(strings.TrimSpace(d.ID), devID) || strings.EqualFold(strings.TrimSpace(d.PadCode), devID) {
+			return cloudDeviceLeaseInfo{
+				ID:             strings.TrimSpace(d.ID),
+				Serial:         strings.TrimSpace(d.Serial),
+				LeasedBy:       strings.TrimSpace(d.LeasedBy),
+				TunnelAlive:    d.TunnelAlive,
+				Region:         strings.TrimSpace(d.Region),
+				AndroidVersion: strings.TrimSpace(d.AndroidVersion),
+				PublicIP:       strings.TrimSpace(d.Meta.PublicIP),
+			}, true
+		}
+	}
+	return cloudDeviceLeaseInfo{}, false
+}
+
+// stealthDeviceLocks serializes concurrent android_stealth_browse calls that
+// target the same explicit cloud device_id so sibling workers on the same task
+// queue cleanly instead of hitting HTTP 500 "(in-flight)" lease collisions.
+var (
+	stealthDevLockMu sync.Mutex
+	stealthDevLocks  = map[string]chan struct{}{}
+)
+
+func acquireStealthDeviceLock(ctx context.Context, devID string) (func(), error) {
+	key := strings.ToUpper(strings.TrimSpace(devID))
+	if key == "" {
+		return func() {}, nil
+	}
+	stealthDevLockMu.Lock()
+	sem, ok := stealthDevLocks[key]
+	if !ok {
+		sem = make(chan struct{}, 1)
+		stealthDevLocks[key] = sem
+	}
+	stealthDevLockMu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 // RunAndroidStealthBrowse leases an idle VSPhone cloud device (using its clean
 // mobile/ISP IP — NO datacenter proxy!), bridges @chrome_devtools_remote over
 // ADB, drives real Android Chrome via Playwright CDP, and returns rendered DOM,
@@ -671,48 +763,86 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 	if base == "" {
 		return nil, errors.New("host device agent is not configured for VSPhone cloud devices")
 	}
-	// Lease an ISOLATED idle cloud phone using a unique stealth lease ID so
-	// android_stealth_browse NEVER steals or disconnects a pad currently leased
-	// by mobile_pentest for the same task!
-	leaseOwner := stealthLeaseOwner(taskRef)
-	normRegion := normalizeCloudRegion(req.Region)
-	devReq := mobileDeviceRequest{
-		TaskID:   leaseOwner,
-		Prefer:   "cloud",
-		DeviceID: strings.TrimSpace(req.DeviceID),
-		Region:   normRegion,
-	}
-	out, statusCode, raw, err := callDeviceAgentEnsure(ctx, base, token, devReq)
-	if err != nil {
-		return nil, err
-	}
-	// If the caller asked for a specific country/region to bypass a geo-block and no
-	// pad matched, NEVER silently fall back to a different country (e.g. Hong Kong) —
-	// report the exact available regions in the fleet so the caller can switch cleanly.
-	if (statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "") &&
-		devReq.Region != "" && devReq.DeviceID == "" {
-		regs := fetchCloudFleetRegions(ctx, base, token)
-		return nil, fmt.Errorf("no idle cloud phone in region %q (available cloud fleet regions right now: %s — pass one of these in region= or omit region)",
-			devReq.Region, formatCloudRegionSummary(regs))
-	}
-	if statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "" {
-		msg := strings.TrimSpace(out.Error)
-		if msg == "" {
-			msg = strings.TrimSpace(string(raw))
+
+	explicitDevID := strings.TrimSpace(req.DeviceID)
+	if explicitDevID != "" {
+		unlock, lerr := acquireStealthDeviceLock(ctx, explicitDevID)
+		if lerr != nil {
+			return nil, fmt.Errorf("waiting for cloud device %s: %w", explicitDevID, lerr)
 		}
-		return nil, fmt.Errorf("failed to lease VSPhone cloud device (HTTP %d): %s", statusCode, msg)
+		defer unlock()
 	}
-	serial := strings.TrimSpace(out.Serial)
-	devID := strings.TrimSpace(out.DeviceID)
-	if !req.KeepConnected {
-		defer func() {
-			dctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-			defer cancel()
-			_, _, _ = s.forwardDeviceAgentJSON(dctx, http.MethodPost, "/cloud/disconnect", map[string]any{
-				"id":     devID,
-				"serial": serial,
-			}, 15*time.Second)
-		}()
+
+	// If the caller explicitly targeted a device_id that is ALREADY leased by
+	// THIS SAME task (e.g. a pad holding an active logged-in Chrome session from
+	// mobile_ensure_device or a prior keep_connected browse), reuse its live ADB
+	// tunnel directly and NEVER disconnect/release it on exit.
+	var (
+		serial                string
+		devID                 string
+		borrowedExistingLease bool
+		out                   mobileDeviceResponse
+	)
+	if explicitDevID != "" && strings.TrimSpace(req.TaskID) != "" {
+		if info, ok := fetchCloudDeviceLease(ctx, base, token, explicitDevID); ok &&
+			info.TunnelAlive && info.Serial != "" && info.LeasedBy == taskRef {
+			serial = info.Serial
+			devID = info.ID
+			borrowedExistingLease = true
+			out.Meta = map[string]any{
+				"region":          info.Region,
+				"android_version": info.AndroidVersion,
+				"public_ip":       info.PublicIP,
+			}
+		}
+	}
+
+	if !borrowedExistingLease {
+		// Lease an ISOLATED idle cloud phone using a unique stealth lease ID so
+		// android_stealth_browse NEVER steals or disconnects a pad currently leased
+		// by another task or by mobile_pentest without an explicit same-task target.
+		leaseOwner := stealthLeaseOwner(taskRef)
+		normRegion := normalizeCloudRegion(req.Region)
+		devReq := mobileDeviceRequest{
+			TaskID:   leaseOwner,
+			Prefer:   "cloud",
+			DeviceID: explicitDevID,
+			Region:   normRegion,
+		}
+		var statusCode int
+		var raw []byte
+		out, statusCode, raw, err = callDeviceAgentEnsure(ctx, base, token, devReq)
+		if err != nil {
+			return nil, err
+		}
+		// If the caller asked for a specific country/region to bypass a geo-block and no
+		// pad matched, NEVER silently fall back to a different country (e.g. Hong Kong) —
+		// report the exact available regions in the fleet so the caller can switch cleanly.
+		if (statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "") &&
+			devReq.Region != "" && devReq.DeviceID == "" {
+			regs := fetchCloudFleetRegions(ctx, base, token)
+			return nil, fmt.Errorf("no idle cloud phone in region %q (available cloud fleet regions right now: %s — pass one of these in region= or omit region)",
+				devReq.Region, formatCloudRegionSummary(regs))
+		}
+		if statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "" {
+			msg := strings.TrimSpace(out.Error)
+			if msg == "" {
+				msg = strings.TrimSpace(string(raw))
+			}
+			return nil, fmt.Errorf("failed to lease VSPhone cloud device (HTTP %d): %s", statusCode, msg)
+		}
+		serial = strings.TrimSpace(out.Serial)
+		devID = strings.TrimSpace(out.DeviceID)
+		if !req.KeepConnected {
+			defer func() {
+				dctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				_, _, _ = s.forwardDeviceAgentJSON(dctx, http.MethodPost, "/cloud/disconnect", map[string]any{
+					"id":     devID,
+					"serial": serial,
+				}, 15*time.Second)
+			}()
+		}
 	}
 
 	sockName, err := waitForAndroidChromeDevToolsSocket(ctx, serial)

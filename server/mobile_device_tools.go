@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
 	actool "obsidra-sdk/tool"
+	"obsidra/runctx"
 )
 
 // Device lifecycle tools. The operator does not open or close emulators or SSH tunnels,
@@ -24,7 +26,7 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 	return wrTool("mobile_ensure_device",
 		"Get a ready Android device without any operator action: the platform connects a real ARM64 cloud device from the synced fleet (self-healing SSH->ADB tunnel with automatic 24h refresh, adb reverse proxy, Android 10-17 system CA install, and Frida server bootstrap) or falls back to a local emulator when prefer=local, installs the artifact named in the task description, and returns the exact adb serial, proxy, CA, and Frida details.",
 		objSchema(map[string]any{
-			"task_id":         strParam("current task id (from the task context)"),
+			"task_id":         strParam("optional: current task id (auto-filled from the active task context when omitted)"),
 			"app":             strParam("optional: package name or APK/IPA path or URL; omit to use the mobile target named in this task's description"),
 			"prefer":          strParam("optional: cloud (default when configured), auto, or local"),
 			"device_id":       strParam("optional: explicit registered cloud pad_code / device id to attach"),
@@ -32,7 +34,7 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 			"region":          strParam("optional: preferred region/country from the fleet (e.g. HK, VN, KR, GB)"),
 			"bootstrap_mitm":  map[string]any{"type": "boolean", "description": "optional (default false): root + install Obsidra's CA into the Android SYSTEM trust store. Needed only for HTTPS inspection of apps that do not trust user CAs (targetSdk >= 24). Rooting trips root/tamper detection in hardened apps, so request it deliberately; proxy-only capture already covers cleartext APIs."},
 			"bootstrap_frida": map[string]any{"type": "boolean", "description": "optional (default false): start cached frida-server and forward it to host.docker.internal:<port>. Requires root and leaves detectable artifacts; enable only for instrumentation/pinning work."},
-		}, "task_id"),
+		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				TaskID         string `json:"task_id"`
@@ -49,7 +51,12 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 			}
 			taskID := strings.TrimSpace(a.TaskID)
 			if taskID == "" {
-				return actool.Errorf("task_id is required"), nil
+				if tid := runctx.From(ctx).TaskID; tid > 0 {
+					taskID = strconv.FormatInt(tid, 10)
+				}
+			}
+			if taskID == "" {
+				return actool.Errorf("task_id is required when called outside a task context"), nil
 			}
 			app := strings.TrimSpace(a.App)
 			if app == "" {
@@ -195,11 +202,11 @@ func (s *Server) toolMobileShutdownDevice() actool.CoreTool {
 	return wrTool("mobile_shutdown_device",
 		"Release the Android device the platform provisioned for this task. On cloud real devices this clears proxy/reverse rules, stops frida-server, releases the lease, and closes the SSH tunnel without destroying the remote VM. On local emulators it stops the emulator. Use it when mobile work is finished.",
 		objSchema(map[string]any{
-			"task_id":         strParam("current task id"),
+			"task_id":         strParam("optional: current task id (auto-filled from the active task context when omitted)"),
 			"serial":          strParam("adb serial returned by mobile_ensure_device"),
 			"cleanup_package": strParam("optional: package name whose app data should be cleared on release"),
 			"reason":          strParam("optional: why the device can be released"),
-		}, "task_id", "serial"),
+		}, "serial"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				TaskID         string `json:"task_id"`
@@ -214,7 +221,13 @@ func (s *Server) toolMobileShutdownDevice() actool.CoreTool {
 			if serial == "" {
 				return actool.Errorf("serial is required"), nil
 			}
-			relResp, err := s.releaseMobileDeviceWithDetails(ctx, serial, strings.TrimSpace(a.TaskID), strings.TrimSpace(a.CleanupPackage))
+			taskID := strings.TrimSpace(a.TaskID)
+			if taskID == "" {
+				if tid := runctx.From(ctx).TaskID; tid > 0 {
+					taskID = strconv.FormatInt(tid, 10)
+				}
+			}
+			relResp, err := s.releaseMobileDeviceWithDetails(ctx, serial, taskID, strings.TrimSpace(a.CleanupPackage))
 			if err != nil {
 				return actool.Errorf("releasing the device: " + err.Error()), nil
 			}

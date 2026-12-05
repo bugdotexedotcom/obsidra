@@ -210,6 +210,48 @@ class TestDeviceAgentCloud(unittest.TestCase):
         self.assertEqual(p.cloud_devices["PAD_HK_16"]["meta"]["phone_number"], "+85245710003")
         self.assertEqual(p.cloud_devices["PAD_HK_16"]["ssh_key"], "REFRESHED_24H_KEY==")
 
+    def test_pad_adb_empty_200_auto_enables_open_online_adb_and_retries(self):
+        p = self._make_prov()
+        p.vs_cli = None
+        p.vsphone_account = {"token": "eyJhbGciOiJIUzI1NiJ9.fake.token"}
+        p.register_cloud_device({
+            "id": "PAD_ADB_OFF",
+            "pad_code": "PAD_ADB_OFF",
+            "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 61111:localhost:1 -Nf",
+            "ssh_key": "OLD==",
+            "expire_at": "2020-01-01 00:00:00",
+        })
+        calls = []
+        pad_adb_count = {"n": 0}
+
+        def fake_vs(path, body):
+            calls.append((path, body))
+            if path == "userEquipment/padAdb":
+                pad_adb_count["n"] += 1
+                if pad_adb_count["n"] == 1:
+                    return {"code": 200, "msg": "success", "data": None}
+                return {
+                    "code": 200,
+                    "data": {
+                        "command": "ssh -oStrictHostKeyChecking=accept-new s@129.227.134.130 -p 1824 -L 63832:localhost:1 -Nf",
+                        "key": "ENABLED_KEY==",
+                        "expireTime": "2026-12-06 15:00:00",
+                    },
+                }
+            if path == "userEquipment/openOnlineAdb":
+                return {"code": 200, "msg": "success"}
+            if path == "utils/padInfo":
+                return {"code": 200, "data": {}}
+            raise AssertionError("unexpected path: " + path)
+
+        with patch.object(p, "_vsphone_api_call", side_effect=fake_vs), \
+             patch.object(device_agent.time, "sleep", return_value=None):
+            p._refresh_cloud_device_locked("PAD_ADB_OFF")
+
+        self.assertIn(("userEquipment/openOnlineAdb", {"padCodes": ["PAD_ADB_OFF"], "openStatus": 1}), calls)
+        self.assertEqual(pad_adb_count["n"], 2)
+        self.assertEqual(p.cloud_devices["PAD_ADB_OFF"]["ssh_key"], "ENABLED_KEY==")
+
     def test_shutdown_all_tunnels_terminates_all_managed_ssh_procs(self):
         p = self._make_prov()
         p1, p2 = MagicMock(), MagicMock()

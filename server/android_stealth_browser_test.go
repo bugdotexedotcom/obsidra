@@ -185,3 +185,54 @@ func TestWaitForCDPVersionReadyExtractsWSPath(t *testing.T) {
 		t.Fatalf("waitForCDPVersionReady = (%q, %v), want (/devtools/browser/abc-123, true)", wsPath, ok)
 	}
 }
+
+func TestFetchCloudDeviceLeaseMatchesSameTaskAndSerializesLock(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			w.WriteHeader(404)
+			return
+		}
+		_, _ = w.Write([]byte(`{"cloud_devices":[{"id":"APP5BT4QV7NIUK9N","pad_code":"APP5BT4QV7NIUK9N","serial":"localhost:62529","leased_by":"8","tunnel_alive":true,"region":"Hong Kong","android_version":"14","meta":{"public_ip":"1.2.3.4"}}]}`))
+	}))
+	defer srv.Close()
+
+	info, ok := fetchCloudDeviceLease(context.Background(), srv.URL, "", "APP5BT4QV7NIUK9N")
+	if !ok || !info.TunnelAlive || info.Serial != "localhost:62529" || info.LeasedBy != "8" {
+		t.Fatalf("unexpected lease info: %+v ok=%v", info, ok)
+	}
+
+	unlock1, err := acquireStealthDeviceLock(context.Background(), "APP5BT4QV7NIUK9N")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctxShort, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	if _, err := acquireStealthDeviceLock(ctxShort, "APP5BT4QV7NIUK9N"); err == nil {
+		t.Fatal("expected second concurrent lock on same device to wait until context expiry")
+	}
+	unlock1()
+	unlock2, err := acquireStealthDeviceLock(context.Background(), "APP5BT4QV7NIUK9N")
+	if err != nil {
+		t.Fatalf("expected lock acquisition after release: %v", err)
+	}
+	unlock2()
+}
+
+func TestMobileEnsureDeviceSchemaMakesTaskIDOptional(t *testing.T) {
+	tool := (&Server{}).toolMobileEnsureDevice()
+	schema := tool.InputSchema()
+	if reqs, ok := schema["required"].([]string); ok {
+		for _, r := range reqs {
+			if r == "task_id" {
+				t.Fatal("mobile_ensure_device schema must not require task_id (auto-filled from runctx)")
+			}
+		}
+	}
+	if reqs, ok := schema["required"].([]any); ok {
+		for _, r := range reqs {
+			if s, _ := r.(string); s == "task_id" {
+				t.Fatal("mobile_ensure_device schema must not require task_id (auto-filled from runctx)")
+			}
+		}
+	}
+}

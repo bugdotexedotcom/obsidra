@@ -72,12 +72,17 @@ func TestSearchExtraTools(t *testing.T) {
 	if !strings.Contains(r.Content[0].Text, "## echo") {
 		t.Fatalf("keyword search failed:\n%s", r.Content[0].Text)
 	}
-	// non-deferred name → not found (registry has it but it is not in deferred list)
+	// non-deferred direct tool in registry surfaces with a clear "already directly callable"
+	// note so models searching SearchExtraTools("android_stealth_browse") never think it's missing.
 	reg2 := NewRegistry(echoTool())
 	search2 := NewSearchExtraTools(reg2, []string{"other"})
 	r, _ = search2.Call(context.Background(), json.RawMessage(`{"query":"select:echo"}`), nil)
+	if !strings.Contains(r.Content[0].Text, "## echo") || !strings.Contains(r.Content[0].Text, "already directly callable") {
+		t.Fatalf("direct tool should surface with direct-callable note:\n%s", r.Content[0].Text)
+	}
+	r, _ = search2.Call(context.Background(), json.RawMessage(`{"query":"select:nonexistent"}`), nil)
 	if !strings.Contains(r.Content[0].Text, "No matching") {
-		t.Fatalf("non-deferred should not surface:\n%s", r.Content[0].Text)
+		t.Fatalf("unknown tool should still return no match:\n%s", r.Content[0].Text)
 	}
 }
 
