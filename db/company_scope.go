@@ -100,9 +100,15 @@ func ParseScopeInput(input ScopeInput) (ParsedScope, error) {
 		if err != nil {
 			return rule, err
 		}
-		if rule.Kind != kind {
+		// A bare IP and its /32 (or /128) network are the same rule in two
+		// spellings: ip and cidr rules carry only a Net and are stored and
+		// matched together, so either requested kind accepts either
+		// classification. Only a genuinely different shape (a domain where an
+		// IP was asked for, or the reverse) is a validation error.
+		if rule.Kind != kind && (kind == "domain" || rule.Domain != "" || rule.Net == "") {
 			return ParsedScope{Kind: kind, Raw: raw}, fmt.Errorf("%q is not a valid %s scope", raw, kind)
 		}
+		rule.Kind = kind
 		return rule, nil
 	case "icp":
 		value := NormalizeICP(raw)

@@ -230,6 +230,44 @@ func TestParseStructuredCompanyScope(t *testing.T) {
 	}
 }
 
+// TestParseStructuredCompanyScopeIPCIDRSpellings pins the round-trip that broke
+// program scope imports: a bare IP parsed to Kind=ip with Net=<ip>/32, and
+// feeding that Net back with Kind=ip failed because /32 classifies as cidr.
+// ip and cidr are one storage shape, so either spelling validates as either kind.
+func TestParseStructuredCompanyScopeIPCIDRSpellings(t *testing.T) {
+	ipFromBare, err := ParseScopeInput(ScopeInput{Kind: "ip", Value: "10.72.218.66"})
+	if err != nil {
+		t.Fatalf("bare ip: %v", err)
+	}
+	if ipFromBare.Kind != "ip" || ipFromBare.Net != "10.72.218.66/32" {
+		t.Fatalf("bare ip = %+v", ipFromBare)
+	}
+	ipFromCIDR, err := ParseScopeInput(ScopeInput{Kind: "ip", Value: "10.72.218.66/32"})
+	if err != nil {
+		t.Fatalf("ip with /32: %v", err)
+	}
+	if ipFromCIDR.Kind != "ip" || ipFromCIDR.Net != "10.72.218.66/32" {
+		t.Fatalf("ip with /32 = %+v", ipFromCIDR)
+	}
+	cidrFromBare, err := ParseScopeInput(ScopeInput{Kind: "cidr", Value: "10.72.218.66"})
+	if err != nil {
+		t.Fatalf("cidr bare ip: %v", err)
+	}
+	if cidrFromBare.Kind != "cidr" || cidrFromBare.Net != "10.72.218.66/32" {
+		t.Fatalf("cidr bare ip = %+v", cidrFromBare)
+	}
+	cidr, err := ParseScopeInput(ScopeInput{Kind: "cidr", Value: "10.72.0.0/16"})
+	if err != nil {
+		t.Fatalf("cidr: %v", err)
+	}
+	if cidr.Kind != "cidr" || cidr.Net != "10.72.0.0/16" {
+		t.Fatalf("cidr = %+v", cidr)
+	}
+	if _, err := ParseScopeInput(ScopeInput{Kind: "cidr", Value: "example.com"}); err == nil {
+		t.Fatal("typed cidr accepted a domain")
+	}
+}
+
 func TestCompanyICPAttribution(t *testing.T) {
 	d, err := Open(testDSN(t))
 	if err != nil {
