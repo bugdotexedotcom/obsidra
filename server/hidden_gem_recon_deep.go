@@ -402,6 +402,7 @@ func (s *Server) reconActionDorkRecon(ctx context.Context, taskID int64, rootDom
 		subs = append(subs, h)
 	}
 	sort.Strings(subs)
+	persisted := autoPersistReconSubdomains(s.reconAssetStoreForTask(taskID), taskID, reconSubdomainObservationsFromHosts(subs))
 
 	note := ""
 	if engine == "" {
@@ -409,16 +410,17 @@ func (s *Server) reconActionDorkRecon(ctx context.Context, taskID int64, rootDom
 	}
 
 	return map[string]any{
-		"action":                "dork_recon",
-		"root_domain":           rootLow,
-		"search_engine_used":    engine,
-		"queries_planned":       len(queries),
-		"discovered_subdomains": subs,
-		"in_scope_hits":         inScopeHits,
-		"external_saas_leads":   externalLeads,
-		"wayback_high_signal":   waybackURLs,
-		"engine_errors":         engineErrors,
-		"note":                  note,
+		"action":                    "dork_recon",
+		"root_domain":               rootLow,
+		"search_engine_used":        engine,
+		"queries_planned":           len(queries),
+		"discovered_subdomains":     subs,
+		"in_scope_hits":             inScopeHits,
+		"external_saas_leads":       externalLeads,
+		"wayback_high_signal":       waybackURLs,
+		"engine_errors":             engineErrors,
+		"note":                      note,
+		"auto_persisted_subdomains": persisted,
 	}, nil
 }
 
@@ -844,23 +846,29 @@ func (s *Server) reconActionEstatePivot(ctx context.Context, taskID int64, rootD
 		passiveSubs = passiveSubs[:300]
 	}
 
+	estateHosts := make([]string, 0, len(passiveSubs)+len(cspDomains))
+	estateHosts = append(estateHosts, passiveSubs...)
+	estateHosts = append(estateHosts, cspDomains...)
+	persisted := autoPersistReconSubdomains(s.reconAssetStoreForTask(taskID), taskID, reconSubdomainObservationsFromHosts(estateHosts))
+
 	return map[string]any{
-		"action":           "estate_pivot",
-		"root_domain":      rootLow,
-		"csp_domains":      cspDomains,
-		"gtm_ids":          gtmIDs,
-		"ga4_ids":          ga4IDs,
-		"ua_ids":           uaIDs,
-		"aw_ids":           awIDs,
-		"gtm_containers":   gtmContainers,
-		"gtm_fofa_pivot":   gtmFOFAPivot,
-		"spf_ip4_cidrs":    spfCIDRs,
-		"spf_includes":     spfIncludes,
-		"dmarc_domains":    dmarcDomains,
-		"nameservers":      nameservers,
-		"axfr_vulnerable":  axfrHits,
-		"ptr_reverse_dns":  ptrMap,
-		"otx_hackertarget": passiveSubs,
+		"action":                    "estate_pivot",
+		"root_domain":               rootLow,
+		"csp_domains":               cspDomains,
+		"gtm_ids":                   gtmIDs,
+		"ga4_ids":                   ga4IDs,
+		"ua_ids":                    uaIDs,
+		"aw_ids":                    awIDs,
+		"gtm_containers":            gtmContainers,
+		"gtm_fofa_pivot":            gtmFOFAPivot,
+		"spf_ip4_cidrs":             spfCIDRs,
+		"spf_includes":              spfIncludes,
+		"dmarc_domains":             dmarcDomains,
+		"nameservers":               nameservers,
+		"axfr_vulnerable":           axfrHits,
+		"ptr_reverse_dns":           ptrMap,
+		"otx_hackertarget":          passiveSubs,
+		"auto_persisted_subdomains": persisted,
 	}, nil
 }
 
@@ -1040,19 +1048,19 @@ type assetRankInput struct {
 }
 
 type rankedAssetItem struct {
-	URL             string   `json:"url"`
-	Host            string   `json:"host"`
-	Status          int      `json:"status"`
-	Title           string   `json:"title,omitempty"`
-	Server          string   `json:"server,omitempty"`
-	BodyBytes       int      `json:"body_bytes"`
-	CDNFronted      bool     `json:"cdn_fronted"`
-	CDNVendor       string   `json:"cdn_vendor,omitempty"`
-	ClusterSize     int      `json:"cluster_size"`
-	IsOddOneOut     bool     `json:"is_odd_one_out"`
-	RaritySignals   []string `json:"rarity_signals,omitempty"`
-	PriorityScore   int      `json:"priority_score"`
-	Source          string   `json:"source,omitempty"`
+	URL           string   `json:"url"`
+	Host          string   `json:"host"`
+	Status        int      `json:"status"`
+	Title         string   `json:"title,omitempty"`
+	Server        string   `json:"server,omitempty"`
+	BodyBytes     int      `json:"body_bytes"`
+	CDNFronted    bool     `json:"cdn_fronted"`
+	CDNVendor     string   `json:"cdn_vendor,omitempty"`
+	ClusterSize   int      `json:"cluster_size"`
+	IsOddOneOut   bool     `json:"is_odd_one_out"`
+	RaritySignals []string `json:"rarity_signals,omitempty"`
+	PriorityScore int      `json:"priority_score"`
+	Source        string   `json:"source,omitempty"`
 }
 
 func assetFingerprintClusterKey(a assetRankInput) string {
@@ -1275,12 +1283,37 @@ ORDER BY a.id DESC LIMIT 40`, taskID)
 			topOdd = append(topOdd, r)
 		}
 	}
+	svcObs := make([]reconServiceObservation, 0, len(snaps))
+	for _, snap := range snaps {
+		if snap.URL == "" || snap.Status <= 0 {
+			continue
+		}
+		sc := snap.Status
+		cl := int64(snap.BodyBytes)
+		var techs []string
+		if snap.Server != "" {
+			techs = append(techs, snap.Server)
+		}
+		if snap.CDNVendor != "" {
+			techs = append(techs, snap.CDNVendor)
+		}
+		svcObs = append(svcObs, reconServiceObservation{
+			URL:           snap.URL,
+			StatusCode:    &sc,
+			ContentLength: &cl,
+			PageTitle:     snap.Title,
+			Technologies:  techs,
+		})
+	}
+	persistedSvcs := autoPersistReconHTTPServices(s.reconAssetStoreForTask(taskID), taskID, svcObs)
+
 	return map[string]any{
 		"action":                      "rank_assets",
 		"hosts_fingerprinted":         len(snaps),
 		"top_odd_one_out_gems":        topOdd,
 		"ranked_portfolio":            ranked,
 		"collapsed_template_clusters": collapsed,
+		"auto_persisted_services":     persistedSvcs,
 	}, nil
 }
 

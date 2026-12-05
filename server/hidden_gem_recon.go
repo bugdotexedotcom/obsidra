@@ -617,7 +617,7 @@ LIMIT 400`, taskID)
 	if len(candidates) > 0 {
 		if dnsxBin, err := exec.LookPath("dnsx"); err == nil {
 			dctx, cancel := context.WithTimeout(ctx, 60*time.Second)
-			cmd := exec.CommandContext(dctx, dnsxBin, "-silent", "-a", "-cname", "-resp", "-json", "-wd", rootDomain, "-t", "50", "-retry", "1")
+			cmd := exec.CommandContext(dctx, dnsxBin, "-silent", "-a", "-cname", "-resp", "-json", "-t", "50", "-retry", "1")
 			cmd.Stdin = strings.NewReader(strings.Join(candidates, "\n") + "\n")
 			out, _ := cmd.Output()
 			cancel()
@@ -639,15 +639,37 @@ LIMIT 400`, taskID)
 	}
 	sort.Strings(wcList)
 
+	// Persist only wildcard-filtered, task-authorized resolutions. Without this
+	// the model saw the hosts in JSON but had to re-type them into insert_assets,
+	// so large wildcard sweeps silently lost almost everything.
+	store := s.reconAssetStoreForTask(taskID)
+	observations := make([]reconSubdomainObservation, 0, len(live)+len(dangling))
+	for _, rec := range live {
+		observations = append(observations, reconSubdomainObservation{
+			Host:        rec.Host,
+			RecordType:  "A",
+			RecordValue: rec.A,
+		})
+	}
+	for _, hit := range dangling {
+		observations = append(observations, reconSubdomainObservation{
+			Host:        hit.Host,
+			RecordType:  "CNAME",
+			RecordValue: []string{hit.CNAME},
+		})
+	}
+	persisted := autoPersistReconSubdomains(store, taskID, observations)
+
 	return map[string]any{
-		"action":                  "permute",
-		"root_domain":             rootDomain,
-		"seeds_used":              len(seedLines),
-		"candidates_generated":    len(candidates),
-		"wildcard_ips_detected":   wcList,
-		"wildcard_hosts_filtered": wcDropped,
-		"novel_live_hosts":        live,
-		"dangling_cnames":         dangling,
+		"action":                    "permute",
+		"root_domain":               rootDomain,
+		"seeds_used":                len(seedLines),
+		"candidates_generated":      len(candidates),
+		"wildcard_ips_detected":     wcList,
+		"wildcard_hosts_filtered":   wcDropped,
+		"novel_live_hosts":          live,
+		"dangling_cnames":           dangling,
+		"auto_persisted_subdomains": persisted,
 	}, nil
 }
 
@@ -721,7 +743,7 @@ func (s *Server) reconActionPortsAndTLS(ctx context.Context, taskID int64, hosts
 	var openHostPorts []string
 	if naabuBin, err := exec.LookPath("naabu"); err == nil {
 		nctx, cancel := context.WithTimeout(ctx, 50*time.Second)
-		cmd := exec.CommandContext(nctx, naabuBin, "-silent", "-p", ports, "-rate", "200", "-timeout", "3000", "-retries", "1")
+		cmd := exec.CommandContext(nctx, naabuBin, "-silent", "-scan-type", "c", "-p", ports, "-rate", "200", "-timeout", "3000", "-retries", "1")
 		cmd.Stdin = strings.NewReader(strings.Join(allowedHosts, "\n") + "\n")
 		out, _ := cmd.Output()
 		cancel()
@@ -759,23 +781,65 @@ func (s *Server) reconActionPortsAndTLS(ctx context.Context, taskID int64, hosts
 
 	// Extract TLS SANs on port 443 across up to 12 authorized hosts.
 	tlsSANs := map[string][]string{}
+	var sanHosts []string
 	for i, h := range allowedHosts {
 		if i >= 12 || ctx.Err() != nil {
 			break
 		}
 		if sans := extractTLSSANs(ctx, h, 443); len(sans) > 0 {
 			tlsSANs[h] = sans
+			for _, san := range sans {
+				if !strings.HasPrefix(san, "*.") {
+					sanHosts = append(sanHosts, san)
+				}
+			}
 		}
 	}
 
+	store := s.reconAssetStoreForTask(taskID)
+	svcObs := make([]reconServiceObservation, 0, len(liveHTTP))
+	for _, row := range liveHTTP {
+		uStr, _ := row["url"].(string)
+		if uStr == "" {
+			continue
+		}
+		var scPtr *int
+		if scF, ok := row["status_code"].(float64); ok && scF > 0 {
+			sc := int(scF)
+			scPtr = &sc
+		}
+		title, _ := row["title"].(string)
+		var techs []string
+		if ws, _ := row["webserver"].(string); ws != "" {
+			techs = append(techs, ws)
+		}
+		if rawTechs, ok := row["tech"].([]any); ok {
+			for _, t := range rawTechs {
+				if ts, ok := t.(string); ok && ts != "" {
+					techs = append(techs, ts)
+				}
+			}
+		}
+		svcObs = append(svcObs, reconServiceObservation{
+			URL:          uStr,
+			StatusCode:   scPtr,
+			PageTitle:    sanitizeUntrustedShortText(title),
+			Technologies: techs,
+		})
+	}
+	persistedSvcs := autoPersistReconHTTPServices(store, taskID, svcObs)
+	persistedSubs := autoPersistReconSubdomains(store, taskID, reconSubdomainObservationsFromHosts(sanHosts))
+
 	return map[string]any{
-		"action":             "ports_and_tls",
-		"hosts_probed":       len(allowedHosts),
-		"skipped_out_scope":  skipped,
-		"ports_scanned":      ports,
-		"open_host_ports":    openHostPorts,
-		"live_http_services": liveHTTP,
-		"tls_sans":           tlsSANs,
+		"action":                    "ports_and_tls",
+		"hosts_probed":              len(allowedHosts),
+		"skipped_out_scope":         skipped,
+		"ports_scanned":             ports,
+		"open_host_ports":           openHostPorts,
+		"live_http_services":        liveHTTP,
+		"tls_sans":                  tlsSANs,
+		"auto_persisted_services":   persistedSvcs,
+		"auto_persisted_subdomains": persistedSubs,
 	}, nil
 }
 
@@ -1068,6 +1132,10 @@ JOIN assets a ON a.id = l.asset_id WHERE l.task_id = $1 AND a.domain <> ''`, tas
 			novelInScope = append(novelInScope, h)
 		}
 	}
+	// Persist every authorized novel subdomain into PostgreSQL assets BEFORE
+	// truncating the LLM JSON preview to 300 entries so large wildcard scopes
+	// populate the full Assets graph & wide_scope_triage automatically.
+	persisted := autoPersistReconSubdomains(s.reconAssetStoreForTask(taskID), taskID, reconSubdomainObservationsFromHosts(novelInScope))
 	if len(novelInScope) > 300 {
 		novelInScope = novelInScope[:300]
 	}
@@ -1080,6 +1148,7 @@ JOIN assets a ON a.id = l.asset_id WHERE l.task_id = $1 AND a.domain <> ''`, tas
 		"novel_in_scope_hosts":       novelInScope,
 		"already_known_count":        len(existingInScope),
 		"passive_out_of_scope_hosts": passiveOther,
+		"auto_persisted_subdomains":  persisted,
 	}, nil
 }
 
@@ -1223,6 +1292,7 @@ func (s *Server) reconActionTHCLookup(ctx context.Context, taskID int64, target 
 	classify(cnHosts)
 	sort.Strings(inScope)
 	sort.Strings(passiveOther)
+	persisted := autoPersistReconSubdomains(s.reconAssetStoreForTask(taskID), taskID, reconSubdomainObservationsFromHosts(inScope))
 	if len(inScope) > 300 {
 		inScope = inScope[:300]
 	}
@@ -1239,6 +1309,7 @@ func (s *Server) reconActionTHCLookup(ctx context.Context, taskID int64, target 
 		"in_scope_hosts":             inScope,
 		"cname_hosts":                cnHosts,
 		"passive_out_of_scope_hosts": passiveOther,
+		"auto_persisted_subdomains":  persisted,
 	}, nil
 }
 
@@ -1462,6 +1533,38 @@ func vhostDiffersFromBaseline(fp vhostProbeFingerprint, baselines []vhostProbeFi
 	return true
 }
 
+// newVhostProbeHTTPClient clones an existing client for one virtual-host probe.
+// Bare origin IPs commonly present a certificate for the hosted name, so this
+// narrow probe path disables chain verification and sets SNI to the candidate
+// vhost. Callers must keep this helper scoped to authorized vhost probing; the
+// normal HTTP workbench continues to use strict certificate verification.
+func newVhostProbeHTTPClient(base *http.Client, serverName string) *http.Client {
+	if base == nil {
+		base = &http.Client{}
+	}
+	clone := *base
+	var tr *http.Transport
+	switch t := base.Transport.(type) {
+	case *http.Transport:
+		tr = t.Clone()
+	case nil:
+		tr = http.DefaultTransport.(*http.Transport).Clone()
+	default:
+		return &clone
+	}
+	var tlsCfg *tls.Config
+	if tr.TLSClientConfig != nil {
+		tlsCfg = tr.TLSClientConfig.Clone()
+	} else {
+		tlsCfg = &tls.Config{MinVersion: tls.VersionTLS12}
+	}
+	tlsCfg.InsecureSkipVerify = true
+	tlsCfg.ServerName = strings.TrimSpace(serverName)
+	tr.TLSClientConfig = tlsCfg
+	clone.Transport = tr
+	return &clone
+}
+
 func (s *Server) reconActionVhostAndCNAME(ctx context.Context, taskID int64, targetURL, rootDomain string, prefixes []string) (map[string]any, error) {
 	targetURL = strings.TrimSpace(targetURL)
 	rootDomain = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rootDomain), "*."))
@@ -1474,13 +1577,19 @@ func (s *Server) reconActionVhostAndCNAME(ctx context.Context, taskID int64, tar
 	if len(prefixes) == 0 {
 		prefixes = defaultVhostPrefixes
 	}
-	client := s.buildWorkbenchHTTPClient(taskID, nil, false, 10*time.Second)
+	baseClient := s.buildWorkbenchHTTPClient(taskID, nil, false, 10*time.Second)
 	ua := s.taskUserAgent(taskID)
 
 	// Calibrate default vhost baseline using 2 random nonexistent Host headers.
+	// Each probe gets its own SNI server name so a bare origin IP can route to
+	// the same virtual host the Host header is asking for.
 	var baselines []vhostProbeFingerprint
 	for i := 0; i < 2; i++ {
-		if fp, _, err := probeVhostOne(ctx, client, targetURL, randomCanaryLabel()+"."+rootDomain, ua); err == nil {
+		canary := randomCanaryLabel() + "." + rootDomain
+		client := newVhostProbeHTTPClient(baseClient, canary)
+		fp, _, err := probeVhostOne(ctx, client, targetURL, canary, ua)
+		client.CloseIdleConnections()
+		if err == nil {
 			baselines = append(baselines, fp)
 		}
 	}
@@ -1500,7 +1609,9 @@ func (s *Server) reconActionVhostAndCNAME(ctx context.Context, taskID int64, tar
 				continue
 			}
 		}
+		client := newVhostProbeHTTPClient(baseClient, candHost)
 		fp, loc, err := probeVhostOne(ctx, client, targetURL, candHost, ua)
+		client.CloseIdleConnections()
 		if err != nil {
 			continue
 		}
@@ -1514,13 +1625,21 @@ func (s *Server) reconActionVhostAndCNAME(ctx context.Context, taskID int64, tar
 			})
 		}
 	}
+	var discoveredHosts []string
+	for _, row := range discovered {
+		if h, _ := row["host"].(string); h != "" {
+			discoveredHosts = append(discoveredHosts, h)
+		}
+	}
+	persisted := autoPersistReconSubdomains(s.reconAssetStoreForTask(taskID), taskID, reconSubdomainObservationsFromHosts(discoveredHosts))
 	return map[string]any{
-		"action":           "vhost_and_cname",
-		"target_url":       targetURL,
-		"root_domain":      rootDomain,
-		"baselines":        baselines,
-		"prefixes_tested":  len(prefixes),
-		"discovered_vhost": discovered,
+		"action":                    "vhost_and_cname",
+		"target_url":                targetURL,
+		"root_domain":               rootDomain,
+		"baselines":                 baselines,
+		"prefixes_tested":           len(prefixes),
+		"discovered_vhost":          discovered,
+		"auto_persisted_subdomains": persisted,
 	}, nil
 }
 
