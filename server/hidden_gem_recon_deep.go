@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/md5"
 	"crypto/tls"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -1362,22 +1363,21 @@ func buildMultiLevelNamespacePermutations(rootDomain string, seeds []string, cap
 	return out
 }
 
-// --- 13. ZoomEye Free Hidden-Asset Discovery (ported from tools/zoomeye_recon.py) ---
+// --- 13. ZoomEye Hidden-Asset Discovery (ported from tools/zoomeye_recon.py, two tiers) ---
 
-// zoomEyeBaseURL is the free web-search endpoint behind www.zoomeye.ai. It is a
-// passive third-party intel source: queries read ZoomEye's stored scan data and
-// never touch the target.
-const zoomEyeBaseURL = "https://www.zoomeye.ai"
-
-const zoomEyeUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-
-// zoomEyeRequestDelay matches the proven python client's pacing: faster clients
-// get 429'd and eventually IP-banned.
-const zoomEyeRequestDelay = 6500 * time.Millisecond
-
-// zoomEyeSoftBudget bounds one action call no matter how many pages/details were
-// asked for, so the tool never occupies a worker slot for many minutes.
-const zoomEyeSoftBudget = 4 * time.Minute
+// ZoomEye runs two access tiers. The official REST API (api.zoomeye.ai, API-KEY
+// header, POST /v2/search with a base64 dork) is the supported path when a
+// zoomeye_api_key is configured. The free web endpoint (www.zoomeye.ai/api/search)
+// works without a key at 10 requests/minute, optionally raised to 50-result pages
+// by a browser Cube-Authorization JWT. Both are passive third-party intel
+// sources: queries read ZoomEye's stored scan data and never touch the target.
+const (
+	zoomEyeAPIBaseURL   = "https://api.zoomeye.ai"
+	zoomEyeWebBaseURL   = "https://www.zoomeye.ai"
+	zoomEyeUserAgent    = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	zoomEyeRequestDelay = 6500 * time.Millisecond
+	zoomEyeSoftBudget   = 4 * time.Minute
+)
 
 func (s *Server) zoomEyeJWT() string {
 	if v := strings.TrimSpace(os.Getenv("ZE_JWT")); v != "" {
@@ -1391,42 +1391,79 @@ func (s *Server) zoomEyeJWT() string {
 	return ""
 }
 
-// zoomEyeClient is a rate-limited ZoomEye web client. The optional JWT travels
-// only in the Cube-Authorization header and is never included in errors.
-type zoomEyeClient struct {
-	http  *http.Client
-	jwt   string
-	mu    sync.Mutex
-	last  time.Time
-	calls int
+func (s *Server) zoomEyeAPIKey() string {
+	if v := strings.TrimSpace(os.Getenv("ZOOMEYE_API_KEY")); v != "" {
+		return v
+	}
+	if s != nil && s.m != nil && s.m.pg != nil {
+		if v, _, _ := s.m.pg.GetSetting("zoomeye_api_key"); v != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
 }
 
-func newZoomEyeClient(jwt string) *zoomEyeClient {
+// zoomEyeClient is a rate-limited ZoomEye client. Tier and auth travel only in
+// headers and are never included in errors. baseURL is overridden in tests.
+type zoomEyeClient struct {
+	http    *http.Client
+	jwt     string
+	apiKey  string
+	baseURL string
+	mu      sync.Mutex
+	last    time.Time
+	calls   int
+}
+
+func newZoomEyeClient(jwt, apiKey string) *zoomEyeClient {
 	return &zoomEyeClient{
-		http: &http.Client{Timeout: 45 * time.Second},
-		jwt:  jwt,
+		http:    &http.Client{Timeout: 45 * time.Second},
+		jwt:     jwt,
+		apiKey:  apiKey,
+		baseURL: zoomEyeWebBaseURL,
 	}
 }
 
-// get performs one throttled GET, retrying 429 twice and honoring Retry-After.
-func (z *zoomEyeClient) get(ctx context.Context, path string, query url.Values) (map[string]any, error) {
+// throttle paces requests and returns the wait already applied.
+func (z *zoomEyeClient) throttle(ctx context.Context) error {
+	z.mu.Lock()
+	wait := time.Duration(0)
+	if !z.last.IsZero() {
+		wait = zoomEyeRequestDelay - time.Since(z.last)
+	}
+	z.last = time.Now()
+	z.calls++
+	z.mu.Unlock()
+	if wait > 0 {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(wait):
+		}
+	}
+	return nil
+}
+
+// parseBody decodes one ZoomEye JSON response. A non-JSON body still returns a
+// map so status handling can classify it.
+func parseZoomEyeBody(raw []byte) map[string]any {
+	var parsed map[string]any
+	if json.Unmarshal(raw, &parsed) != nil || parsed == nil {
+		parsed = map[string]any{}
+	}
+	return parsed
+}
+
+// getWeb performs one throttled free-web-endpoint GET, retrying 429 twice and
+// honoring the body's retry_after. An expired JWT (401/403) degrades the whole
+// action to anonymous instead of failing it: the credential is dropped once and
+// every later request goes out without it.
+func (z *zoomEyeClient) getWeb(ctx context.Context, path string, query url.Values) (map[string]any, error) {
 	for attempt := 0; ; attempt++ {
-		z.mu.Lock()
-		wait := time.Duration(0)
-		if !z.last.IsZero() {
-			wait = zoomEyeRequestDelay - time.Since(z.last)
+		if err := z.throttle(ctx); err != nil {
+			return nil, err
 		}
-		z.last = time.Now()
-		z.calls++
-		z.mu.Unlock()
-		if wait > 0 {
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-time.After(wait):
-			}
-		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, zoomEyeBaseURL+path+"?"+query.Encode(), nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, z.baseURL+path+"?"+query.Encode(), nil)
 		if err != nil {
 			return nil, fmt.Errorf("zoomeye: build request: %w", err)
 		}
@@ -1441,11 +1478,14 @@ func (z *zoomEyeClient) get(ctx context.Context, path string, query url.Values) 
 		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 		_ = resp.Body.Close()
-		var parsed map[string]any
-		if json.Unmarshal(raw, &parsed) != nil || parsed == nil {
-			parsed = map[string]any{}
-		}
-		if resp.StatusCode == http.StatusTooManyRequests || parsed["code"] == float64(429) {
+		parsed := parseZoomEyeBody(raw)
+		switch {
+		case (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) && z.jwt != "":
+			// Expired or rejected browser JWT: fail open to anonymous.
+			z.jwt = ""
+			attempt = 0
+			continue
+		case resp.StatusCode == http.StatusTooManyRequests || parsed["code"] == float64(429):
 			if attempt < 2 {
 				retry := 6 * time.Second
 				if d, ok := parsed["details"].(map[string]any); ok {
@@ -1460,17 +1500,74 @@ func (z *zoomEyeClient) get(ctx context.Context, path string, query url.Values) 
 				}
 				continue
 			}
-			return nil, errors.New("zoomeye: rate limited (HTTP 429) after retries; slow down or add a zoomeye_jwt")
-		}
-		if resp.StatusCode != 200 {
+			return nil, errors.New("zoomeye: rate limited (HTTP 429) after retries; anonymous is capped at 10 requests/minute")
+		case resp.StatusCode != 200:
 			return nil, fmt.Errorf("zoomeye: HTTP %d", resp.StatusCode)
 		}
 		return parsed, nil
 	}
 }
 
-// zoomEyeNormHost normalizes one candidate hostname the same way the python
-// client does: strip scheme/userinfo/port/wildcard, lowercase, drop trailing dot.
+// searchV2 calls the official REST API: POST /v2/search with the dork base64
+// encoded. code 60000 is success; anything else is an error carrying the
+// server's message. pagesize is capped at 100 per call by policy, not by the
+// documented API maximum, so one action cannot pull a whole plan's quota.
+func (z *zoomEyeClient) searchV2(ctx context.Context, dork string, page, pageSize int) (list []map[string]any, total int64, err error) {
+	if err := z.throttle(ctx); err != nil {
+		return nil, 0, err
+	}
+	qb := base64.StdEncoding.EncodeToString([]byte(dork))
+	body, _ := json.Marshal(map[string]any{
+		"qbase64":  qb,
+		"page":     page,
+		"pagesize": pageSize,
+		"sub_type": "web",
+		"fields":   "ip,port,domain,url,title,update_time",
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, z.baseURL+"/v2/search", bytes.NewReader(body))
+	if err != nil {
+		return nil, 0, fmt.Errorf("zoomeye: build v2 request: %w", err)
+	}
+	req.Header.Set("API-KEY", z.apiKey)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", zoomEyeUserAgent)
+	resp, err := z.http.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("zoomeye: v2 request: %w", err)
+	}
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
+	_ = resp.Body.Close()
+	parsed := parseZoomEyeBody(raw)
+	code, _ := parsed["code"].(float64)
+	if resp.StatusCode == http.StatusTooManyRequests || code == 429 {
+		return nil, 0, errors.New("zoomeye: REST API rate limited (429)")
+	}
+	if resp.StatusCode != 200 || code != 60000 {
+		msg, _ := parsed["message"].(string)
+		if msg == "" {
+			msg = fmt.Sprintf("HTTP %d", resp.StatusCode)
+		}
+		return nil, 0, fmt.Errorf("zoomeye: REST API error: %s", msg)
+	}
+	data, _ := parsed["data"].(map[string]any)
+	if data == nil {
+		return nil, 0, errors.New("zoomeye: REST API response has no data object")
+	}
+	if t, ok := data["total"].(float64); ok {
+		total = int64(t)
+	}
+	items, _ := data["list"].([]any)
+	for _, it := range items {
+		if m, ok := it.(map[string]any); ok {
+			list = append(list, m)
+		}
+	}
+	return list, total, nil
+}
+
+// zoomEyeNormHost normalizes one candidate hostname: strip scheme/userinfo/port/
+// wildcard, lowercase, drop trailing dot. Bare IPv6 literals are not subdomain
+// assets and return "".
 func zoomEyeNormHost(h string) string {
 	h = strings.ToLower(strings.TrimSpace(h))
 	h = strings.TrimSuffix(h, ".")
@@ -1484,13 +1581,13 @@ func zoomEyeNormHost(h string) string {
 		h = h[i+1:]
 	}
 	if strings.HasPrefix(h, "[") {
-		return "" // bare IPv6 literals are not subdomain assets
+		return ""
 	}
 	if i := strings.LastIndex(h, ":"); i >= 0 && strings.Count(h, ":") == 1 {
 		h = h[:i]
 	}
 	h = strings.TrimPrefix(h, "*.")
-	if h == "" || strings.ContainsAny(h, " \t\r\n") {
+	if h == "" || strings.ContainsAny(h, " \t\r\n") || !strings.Contains(h, ".") {
 		return ""
 	}
 	return h
@@ -1553,11 +1650,25 @@ func zoomEyeExtractNames(value any, apex string) (names, wildcards []string) {
 	return names, wildcards
 }
 
-// reconActionZoomEyeLookup queries ZoomEye's free web-search endpoint for the
-// apex (exact + wildcard dorks, optional IS_NEW/IS_CHANGED, custom dorks and
-// CIDRs), then walks each result's qid through /api/search_info to mine SSL
-// certs, headers, bodies and titles for more in-apex hostnames. Optional JWT
-// (encrypted zoomeye_jwt setting or ZE_JWT env) raises the page size 10 -> 50.
+// zoomEyeRowSite pulls the host out of one search row across both tiers: the
+// web endpoint names it "site", REST v2 web rows carry "domain" or "url".
+func zoomEyeRowSite(rec map[string]any) string {
+	for _, key := range []string{"site", "domain", "url"} {
+		if v, ok := rec[key].(string); ok && strings.TrimSpace(v) != "" {
+			if h := zoomEyeNormHost(v); h != "" {
+				return h
+			}
+		}
+	}
+	return ""
+}
+
+// reconActionZoomEyeLookup discovers in-apex hosts from ZoomEye. With a
+// zoomeye_api_key it queries the official REST API (pages of 100, sub_type=web);
+// otherwise the free web endpoint (pages of 10, or 50 with a browser JWT). Each
+// result's qid is walked through /api/search_info to mine SSL SAN, headers,
+// bodies and titles for extra in-apex hosts. Novel in-scope hosts are classified
+// against the task's authorized scope and auto-persisted.
 func (s *Server) reconActionZoomEyeLookup(ctx context.Context, taskID int64, rootDomain string, customDorks []string, includeNewChanges bool, maxPages, maxDetail int) (map[string]any, error) {
 	rootLow := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rootDomain), "*."))
 	if rootLow == "" {
@@ -1575,14 +1686,25 @@ func (s *Server) reconActionZoomEyeLookup(ctx context.Context, taskID int64, roo
 	if maxDetail > 30 {
 		maxDetail = 30
 	}
-	jwt := s.zoomEyeJWT()
-	ze := newZoomEyeClient(jwt)
+	apiKey := s.zoomEyeAPIKey()
+	jwt := ""
+	if apiKey == "" {
+		jwt = s.zoomEyeJWT()
+	}
+	ze := newZoomEyeClient(jwt, apiKey)
 	deadline := time.Now().Add(zoomEyeSoftBudget)
-
+	mode := "web_anonymous"
 	pageSize := 10
-	if jwt != "" {
+	switch {
+	case apiKey != "":
+		mode = "rest_v2"
+		ze.baseURL = zoomEyeAPIBaseURL
+		pageSize = 100
+	case jwt != "":
+		mode = "web_jwt"
 		pageSize = 50
 	}
+
 	type zoomQuery struct{ label, dork string }
 	queries := []zoomQuery{
 		{"exact", fmt.Sprintf(`domain=%q`, rootLow)},
@@ -1608,6 +1730,7 @@ func (s *Server) reconActionZoomEyeLookup(ctx context.Context, taskID int64, roo
 	seenQID := map[string]bool{}
 	var engineErrors []string
 	searchRows := 0
+	var truncatedQueries []string
 
 	note := func(host, source string) {
 		host = zoomEyeNormHost(host)
@@ -1628,113 +1751,117 @@ func (s *Server) reconActionZoomEyeLookup(ctx context.Context, taskID int64, roo
 		}
 	}
 
-	recordMatches := func(label string, matches []any) []string {
-		var sites []string
-		for _, m := range matches {
-			rec, ok := m.(map[string]any)
-			if !ok {
-				continue
-			}
-			searchRows++
-			site := ""
-			if v, ok := rec["site"].(string); ok {
-				site = zoomEyeNormHost(v)
-			}
-			if site != "" {
-				note(site, label)
-				sites = append(sites, site)
-			}
+	collectQIDs := func(recs []map[string]any) {
+		for _, rec := range recs {
 			if q, ok := rec["qid"].(string); ok && q != "" && !seenQID[q] {
 				seenQID[q] = true
 				qids = append(qids, q)
 			}
 		}
-		return sites
 	}
 
 	for _, q := range queries {
 		if ctx.Err() != nil || time.Now().After(deadline) {
 			break
 		}
+		seenRows := 0
+		total := int64(-1)
 		for page := 1; page <= maxPages; page++ {
-			qv := url.Values{}
-			qv.Set("q", q.dork)
-			qv.Set("t", "web")
-			qv.Set("page", strconv.Itoa(page))
-			qv.Set("pageSize", strconv.Itoa(pageSize))
-			res, err := ze.get(ctx, "/api/search", qv)
-			if err != nil {
-				engineErrors = append(engineErrors, q.label+": "+err.Error())
+			var recs []map[string]any
+			if apiKey != "" {
+				list, t, err := ze.searchV2(ctx, q.dork, page, pageSize)
+				if err != nil {
+					engineErrors = append(engineErrors, q.label+": "+err.Error())
+					break
+				}
+				recs, total = list, t
+			} else {
+				qv := url.Values{}
+				qv.Set("q", q.dork)
+				qv.Set("t", "web")
+				qv.Set("page", strconv.Itoa(page))
+				qv.Set("pageSize", strconv.Itoa(pageSize))
+				res, err := ze.getWeb(ctx, "/api/search", qv)
+				if err != nil {
+					engineErrors = append(engineErrors, q.label+": "+err.Error())
+					break
+				}
+				anyList, _ := res["matches"].([]any)
+				for _, it := range anyList {
+					if m, ok := it.(map[string]any); ok {
+						recs = append(recs, m)
+					}
+				}
+				if t, ok := res["total"].(float64); ok {
+					total = int64(t)
+				}
+			}
+			if len(recs) == 0 {
 				break
 			}
-			matches, _ := res["matches"].([]any)
-			if len(matches) == 0 {
+			for _, rec := range recs {
+				searchRows++
+				if site := zoomEyeRowSite(rec); site != "" {
+					note(site, q.label)
+				}
+			}
+			collectQIDs(recs)
+			seenRows += len(recs)
+			if len(recs) < pageSize {
 				break
 			}
-			recordMatches(q.label, matches)
-			if len(matches) < pageSize {
-				break
-			}
+		}
+		// The listing is complete only when every reported row was read; a short
+		// read commits nothing silently, it is named in the result.
+		if total > 0 && int64(seenRows) < total {
+			truncatedQueries = append(truncatedQueries, fmt.Sprintf("%s: %d of %d rows", q.label, seenRows, total))
 		}
 	}
 
-	// qid detail graph: one /api/search_info per qid mines SSL SAN, headers,
-	// body and titles for additional in-apex hosts.
+	// qid detail graph (web tier only; REST v2 rows already carry the fields).
 	detailCalls := 0
-	var detailNovel []string
 	seenDetail := map[string]bool{}
-	for _, qid := range qids {
-		if detailCalls >= maxDetail || ctx.Err() != nil || time.Now().After(deadline) {
-			break
-		}
-		if seenDetail[qid] {
-			continue
-		}
-		seenDetail[qid] = true
-		detailCalls++
-		qv := url.Values{}
-		qv.Set("qid", qid)
-		res, err := ze.get(ctx, "/api/search_info", qv)
-		if err != nil {
-			engineErrors = append(engineErrors, "detail: "+err.Error())
-			continue
-		}
-		matches, _ := res["matches"].([]any)
-		if len(matches) == 0 {
-			continue
-		}
-		rec, _ := matches[0].(map[string]any)
-		if rec == nil {
-			continue
-		}
-		var found []string
-		for _, field := range []string{"domains", "ssl", "headers", "header", "body", "body_moved", "title", "title_list"} {
-			names, wilds := zoomEyeExtractNames(rec[field], rootLow)
-			for _, w := range wilds {
-				wildcards[w] = true
+	if apiKey == "" {
+		for _, qid := range qids {
+			if detailCalls >= maxDetail || ctx.Err() != nil || time.Now().After(deadline) {
+				break
 			}
-			for _, h := range names {
-				note(h, "detail:"+field)
-				found = append(found, h)
+			if seenDetail[qid] {
+				continue
 			}
-		}
-		for _, h := range found {
-			if !seenDetail[h] && zoomEyeUnder(h, rootLow) {
-				seenDetail[h] = true
-				// One expansion level: queue the host's own :443 record.
-				detailNovel = append(detailNovel, h)
+			seenDetail[qid] = true
+			detailCalls++
+			qv := url.Values{}
+			qv.Set("qid", qid)
+			res, err := ze.getWeb(ctx, "/api/search_info", qv)
+			if err != nil {
+				engineErrors = append(engineErrors, "detail: "+err.Error())
+				continue
+			}
+			anyList, _ := res["matches"].([]any)
+			if len(anyList) == 0 {
+				continue
+			}
+			rec, _ := anyList[0].(map[string]any)
+			if rec == nil {
+				continue
+			}
+			for _, field := range []string{"domains", "ssl", "headers", "header", "body", "body_moved", "title", "title_list"} {
+				names, wilds := zoomEyeExtractNames(rec[field], rootLow)
+				for _, w := range wilds {
+					wildcards[w] = true
+				}
+				for _, h := range names {
+					note(h, "detail:"+field)
+				}
 			}
 		}
 	}
-	_ = detailNovel // one-level walk only; deeper walks cost too many requests
 
 	// Classify against the task's authorized scope and known assets.
 	inScope := make([]string, 0, len(knownHosts))
 	for h := range knownHosts {
-		if h == rootLow {
-			continue
-		}
-		if zoomEyeUnder(h, rootLow) {
+		if h != rootLow && zoomEyeUnder(h, rootLow) {
 			inScope = append(inScope, h)
 		}
 	}
@@ -1786,20 +1913,27 @@ JOIN assets a ON a.id = l.asset_id WHERE l.task_id = $1 AND a.domain <> ''`, tas
 	}
 	sort.Strings(relatedList)
 
+	tierNote := ""
+	if mode != "rest_v2" {
+		tierNote = "Free web tier: anonymous is capped at 10 requests/minute and 1 page per query. Add a zoomeye_api_key (official REST API, pages of 100) or zoomeye_jwt (50-result pages) in Settings for deeper coverage."
+	}
+
 	return map[string]any{
 		"action":                     "zoomeye_lookup",
 		"root_domain":                rootLow,
-		"authenticated":              jwt != "",
+		"mode":                       mode,
 		"queries":                    len(queries),
 		"search_rows":                searchRows,
 		"detail_calls":               detailCalls,
 		"api_requests":               ze.calls,
+		"truncated_queries":          truncatedQueries,
 		"discovered_subdomains":      inScope,
 		"novel_in_scope_hosts":       novelInScope,
 		"already_known_count":        len(existingInScope),
 		"wildcard_hosts":             wildList,
 		"related_out_of_scope_hosts": relatedList,
 		"errors":                     engineErrors,
+		"note":                       tierNote,
 		"auto_persisted_subdomains":  persisted,
 	}, nil
 }
