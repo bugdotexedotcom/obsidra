@@ -35,8 +35,9 @@ const (
 	settingProgramsH1User  = "programs.hackerone.username"
 	settingProgramsH1Token = "programs.hackerone.token"
 
-	// Bugcrowd has no API: its session cookie, optional account label and
+	// Bugcrowd API token, legacy session cookie, optional account label and
 	// public-only switch live in settings like HackerOne's credentials.
+	settingProgramsBugcrowdAPIToken   = "programs.bugcrowd.api_token"
 	settingProgramsBugcrowdSession    = "programs.bugcrowd.session"
 	settingProgramsBugcrowdLabel      = "programs.bugcrowd.label"
 	settingProgramsBugcrowdPublicOnly = "programs.bugcrowd.public_only"
@@ -320,7 +321,7 @@ func (p *ProgramPoller) pollOnce(ctx context.Context, platform string) (err erro
 		// are saved, and make the reason visible on the Programs page.
 		if platform == programs.PlatformBugcrowd {
 			// Spec §6.11 asks the startup line to name the mode, unconfigured included.
-			log.Printf("[programs] bugcrowd: polling not configured (no session cookie and public_only off)")
+			log.Printf("[programs] bugcrowd: polling not configured (no Hacker API token, no session cookie, and public_only off)")
 		}
 		st.LastError = "no credentials configured for " + platform
 		notConfigured = true
@@ -342,8 +343,15 @@ func (p *ProgramPoller) pollOnce(ctx context.Context, platform string) (err erro
 	}
 	if platform == programs.PlatformBugcrowd {
 		mode := "public-only"
-		if c, okCast := source.(*programs.BugcrowdClient); okCast && c.Session != "" {
-			mode = "session"
+		if c, okCast := source.(*programs.BugcrowdClient); okCast {
+			switch {
+			case c.APIToken != "" && c.Session != "":
+				mode = "Hacker API + legacy session"
+			case c.APIToken != "":
+				mode = "Hacker API"
+			case c.Session != "":
+				mode = "session"
+			}
 		}
 		log.Printf("[programs] bugcrowd: polling in %s mode", mode)
 	}
@@ -465,25 +473,31 @@ func (p *ProgramPoller) source(ctx context.Context, platform string) (programSou
 	}
 }
 
-// bugcrowdSource builds the client from the stored session or the public-only
-// switch. Neither configured means "not configured", the same as HackerOne.
+// bugcrowdSource builds the client from the stored Hacker API token, the
+// legacy session, or the public-only switch. The API token is preferred; the
+// session is optional and only supplies invitations/statistics the API does
+// not expose.
 func (p *ProgramPoller) bugcrowdSource() (programSource, string, bool, error) {
+	apiToken, _, _ := p.pg.GetSetting(settingProgramsBugcrowdAPIToken)
 	session, _, _ := p.pg.GetSetting(settingProgramsBugcrowdSession)
 	label, _, _ := p.pg.GetSetting(settingProgramsBugcrowdLabel)
 	publicOnly, _, _ := p.pg.GetSetting(settingProgramsBugcrowdPublicOnly)
-	session, label = strings.TrimSpace(session), strings.TrimSpace(label)
-	if session == "" && strings.TrimSpace(publicOnly) != "1" {
+	apiToken, session, label = strings.TrimSpace(apiToken), strings.TrimSpace(session), strings.TrimSpace(label)
+	if apiToken == "" && session == "" && strings.TrimSpace(publicOnly) != "1" {
 		return nil, "", false, nil
 	}
 	hint := label
 	switch {
 	case hint != "":
+	case apiToken != "":
+		hint = "Hacker API token"
 	case session == "":
 		hint = "public programs"
 	default:
 		hint = "session cookie"
 	}
 	client := programs.NewBugcrowdClient(session)
+	client.APIToken = apiToken
 	client.Proxy = p.platformProxy(programs.PlatformBugcrowd)
 	return client, hint, true, nil
 }
@@ -649,12 +663,17 @@ func (p *ProgramPoller) applyProgram(ctx context.Context, source programSource, 
 			if err == nil {
 				// The brief document is the only source of these fields for this
 				// platform; apply before change detection so a real read is compared.
-				in.Snap.Policy = detail.Policy
+				if detail.PolicyFetched || detail.Policy != "" {
+					in.Snap.Policy = detail.Policy
+				}
 				in.Snap.SubmissionState = detail.SubmissionState
 				if detail.OpenScope != nil {
 					in.Snap.OpenScope = *detail.OpenScope
 				}
 				in.Snap.StartedAcceptingAt = detail.StartedAcceptingAt
+				if detail.OffersBounties != nil {
+					in.Snap.OffersBounties = *detail.OffersBounties
+				}
 				in.TableFetched = detail.BountyFetched
 				if detail.BountyFetched {
 					in.Snap.BountyTable = detail.BountyTable
@@ -724,6 +743,9 @@ func (p *ProgramPoller) applyProgram(ctx context.Context, source programSource, 
 			return fmt.Errorf("loading stored scope: %w", err)
 		}
 		in.Stored = rows
+		if bc, ok := source.(*programs.BugcrowdClient); ok && strings.TrimSpace(bc.APIToken) != "" {
+			in.Scopes = programs.ReconcileBugcrowdAPIScopes(in.Scopes, storedScopes(rows))
+		}
 	}
 
 	out := planProgramPoll(in)
@@ -776,8 +798,10 @@ func retryDelayForError(err error) (time.Duration, bool) {
 		return 0, false
 	case errors.Is(err, programs.ErrBugcrowdBlocked):
 		return time.Hour, true
-	case errors.Is(err, programs.ErrBugcrowdSessionExpired):
+	case errors.Is(err, programs.ErrBugcrowdSessionExpired), errors.Is(err, programs.ErrBugcrowdAPIAuth):
 		return 10 * time.Minute, true
+	case errors.Is(err, programs.ErrBugcrowdAPIRateLimited):
+		return 5 * time.Minute, true
 	case isNetworkBlock(err):
 		// Dial timeouts and refused connections to a platform that is up for everyone
 		// else mean our egress is being blocked. Retrying on the normal cadence only

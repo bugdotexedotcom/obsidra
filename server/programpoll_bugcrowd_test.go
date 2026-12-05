@@ -216,7 +216,7 @@ func TestBugcrowdSourceModes(t *testing.T) {
 	f := newPollFixture(t, programs.PlatformBugcrowd, false)
 	clear := func() {
 		for _, key := range []string{
-			settingProgramsBugcrowdSession, settingProgramsBugcrowdLabel, settingProgramsBugcrowdPublicOnly,
+			settingProgramsBugcrowdAPIToken, settingProgramsBugcrowdSession, settingProgramsBugcrowdLabel, settingProgramsBugcrowdPublicOnly,
 		} {
 			if err := f.d.SetSetting(key, ""); err != nil {
 				t.Fatal(err)
@@ -230,13 +230,29 @@ func TestBugcrowdSourceModes(t *testing.T) {
 		t.Fatalf("unconfigured source = (ok %v, err %v), want not configured", ok, err)
 	}
 
+	if err := f.d.SetSetting(settingProgramsBugcrowdAPIToken, "Token id:secret"); err != nil {
+		t.Fatal(err)
+	}
+	src, hint, ok, err := f.poller.source(context.Background(), programs.PlatformBugcrowd)
+	if err != nil || !ok {
+		t.Fatalf("api source = (ok %v, err %v)", ok, err)
+	}
+	apiClient, isClient := src.(*programs.BugcrowdClient)
+	if !isClient || apiClient.APIToken != "Token id:secret" {
+		t.Fatalf("source = %T %+v, want an API-token client", src, src)
+	}
+	if hint != "Hacker API token" {
+		t.Fatalf("hint = %q, want Hacker API token", hint)
+	}
+
+	clear()
 	if err := f.d.SetSetting(settingProgramsBugcrowdSession, "cookie-value"); err != nil {
 		t.Fatal(err)
 	}
 	if err := f.d.SetSetting(settingProgramsBugcrowdLabel, "hunter@example.test"); err != nil {
 		t.Fatal(err)
 	}
-	src, hint, ok, err := f.poller.source(context.Background(), programs.PlatformBugcrowd)
+	src, hint, ok, err = f.poller.source(context.Background(), programs.PlatformBugcrowd)
 	if err != nil || !ok {
 		t.Fatalf("session source = (ok %v, err %v)", ok, err)
 	}
@@ -322,6 +338,12 @@ func TestRetryDelayForBugcrowdErrors(t *testing.T) {
 	if d, ok := retryDelayForError(fmt.Errorf("scope: %w", programs.ErrBugcrowdSessionExpired)); !ok || d != 10*time.Minute {
 		t.Fatalf("session delay = (%v, %v), want (10m, true)", d, ok)
 	}
+	if d, ok := retryDelayForError(fmt.Errorf("listing: %w", programs.ErrBugcrowdAPIAuth)); !ok || d != 10*time.Minute {
+		t.Fatalf("api auth delay = (%v, %v), want (10m, true)", d, ok)
+	}
+	if d, ok := retryDelayForError(fmt.Errorf("listing: %w", programs.ErrBugcrowdAPIRateLimited)); !ok || d != 5*time.Minute {
+		t.Fatalf("api rate-limit delay = (%v, %v), want (5m, true)", d, ok)
+	}
 	if _, ok := retryDelayForError(errors.New("something else")); ok {
 		t.Fatal("an unrelated error must not be parked")
 	}
@@ -354,7 +376,7 @@ func TestStatsDuePlatformRules(t *testing.T) {
 func TestBugcrowdUnconfiguredRoundLogsMode(t *testing.T) {
 	f := newPollFixture(t, programs.PlatformBugcrowd, false)
 	for _, key := range []string{
-		settingProgramsBugcrowdSession, settingProgramsBugcrowdLabel, settingProgramsBugcrowdPublicOnly,
+		settingProgramsBugcrowdAPIToken, settingProgramsBugcrowdSession, settingProgramsBugcrowdLabel, settingProgramsBugcrowdPublicOnly,
 	} {
 		if err := f.d.SetSetting(key, ""); err != nil {
 			t.Fatal(err)

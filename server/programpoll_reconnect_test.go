@@ -112,6 +112,7 @@ func TestBugcrowdReconnectOnlyWhenTheStoredCookieChanged(t *testing.T) {
 	p := newProgramPoller(e.pg)
 	t.Cleanup(func() {
 		_ = e.pg.SetSetting(settingProgramsBugcrowdSession, "")
+		_ = e.pg.SetSetting(settingProgramsBugcrowdAPIToken, "")
 		_ = e.pg.SetSetting(settingProgramsBugcrowdPublicOnly, "")
 	})
 
@@ -140,6 +141,9 @@ func TestBugcrowdReconnectOnlyWhenTheStoredCookieChanged(t *testing.T) {
 	}
 	// Public-only mode has no session to reconnect with.
 	if err := e.pg.SetSetting(settingProgramsBugcrowdSession, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.pg.SetSetting(settingProgramsBugcrowdAPIToken, ""); err != nil {
 		t.Fatal(err)
 	}
 	if err := e.pg.SetSetting(settingProgramsBugcrowdPublicOnly, "1"); err != nil {

@@ -55,15 +55,22 @@ var (
 	ErrBugcrowdBlocked = errors.New("bugcrowd: request blocked (HTTP 403/406 without a JSON body); wait a few hours or lower the request rate")
 )
 
-// BugcrowdClient reads programs from bugcrowd.com. It is safe for concurrent use
-// but the poller drives it sequentially: there is no value in parallel requests to
-// a site that blocks fast clients.
+// BugcrowdClient reads programs from Bugcrowd. It uses the official Hacker
+// API when APIToken is set, and the legacy web JSON endpoints otherwise. It is
+// safe for concurrent use but the poller drives it sequentially.
 type BugcrowdClient struct {
 	// historySpent counts history walks in this client (one per poll round), bounded
 	// by bugcrowdHistoryBudget so one round cannot fire hundreds of requests.
 	historySpent int
+	// APIToken is the Hacker API Authorization value ("Token id:secret" or the
+	// bare id:secret). When set, engagements, scope and briefs come from the
+	// official API. Empty keeps the legacy web/session mode.
+	APIToken string
+	// APIBaseURL overrides the Hacker API root (tests only).
+	APIBaseURL string
 	// Session is the _bugcrowd_session cookie value, or a full Cookie header.
-	// Empty means public-only mode.
+	// Empty means public-only mode. With APIToken it is optional and only used
+	// for pending invitations and public statistics.
 	Session string
 	// BaseURL is the site root; empty means "https://bugcrowd.com".
 	BaseURL string
@@ -82,6 +89,9 @@ type BugcrowdClient struct {
 	lastCall  time.Time
 	expiry    *time.Time
 	inviteErr error
+
+	apiMu          sync.Mutex
+	apiEngagements map[string]bugcrowdAPIEngagement
 }
 
 // NewBugcrowdClient returns a client for the given session cookie. An empty
@@ -336,10 +346,18 @@ type bugcrowdEngagement struct {
 	} `json:"rewardSummary"`
 }
 
-// ListPrograms implements the server's programSource for bugcrowd. The listing is
-// complete only when it read paginationMeta.totalCount distinct engagements; a
-// short or unparseable listing returns an error so the round commits nothing.
+// ListPrograms implements the server's programSource for bugcrowd. It uses the
+// official Hacker API when an API token is configured, and the legacy web JSON
+// listing otherwise.
 func (c *BugcrowdClient) ListPrograms(ctx context.Context) ([]Snapshot, error) {
+	if strings.TrimSpace(c.APIToken) != "" {
+		return c.apiListEngagements(ctx, true)
+	}
+	return c.listProgramsWeb(ctx)
+}
+
+// listProgramsWeb is the legacy cookie/public listing path.
+func (c *BugcrowdClient) listProgramsWeb(ctx context.Context) ([]Snapshot, error) {
 	c.setInviteError(nil)
 	if c.authenticated() {
 		ok, err := c.sessionValid(ctx)
@@ -421,11 +439,13 @@ func (c *BugcrowdClient) parseEngagement(e bugcrowdEngagement) (Snapshot, bool) 
 		return Snapshot{}, false
 	}
 	p := Snapshot{
-		Platform: PlatformBugcrowd,
-		Handle:   handle,
-		Name:     strings.TrimSpace(e.Name),
-		State:    "open",
-		Private:  e.IsPrivate || (e.AccessStatus != "" && e.AccessStatus != "open"),
+		Platform:            PlatformBugcrowd,
+		Handle:              handle,
+		Name:                strings.TrimSpace(e.Name),
+		State:               "open",
+		Private:             e.IsPrivate || (e.AccessStatus != "" && e.AccessStatus != "open"),
+		AccessKnown:         true,
+		OffersBountiesKnown: true,
 	}
 	if e.EndsAt != nil {
 		if t, err := time.Parse(time.RFC3339, *e.EndsAt); err == nil && t.Before(c.now()) {
@@ -529,12 +549,14 @@ func (c *BugcrowdClient) addInvited(ctx context.Context, programs []Snapshot) []
 			}
 			have[handle] = true
 			added = append(added, Snapshot{
-				Platform: PlatformBugcrowd,
-				Handle:   handle,
-				Name:     strings.TrimSpace(inv.TeaserTitle),
-				State:    "open",
-				Private:  true,
-				Invited:  true,
+				Platform:            PlatformBugcrowd,
+				Handle:              handle,
+				Name:                strings.TrimSpace(inv.TeaserTitle),
+				State:               "open",
+				Private:             true,
+				Invited:             true,
+				AccessKnown:         true,
+				OffersBountiesKnown: true,
 			})
 		}
 		if total < 0 {
@@ -551,6 +573,15 @@ func (c *BugcrowdClient) addInvited(ctx context.Context, programs []Snapshot) []
 // Only averagePayout is a stat this codebase has an honest field for; validation
 // time and submission counts are not reports or response times and stay unknown.
 func (c *BugcrowdClient) FetchProgramStats(ctx context.Context, handle string) (*ProgramStats, BountyTable, error) {
+	if strings.TrimSpace(c.APIToken) != "" && strings.TrimSpace(c.Session) == "" {
+		// The Hacker API exposes no statistics endpoint. Return a clean empty
+		// result so the poller treats stats as unavailable, not as an error.
+		return nil, BountyTable{}, nil
+	}
+	return c.fetchProgramStatsWeb(ctx, handle)
+}
+
+func (c *BugcrowdClient) fetchProgramStatsWeb(ctx context.Context, handle string) (*ProgramStats, BountyTable, error) {
 	var payload struct {
 		AveragePayout *string `json:"averagePayout"`
 	}

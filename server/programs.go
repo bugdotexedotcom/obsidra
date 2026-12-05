@@ -158,19 +158,22 @@ func (s *Server) programCredentials(platform string) (user, token string, config
 		}
 		return "public program pages, " + hackenProofMCPName + " MCP fallback", "", true
 	case programs.PlatformBugcrowd:
+		apiToken, _, _ := pg.GetSetting(settingProgramsBugcrowdAPIToken)
 		session, _, _ := pg.GetSetting(settingProgramsBugcrowdSession)
 		label, _, _ := pg.GetSetting(settingProgramsBugcrowdLabel)
 		publicOnly, _, _ := pg.GetSetting(settingProgramsBugcrowdPublicOnly)
-		session, label = strings.TrimSpace(session), strings.TrimSpace(label)
+		apiToken, session, label = strings.TrimSpace(apiToken), strings.TrimSpace(session), strings.TrimSpace(label)
 		hint := label
 		switch {
 		case hint != "":
+		case apiToken != "":
+			hint = "Hacker API token"
 		case session != "":
 			hint = "session cookie"
 		case strings.TrimSpace(publicOnly) == "1":
 			hint = "public programs"
 		}
-		return hint, session, session != "" || strings.TrimSpace(publicOnly) == "1"
+		return hint, apiToken, apiToken != "" || session != "" || strings.TrimSpace(publicOnly) == "1"
 	default:
 		return "", "", false
 	}
@@ -271,6 +274,7 @@ func (s *Server) saveProgramCredentials(w http.ResponseWriter, r *http.Request) 
 		Platform   string `json:"platform"`
 		Username   string `json:"username"`
 		Token      string `json:"token"`
+		APIToken   string `json:"api_token"`
 		PublicOnly bool   `json:"public_only"`
 	}
 	if err := decodeProgramRequest(r, &req); err != nil {
@@ -289,18 +293,47 @@ func (s *Server) saveProgramCredentials(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if platform == programs.PlatformBugcrowd {
+		apiToken, err := programs.NormalizeBugcrowdAPIToken(req.APIToken)
+		if err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
 		session, err := normalizeBugcrowdCredential(req.Token)
 		if err != nil {
 			writeErr(w, 400, err.Error())
 			return
 		}
-		if session == "" && !req.PublicOnly {
-			writeErr(w, 400, "a session cookie (token) or public_only is required")
-			return
+		existingAPI, _, _ := pg.GetSetting(settingProgramsBugcrowdAPIToken)
+		existingSession, _, _ := pg.GetSetting(settingProgramsBugcrowdSession)
+		if apiToken == "" && session == "" && !req.PublicOnly {
+			// Blank credential fields mean "keep what is stored" so the
+			// operator can rename the label without re-pasting secrets.
+			if strings.TrimSpace(existingAPI) == "" && strings.TrimSpace(existingSession) == "" {
+				writeErr(w, 400, "an API token, a session cookie (token), or public_only is required")
+				return
+			}
+			apiToken = strings.TrimSpace(existingAPI)
+			session = strings.TrimSpace(existingSession)
 		}
 		publicOnly := ""
 		if req.PublicOnly {
 			publicOnly = "1"
+			apiToken, session = "", ""
+		} else if apiToken == "" && session != "" {
+			// Entering only a legacy session switches back to the web path.
+			apiToken = ""
+		} else if apiToken != "" && session == "" {
+			// The API token is authoritative, but an existing legacy session
+			// still adds invitations and public stats. Keep it when the
+			// operator left the session field blank (the UI's "leave blank to
+			// keep the stored value" contract).
+			if strings.TrimSpace(existingSession) != "" && strings.TrimSpace(req.Token) == "" {
+				session = strings.TrimSpace(existingSession)
+			}
+		}
+		if err := pg.SetSetting(settingProgramsBugcrowdAPIToken, apiToken); err != nil {
+			writeErr(w, 500, err.Error())
+			return
 		}
 		if err := pg.SetSetting(settingProgramsBugcrowdSession, session); err != nil {
 			writeErr(w, 500, err.Error())
@@ -317,6 +350,8 @@ func (s *Server) saveProgramCredentials(w http.ResponseWriter, r *http.Request) 
 		hint := username
 		switch {
 		case hint != "":
+		case apiToken != "":
+			hint = "Hacker API token"
 		case session != "":
 			hint = "session cookie"
 		default:
@@ -388,7 +423,7 @@ func (s *Server) clearProgramCredentials(w http.ResponseWriter, r *http.Request)
 	}
 	if platform == programs.PlatformBugcrowd {
 		for _, key := range []string{
-			settingProgramsBugcrowdSession, settingProgramsBugcrowdLabel, settingProgramsBugcrowdPublicOnly,
+			settingProgramsBugcrowdAPIToken, settingProgramsBugcrowdSession, settingProgramsBugcrowdLabel, settingProgramsBugcrowdPublicOnly,
 		} {
 			if err := pg.SetSetting(key, ""); err != nil {
 				writeErr(w, 500, err.Error())

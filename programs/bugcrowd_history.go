@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"strings"
 	"time"
 )
 
@@ -33,6 +34,12 @@ const bugcrowdHistoryBudget = 40
 // The walk stops as soon as every asset is dated, or when a version older than window
 // is reached: nothing older can be "fresh", and the requests are not free.
 func (c *BugcrowdClient) DateScopeFromHistory(ctx context.Context, handle string, items []ScopeItem, window time.Duration, now time.Time) ([]ScopeItem, error) {
+	if strings.TrimSpace(c.APIToken) != "" {
+		// The Hacker API exposes the current scope only, not per-version scope
+		// documents, so it cannot date individual assets. Existing rows keep
+		// their dates; newly observed assets are dated by the poll itself.
+		return items, nil
+	}
 	var cl bugcrowdChangelog
 	if err := c.getJSON(ctx, "/engagements/"+url.PathEscape(handle)+"/changelog.json", &cl); err != nil {
 		return items, err
@@ -143,6 +150,9 @@ func scopeKey(it ScopeItem) string {
 // NewestVersionDate returns when the platform last published a version of this program's
 // brief. It costs one request, so a caller can decide whether a full scope read is worth it.
 func (c *BugcrowdClient) NewestVersionDate(ctx context.Context, handle string) (time.Time, error) {
+	if strings.TrimSpace(c.APIToken) != "" {
+		return c.apiNewestVersionDate(ctx, handle)
+	}
 	var cl bugcrowdChangelog
 	if err := c.getJSON(ctx, "/engagements/"+url.PathEscape(handle)+"/changelog.json", &cl); err != nil {
 		return time.Time{}, err

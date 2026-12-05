@@ -34,7 +34,7 @@ var secretSettingKeys = []string{
 	"urlscan_api_key", "leakix_api_key", "netlas_api_key", "fofa_api_key", "chaos_api_key", "serper_api_key",
 	// Platform credentials: a token or session cookie is as sensitive as any API
 	// key, and their setting namespace would otherwise look like ordinary config.
-	"programs.hackerone.token", "programs.bugcrowd.session",
+	"programs.hackerone.token", "programs.bugcrowd.api_token", "programs.bugcrowd.session",
 	// The test-email IMAP password is a credential like any other.
 	"test_email.imap_password",
 	// Multi-mailbox profiles carry IMAP/SMTP passwords and optional proxy credentials.

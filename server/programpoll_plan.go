@@ -123,7 +123,9 @@ func carryForward(platform string, snap *programs.Snapshot, prev *db.BountyProgr
 	if platform == programs.PlatformBugcrowd {
 		// The listing knows the name and the end date only. Policy, submission state,
 		// open scope and the launch date come from the brief document, which a
-		// listing-only round did not read.
+		// listing-only round did not read. The Hacker API also cannot see the
+		// private/invited flags or (for Open Bug Bounty) whether rewards exist, so
+		// preserve what the legacy session listing learned.
 		if snap.Name == "" && prev.Name != "" {
 			snap.Name = prev.Name
 		}
@@ -131,6 +133,13 @@ func carryForward(platform string, snap *programs.Snapshot, prev *db.BountyProgr
 		snap.SubmissionState = prev.SubmissionState
 		snap.OpenScope = prev.OpenScope
 		snap.StartedAcceptingAt = stored.StartedAcceptingAt
+		if !snap.AccessKnown {
+			snap.Private = prev.Private
+			snap.Invited = prev.Invited
+		}
+		if !snap.OffersBountiesKnown {
+			snap.OffersBounties = prev.OffersBounties
+		}
 	}
 	if !fetchScope {
 		snap.BountyTable = stored.BountyTable

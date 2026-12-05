@@ -54,7 +54,7 @@ func (f *apiFixture) platformsPayload() programPlatformsResponse {
 func clearBugcrowdSettings(t *testing.T, f *apiFixture) {
 	t.Helper()
 	for _, key := range []string{
-		settingProgramsBugcrowdSession, settingProgramsBugcrowdLabel, settingProgramsBugcrowdPublicOnly,
+		settingProgramsBugcrowdAPIToken, settingProgramsBugcrowdSession, settingProgramsBugcrowdLabel, settingProgramsBugcrowdPublicOnly,
 	} {
 		if err := f.pg.SetSetting(key, ""); err != nil {
 			t.Fatal(err)
@@ -78,6 +78,42 @@ func TestBugcrowdCredentialsAcceptSessionOnly(t *testing.T) {
 	status := f.platformsPayload().Poll["bugcrowd"]
 	if !status.Configured || status.Username != "session cookie" {
 		t.Fatalf("poll status = %+v", status)
+	}
+}
+
+func TestBugcrowdCredentialsAcceptAPIToken(t *testing.T) {
+	f := newAPIFixture(t)
+	clearBugcrowdSettings(t, f)
+	t.Cleanup(func() { clearBugcrowdSettings(t, f) })
+
+	code, body := f.do(http.MethodPut, "/api/programs/credentials",
+		`{"platform":"bugcrowd","api_token":"id:secret","username":"api@example.test"}`)
+	if code != http.StatusOK {
+		t.Fatalf("save = %d: %s", code, body)
+	}
+	apiToken, ok, err := f.pg.GetSetting(settingProgramsBugcrowdAPIToken)
+	if err != nil || !ok || apiToken != "Token id:secret" {
+		t.Fatalf("stored api token = (%q, %v, %v)", apiToken, ok, err)
+	}
+	session, _, _ := f.pg.GetSetting(settingProgramsBugcrowdSession)
+	if session != "" {
+		t.Fatalf("api-token-only save must not create a session, got %q", session)
+	}
+	status := f.platformsPayload().Poll["bugcrowd"]
+	if !status.Configured || status.Username != "api@example.test" {
+		t.Fatalf("poll status = %+v", status)
+	}
+
+	// Re-saving with blank secret fields keeps the stored API token so the
+	// operator can change the label without re-pasting the credential.
+	code, body = f.do(http.MethodPut, "/api/programs/credentials",
+		`{"platform":"bugcrowd","username":"renamed@example.test"}`)
+	if code != http.StatusOK {
+		t.Fatalf("label-only save = %d: %s", code, body)
+	}
+	apiToken, _, _ = f.pg.GetSetting(settingProgramsBugcrowdAPIToken)
+	if apiToken != "Token id:secret" {
+		t.Fatalf("label-only save lost the api token: %q", apiToken)
 	}
 }
 
@@ -148,7 +184,7 @@ func TestBugcrowdClearRemovesAllSettings(t *testing.T) {
 		t.Fatalf("clear = %d: %s", code, body)
 	}
 	for _, key := range []string{
-		settingProgramsBugcrowdSession, settingProgramsBugcrowdLabel, settingProgramsBugcrowdPublicOnly,
+		settingProgramsBugcrowdAPIToken, settingProgramsBugcrowdSession, settingProgramsBugcrowdLabel, settingProgramsBugcrowdPublicOnly,
 	} {
 		if got, _, _ := f.pg.GetSetting(key); got != "" {
 			t.Fatalf("%s = %q after clear, want empty", key, got)

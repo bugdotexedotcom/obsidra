@@ -279,10 +279,12 @@ function CredentialsSheet({
 }) {
   const usernameId = React.useId();
   const tokenId = React.useId();
+  const apiTokenId = React.useId();
   const publicOnlyId = React.useId();
   const [platform, setPlatform] = React.useState(PLATFORM);
   const [username, setUsername] = React.useState("");
   const [token, setToken] = React.useState("");
+  const [apiToken, setApiToken] = React.useState("");
   const [publicOnly, setPublicOnly] = React.useState(false);
   const [saving, setSaving] = React.useState(false);
   const [removing, setRemoving] = React.useState(false);
@@ -294,14 +296,15 @@ function CredentialsSheet({
     if (!open) return;
     setUsername(status?.username ?? "");
     setToken("");
+    setApiToken("");
     setPublicOnly(false);
     setConfirmRemove(false);
   }, [open, status?.username]);
 
   async function save() {
     if (isBugcrowd) {
-      if (!publicOnly && !token.trim()) {
-        toast.error("Paste a Bugcrowd session cookie, or turn on public-only polling");
+      if (!publicOnly && !apiToken.trim() && !token.trim() && !configured) {
+        toast.error("Paste a Hacker API token or a legacy session cookie, or turn on public-only polling");
         return;
       }
     } else if (!username.trim() || !token.trim()) {
@@ -314,9 +317,11 @@ function CredentialsSheet({
         platform,
         username: username.trim(),
         token: token.trim(),
+        api_token: isBugcrowd ? apiToken.trim() : undefined,
         public_only: isBugcrowd ? publicOnly : undefined,
       });
       setToken("");
+      setApiToken("");
       onSaved(result.poll);
       onOpenChange(false);
       toast.success(result.poll_started ? "Credentials saved, a poll started" : "Credentials saved");
@@ -333,6 +338,7 @@ function CredentialsSheet({
       const result = await api.programs.clearCredentials(platform);
       onSaved(result.poll);
       setToken("");
+      setApiToken("");
       setConfirmRemove(false);
       onOpenChange(false);
       toast.success("Credentials removed");
@@ -358,7 +364,7 @@ function CredentialsSheet({
             {isHackenProof
               ? "HackenProof programs are read through the HackenProof MCP server configured under System, MCP."
               : isBugcrowd
-                ? "Bugcrowd has no researcher API: the poller reads the same JSON the website does, with a session cookie copied from your browser. The cookie is stored on the server and never returned by the API."
+                ? "Bugcrowd programs, scope and briefs are read through the official Hacker API with an API token. A legacy session cookie is optional and only adds pending invitations and public statistics. Credentials are stored on the server and never returned by the API."
                 : "The account name and API token are stored on the server. The token is never returned by the API, so it cannot be displayed again."}
           </SheetDescription>
         </SheetHeader>
@@ -398,8 +404,8 @@ function CredentialsSheet({
                 </SelectContent>
               </Select>
               <FieldDescription>
-                HackerOne stores a username and token here; HackenProof reads through its MCP server; Bugcrowd takes a
-                browser session cookie.
+                HackerOne stores a username and token here; HackenProof reads through its MCP server; Bugcrowd uses a
+                Hacker API token, with an optional legacy session cookie.
               </FieldDescription>
             </Field>
             <Field>
@@ -414,11 +420,36 @@ function CredentialsSheet({
                 placeholder={isBugcrowd ? "you@example.com, shown as the credential hint" : "HackerOne username"}
               />
             </Field>
+            {isBugcrowd && (
+              <Field>
+                <FieldLabel htmlFor={apiTokenId}>Hacker API token</FieldLabel>
+                <Input
+                  id={apiTokenId}
+                  type="password"
+                  autoComplete="off"
+                  spellCheck={false}
+                  disabled={saving || removing}
+                  value={apiToken}
+                  onChange={(e) => setApiToken(e.target.value)}
+                  placeholder={
+                    configured
+                      ? "Paste a new API token to replace the stored one"
+                      : "Token from bugcrowd.com/settings/api_credentials"
+                  }
+                />
+                <FieldDescription>
+                  Used for engagements, scope and briefs. Paste the value exactly as shown (it starts with
+                  <span className="font-mono"> Token</span>). A new value replaces the stored one on save.
+                </FieldDescription>
+              </Field>
+            )}
             <Field>
-              <FieldLabel htmlFor={tokenId}>{isBugcrowd ? "Session cookie" : "API token"}</FieldLabel>
+              <FieldLabel htmlFor={tokenId}>
+                {isBugcrowd ? "Legacy session cookie (optional)" : "API token"}
+              </FieldLabel>
               <Input
                 id={tokenId}
-                type={isBugcrowd ? "text" : "password"}
+                type="password"
                 autoComplete="off"
                 spellCheck={false}
                 disabled={saving || removing}
@@ -427,8 +458,8 @@ function CredentialsSheet({
                 placeholder={
                   isBugcrowd
                     ? configured
-                      ? "Paste a new _bugcrowd_session value to replace the stored one"
-                      : "_bugcrowd_session value from your browser"
+                      ? "Paste a new _bugcrowd_session to replace the stored one"
+                      : "_bugcrowd_session value (optional)"
                     : configured
                       ? "Enter a new token to replace the stored one"
                       : "Token from your HackerOne account settings"
@@ -436,7 +467,7 @@ function CredentialsSheet({
               />
               <FieldDescription>
                 {isBugcrowd
-                  ? "DevTools, Application, Cookies, bugcrowd.com, _bugcrowd_session. A new value replaces the stored one on save."
+                  ? "Optional. Only needed for pending invitations and public statistics, which the Hacker API does not expose."
                   : "Read from your HackerOne account settings. A new token replaces the stored one on save."}
               </FieldDescription>
             </Field>
@@ -457,7 +488,7 @@ function CredentialsSheet({
                   disabled={saving || removing}
                 />
                 <Label htmlFor={publicOnlyId} className="font-normal text-xs">
-                  Poll public programs without signing in
+                  Poll public programs without credentials (legacy)
                 </Label>
               </div>
             )}
@@ -483,7 +514,7 @@ function CredentialsSheet({
           <AlertDialogContent>
             <AlertDialogHeader>
               <AlertDialogTitle>
-                Remove the stored {isBugcrowd ? "Bugcrowd session" : "HackerOne credentials"}?
+                Remove the stored {isBugcrowd ? "Bugcrowd credentials" : "HackerOne credentials"}?
               </AlertDialogTitle>
               <AlertDialogDescription>
                 Program polling stops until new credentials are saved. Programs and history already stored stay in the

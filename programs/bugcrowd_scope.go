@@ -28,12 +28,16 @@ type ScopeDetail struct {
 	// LastChangedAt is the platform's own "last changed" date: the newest brief version's
 	// publication. Bugcrowd reports no program-level updated_at, and without this the UI
 	// shows "no change recorded" next to assets it just dated as added days ago.
-	LastChangedAt      *time.Time
-	SubmissionState    string
-	OpenScope          *bool
-	Policy             string
+	LastChangedAt   *time.Time
+	SubmissionState string
+	OpenScope       *bool
+	Policy          string
+	// PolicyFetched distinguishes a real read that produced an empty policy from
+	// a source that could not read the brief at all.
+	PolicyFetched      bool
 	BountyTable        BountyTable
 	BountyFetched      bool
+	OffersBounties     *bool
 	StartedAcceptingAt *time.Time
 }
 
@@ -43,9 +47,16 @@ func (c *BugcrowdClient) FetchScopes(ctx context.Context, handle string) ([]Scop
 	return items, err
 }
 
-// FetchScopesWithDetail reads one program's changelog, then its current version
-// document, and maps both the scope and the program fields it carries.
+// FetchScopesWithDetail reads one program's scope and detail. With an API
+// token it uses the Hacker API; otherwise it reads the legacy web document.
 func (c *BugcrowdClient) FetchScopesWithDetail(ctx context.Context, handle string) ([]ScopeItem, ScopeDetail, error) {
+	if strings.TrimSpace(c.APIToken) != "" {
+		return c.fetchScopesWithDetailAPI(ctx, handle)
+	}
+	return c.fetchScopesWithDetailWeb(ctx, handle)
+}
+
+func (c *BugcrowdClient) fetchScopesWithDetailWeb(ctx context.Context, handle string) ([]ScopeItem, ScopeDetail, error) {
 	docPath, changelog, err := c.latestChangelog(ctx, handle)
 	if err != nil {
 		return nil, ScopeDetail{}, c.scopeErr(handle, err)
@@ -335,6 +346,7 @@ func (d bugcrowdDocument) detail() ScopeDetail {
 		SubmissionState:    bugcrowdSubmissionState(d.Data.Engagement.State),
 		OpenScope:          &open,
 		Policy:             bugcrowdPolicyText(d),
+		PolicyFetched:      true,
 		BountyFetched:      true,
 		StartedAcceptingAt: d.Data.Engagement.StartsAt,
 	}

@@ -1729,7 +1729,7 @@ export const api = {
     insightConfig: () => get<InsightConfig>("/programs/insight/config"),
     saveInsightConfig: (body: InsightConfig) => put<InsightConfig>("/programs/insight/config", body),
     config: () => get<ProgramConfigResponse>("/programs/config"),
-    saveCredentials: (body: { platform: string; username: string; token: string; public_only?: boolean }) =>
+    saveCredentials: (body: { platform: string; username: string; token: string; api_token?: string; public_only?: boolean }) =>
       put<{ ok: boolean; poll_started: boolean; poll: Record<string, PlatformStatus> }>("/programs/credentials", body),
     clearCredentials: (platform: string) =>
       del<{ ok: boolean; poll: Record<string, PlatformStatus> }>(

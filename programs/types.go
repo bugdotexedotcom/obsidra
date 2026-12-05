@@ -208,6 +208,14 @@ type Snapshot struct {
 	BountyTable        BountyTable
 	Scopes             []ScopeItem
 	Stats              *ProgramStats
+	// AccessKnown reports that the source could distinguish private/invited
+	// engagements. The Hacker API does not expose those flags, so the poller
+	// preserves the stored values instead of overwriting them with false.
+	AccessKnown bool
+	// OffersBountiesKnown reports that the listing itself knew whether the
+	// program pays. The Hacker API's "Open Bug Bounty" type is ambiguous, so
+	// the scope read supplies the authoritative value.
+	OffersBountiesKnown bool
 }
 
 // BaselineAspects marks the parts of a program this instance has not yet read once.
