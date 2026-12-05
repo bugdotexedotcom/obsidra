@@ -1361,3 +1361,445 @@ func buildMultiLevelNamespacePermutations(rootDomain string, seeds []string, cap
 	sort.Strings(out)
 	return out
 }
+
+// --- 13. ZoomEye Free Hidden-Asset Discovery (ported from tools/zoomeye_recon.py) ---
+
+// zoomEyeBaseURL is the free web-search endpoint behind www.zoomeye.ai. It is a
+// passive third-party intel source: queries read ZoomEye's stored scan data and
+// never touch the target.
+const zoomEyeBaseURL = "https://www.zoomeye.ai"
+
+const zoomEyeUserAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+// zoomEyeRequestDelay matches the proven python client's pacing: faster clients
+// get 429'd and eventually IP-banned.
+const zoomEyeRequestDelay = 6500 * time.Millisecond
+
+// zoomEyeSoftBudget bounds one action call no matter how many pages/details were
+// asked for, so the tool never occupies a worker slot for many minutes.
+const zoomEyeSoftBudget = 4 * time.Minute
+
+func (s *Server) zoomEyeJWT() string {
+	if v := strings.TrimSpace(os.Getenv("ZE_JWT")); v != "" {
+		return v
+	}
+	if s != nil && s.m != nil && s.m.pg != nil {
+		if v, _, _ := s.m.pg.GetSetting("zoomeye_jwt"); v != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+// zoomEyeClient is a rate-limited ZoomEye web client. The optional JWT travels
+// only in the Cube-Authorization header and is never included in errors.
+type zoomEyeClient struct {
+	http  *http.Client
+	jwt   string
+	mu    sync.Mutex
+	last  time.Time
+	calls int
+}
+
+func newZoomEyeClient(jwt string) *zoomEyeClient {
+	return &zoomEyeClient{
+		http: &http.Client{Timeout: 45 * time.Second},
+		jwt:  jwt,
+	}
+}
+
+// get performs one throttled GET, retrying 429 twice and honoring Retry-After.
+func (z *zoomEyeClient) get(ctx context.Context, path string, query url.Values) (map[string]any, error) {
+	for attempt := 0; ; attempt++ {
+		z.mu.Lock()
+		wait := time.Duration(0)
+		if !z.last.IsZero() {
+			wait = zoomEyeRequestDelay - time.Since(z.last)
+		}
+		z.last = time.Now()
+		z.calls++
+		z.mu.Unlock()
+		if wait > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(wait):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, zoomEyeBaseURL+path+"?"+query.Encode(), nil)
+		if err != nil {
+			return nil, fmt.Errorf("zoomeye: build request: %w", err)
+		}
+		req.Header.Set("User-Agent", zoomEyeUserAgent)
+		req.Header.Set("Accept", "application/json")
+		if z.jwt != "" {
+			req.Header.Set("Cube-Authorization", z.jwt)
+		}
+		resp, err := z.http.Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("zoomeye: request: %w", err)
+		}
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		_ = resp.Body.Close()
+		var parsed map[string]any
+		if json.Unmarshal(raw, &parsed) != nil || parsed == nil {
+			parsed = map[string]any{}
+		}
+		if resp.StatusCode == http.StatusTooManyRequests || parsed["code"] == float64(429) {
+			if attempt < 2 {
+				retry := 6 * time.Second
+				if d, ok := parsed["details"].(map[string]any); ok {
+					if ra, ok2 := d["retry_after"].(float64); ok2 && ra > 0 {
+						retry = time.Duration(ra) * time.Second
+					}
+				}
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(retry + time.Second):
+				}
+				continue
+			}
+			return nil, errors.New("zoomeye: rate limited (HTTP 429) after retries; slow down or add a zoomeye_jwt")
+		}
+		if resp.StatusCode != 200 {
+			return nil, fmt.Errorf("zoomeye: HTTP %d", resp.StatusCode)
+		}
+		return parsed, nil
+	}
+}
+
+// zoomEyeNormHost normalizes one candidate hostname the same way the python
+// client does: strip scheme/userinfo/port/wildcard, lowercase, drop trailing dot.
+func zoomEyeNormHost(h string) string {
+	h = strings.ToLower(strings.TrimSpace(h))
+	h = strings.TrimSuffix(h, ".")
+	if i := strings.Index(h, "://"); i >= 0 {
+		h = h[i+3:]
+	}
+	if i := strings.IndexAny(h, "/?#"); i >= 0 {
+		h = h[:i]
+	}
+	if i := strings.LastIndex(h, "@"); i >= 0 {
+		h = h[i+1:]
+	}
+	if strings.HasPrefix(h, "[") {
+		return "" // bare IPv6 literals are not subdomain assets
+	}
+	if i := strings.LastIndex(h, ":"); i >= 0 && strings.Count(h, ":") == 1 {
+		h = h[:i]
+	}
+	h = strings.TrimPrefix(h, "*.")
+	if h == "" || strings.ContainsAny(h, " \t\r\n") {
+		return ""
+	}
+	return h
+}
+
+func zoomEyeUnder(h, apex string) bool {
+	return h == apex || strings.HasSuffix(h, "."+apex)
+}
+
+var (
+	zoomEyeWildRegexTmpl = `(?i)\*\.((?:[a-z0-9_-]+\.)*%s)\b`
+	zoomEyeHostRegexTmpl = `(?i)\b(?:[a-z0-9_-]+\.)*%s\b`
+)
+
+// zoomEyeExtractNames pulls in-apex hostnames and wildcard apexes out of one
+// free-text record field (SSL cert, headers, body, title, domains list).
+func zoomEyeExtractNames(value any, apex string) (names, wildcards []string) {
+	if value == nil {
+		return nil, nil
+	}
+	var text string
+	switch v := value.(type) {
+	case string:
+		text = v
+	case []any:
+		parts := make([]string, 0, len(v))
+		for _, e := range v {
+			if s, ok := e.(string); ok {
+				parts = append(parts, s)
+			}
+		}
+		text = strings.Join(parts, " ")
+	default:
+		raw, _ := json.Marshal(value)
+		text = string(raw)
+	}
+	if text == "" {
+		return nil, nil
+	}
+	escaped := regexp.QuoteMeta(apex)
+	wildRe := regexp.MustCompile(fmt.Sprintf(zoomEyeWildRegexTmpl, escaped))
+	hostRe := regexp.MustCompile(fmt.Sprintf(zoomEyeHostRegexTmpl, escaped))
+	seenN, seenW := map[string]bool{}, map[string]bool{}
+	for _, m := range wildRe.FindAllStringSubmatch(text, 200) {
+		h := zoomEyeNormHost(m[1])
+		if h != "" && !seenW[h] {
+			seenW[h] = true
+			wildcards = append(wildcards, h)
+		}
+	}
+	text = wildRe.ReplaceAllString(text, " ")
+	for _, raw := range hostRe.FindAllString(text, 400) {
+		h := zoomEyeNormHost(raw)
+		if h == "" || !zoomEyeUnder(h, apex) || seenN[h] {
+			continue
+		}
+		seenN[h] = true
+		names = append(names, h)
+	}
+	return names, wildcards
+}
+
+// reconActionZoomEyeLookup queries ZoomEye's free web-search endpoint for the
+// apex (exact + wildcard dorks, optional IS_NEW/IS_CHANGED, custom dorks and
+// CIDRs), then walks each result's qid through /api/search_info to mine SSL
+// certs, headers, bodies and titles for more in-apex hostnames. Optional JWT
+// (encrypted zoomeye_jwt setting or ZE_JWT env) raises the page size 10 -> 50.
+func (s *Server) reconActionZoomEyeLookup(ctx context.Context, taskID int64, rootDomain string, customDorks []string, includeNewChanges bool, maxPages, maxDetail int) (map[string]any, error) {
+	rootLow := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(rootDomain), "*."))
+	if rootLow == "" {
+		return nil, errors.New("root_domain is required for action=zoomeye_lookup")
+	}
+	if maxPages <= 0 {
+		maxPages = 1
+	}
+	if maxPages > 5 {
+		maxPages = 5
+	}
+	if maxDetail <= 0 {
+		maxDetail = 10
+	}
+	if maxDetail > 30 {
+		maxDetail = 30
+	}
+	jwt := s.zoomEyeJWT()
+	ze := newZoomEyeClient(jwt)
+	deadline := time.Now().Add(zoomEyeSoftBudget)
+
+	pageSize := 10
+	if jwt != "" {
+		pageSize = 50
+	}
+	type zoomQuery struct{ label, dork string }
+	queries := []zoomQuery{
+		{"exact", fmt.Sprintf(`domain=%q`, rootLow)},
+		{"wildcard", fmt.Sprintf(`domain=%q`, "*."+rootLow)},
+	}
+	if includeNewChanges {
+		queries = append(queries,
+			zoomQuery{"new", fmt.Sprintf(`IS_NEW=true && domain=%q`, rootLow)},
+			zoomQuery{"changed", fmt.Sprintf(`IS_CHANGED=true && domain=%q`, rootLow)},
+		)
+	}
+	for i, d := range customDorks {
+		if d = strings.TrimSpace(d); d != "" {
+			queries = append(queries, zoomQuery{fmt.Sprintf("dork%d", i+1), d})
+		}
+	}
+
+	knownHosts := map[string]bool{rootLow: true}
+	prov := map[string][]string{}
+	wildcards := map[string]bool{}
+	related := map[string]bool{}
+	var qids []string
+	seenQID := map[string]bool{}
+	var engineErrors []string
+	searchRows := 0
+
+	note := func(host, source string) {
+		host = zoomEyeNormHost(host)
+		if host == "" {
+			return
+		}
+		if !zoomEyeUnder(host, rootLow) {
+			if len(related) < 100 {
+				related[host] = true
+			}
+			return
+		}
+		if !knownHosts[host] {
+			knownHosts[host] = true
+		}
+		if len(prov[host]) < 8 {
+			prov[host] = append(prov[host], source)
+		}
+	}
+
+	recordMatches := func(label string, matches []any) []string {
+		var sites []string
+		for _, m := range matches {
+			rec, ok := m.(map[string]any)
+			if !ok {
+				continue
+			}
+			searchRows++
+			site := ""
+			if v, ok := rec["site"].(string); ok {
+				site = zoomEyeNormHost(v)
+			}
+			if site != "" {
+				note(site, label)
+				sites = append(sites, site)
+			}
+			if q, ok := rec["qid"].(string); ok && q != "" && !seenQID[q] {
+				seenQID[q] = true
+				qids = append(qids, q)
+			}
+		}
+		return sites
+	}
+
+	for _, q := range queries {
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			break
+		}
+		for page := 1; page <= maxPages; page++ {
+			qv := url.Values{}
+			qv.Set("q", q.dork)
+			qv.Set("t", "web")
+			qv.Set("page", strconv.Itoa(page))
+			qv.Set("pageSize", strconv.Itoa(pageSize))
+			res, err := ze.get(ctx, "/api/search", qv)
+			if err != nil {
+				engineErrors = append(engineErrors, q.label+": "+err.Error())
+				break
+			}
+			matches, _ := res["matches"].([]any)
+			if len(matches) == 0 {
+				break
+			}
+			recordMatches(q.label, matches)
+			if len(matches) < pageSize {
+				break
+			}
+		}
+	}
+
+	// qid detail graph: one /api/search_info per qid mines SSL SAN, headers,
+	// body and titles for additional in-apex hosts.
+	detailCalls := 0
+	var detailNovel []string
+	seenDetail := map[string]bool{}
+	for _, qid := range qids {
+		if detailCalls >= maxDetail || ctx.Err() != nil || time.Now().After(deadline) {
+			break
+		}
+		if seenDetail[qid] {
+			continue
+		}
+		seenDetail[qid] = true
+		detailCalls++
+		qv := url.Values{}
+		qv.Set("qid", qid)
+		res, err := ze.get(ctx, "/api/search_info", qv)
+		if err != nil {
+			engineErrors = append(engineErrors, "detail: "+err.Error())
+			continue
+		}
+		matches, _ := res["matches"].([]any)
+		if len(matches) == 0 {
+			continue
+		}
+		rec, _ := matches[0].(map[string]any)
+		if rec == nil {
+			continue
+		}
+		var found []string
+		for _, field := range []string{"domains", "ssl", "headers", "header", "body", "body_moved", "title", "title_list"} {
+			names, wilds := zoomEyeExtractNames(rec[field], rootLow)
+			for _, w := range wilds {
+				wildcards[w] = true
+			}
+			for _, h := range names {
+				note(h, "detail:"+field)
+				found = append(found, h)
+			}
+		}
+		for _, h := range found {
+			if !seenDetail[h] && zoomEyeUnder(h, rootLow) {
+				seenDetail[h] = true
+				// One expansion level: queue the host's own :443 record.
+				detailNovel = append(detailNovel, h)
+			}
+		}
+	}
+	_ = detailNovel // one-level walk only; deeper walks cost too many requests
+
+	// Classify against the task's authorized scope and known assets.
+	inScope := make([]string, 0, len(knownHosts))
+	for h := range knownHosts {
+		if h == rootLow {
+			continue
+		}
+		if zoomEyeUnder(h, rootLow) {
+			inScope = append(inScope, h)
+		}
+	}
+	sort.Strings(inScope)
+	knownAssets := map[string]bool{}
+	if taskID > 0 && s != nil && s.m != nil && s.m.pg != nil {
+		rows, qerr := s.m.pg.QueryContext(ctx, `
+SELECT DISTINCT lower(COALESCE(a.domain,'')) FROM task_asset_links l
+JOIN assets a ON a.id = l.asset_id WHERE l.task_id = $1 AND a.domain <> ''`, taskID)
+		if qerr == nil {
+			for rows.Next() {
+				var d string
+				if rows.Scan(&d) == nil && d != "" {
+					knownAssets[d] = true
+				}
+			}
+			rows.Close()
+		}
+	}
+	var novelInScope, existingInScope, passiveOther []string
+	for _, h := range inScope {
+		if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
+			if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); aerr == nil && !ok {
+				if len(passiveOther) < 100 {
+					passiveOther = append(passiveOther, h)
+				}
+				continue
+			}
+		}
+		if knownAssets[h] {
+			existingInScope = append(existingInScope, h)
+		} else {
+			novelInScope = append(novelInScope, h)
+		}
+	}
+	persisted := autoPersistReconSubdomains(s.reconAssetStoreForTask(taskID), taskID, reconSubdomainObservationsFromHosts(novelInScope))
+	if len(novelInScope) > 300 {
+		novelInScope = novelInScope[:300]
+	}
+
+	wildList := make([]string, 0, len(wildcards))
+	for w := range wildcards {
+		wildList = append(wildList, w)
+	}
+	sort.Strings(wildList)
+	relatedList := make([]string, 0, len(related))
+	for r := range related {
+		relatedList = append(relatedList, r)
+	}
+	sort.Strings(relatedList)
+
+	return map[string]any{
+		"action":                     "zoomeye_lookup",
+		"root_domain":                rootLow,
+		"authenticated":              jwt != "",
+		"queries":                    len(queries),
+		"search_rows":                searchRows,
+		"detail_calls":               detailCalls,
+		"api_requests":               ze.calls,
+		"discovered_subdomains":      inScope,
+		"novel_in_scope_hosts":       novelInScope,
+		"already_known_count":        len(existingInScope),
+		"wildcard_hosts":             wildList,
+		"related_out_of_scope_hosts": relatedList,
+		"errors":                     engineErrors,
+		"auto_persisted_subdomains":  persisted,
+	}, nil
+}

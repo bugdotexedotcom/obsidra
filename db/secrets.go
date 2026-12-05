@@ -35,6 +35,8 @@ var secretSettingKeys = []string{
 	// Platform credentials: a token or session cookie is as sensitive as any API
 	// key, and their setting namespace would otherwise look like ordinary config.
 	"programs.hackerone.token", "programs.bugcrowd.api_token", "programs.bugcrowd.session",
+	// Recon intel-session tokens: a ZoomEye web JWT is a bearer credential.
+	"zoomeye_jwt",
 	// The test-email IMAP password is a credential like any other.
 	"test_email.imap_password",
 	// Multi-mailbox profiles carry IMAP/SMTP passwords and optional proxy credentials.

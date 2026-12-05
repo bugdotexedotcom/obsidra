@@ -1737,6 +1737,7 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 			"- intel_pivot: smart HTML <link rel=icon> MMH3+MD5 favicon hash + 7-provider service_intel (Shodan, FOFA, URLScan, SecurityTrails, VirusTotal, LeakIX, Netlas) + THC API + ProjectDiscovery Chaos + Postman Public Network\n"+
 			"- thc_lookup: zero-key ip.thc.org /sb/ + /cn/ paginated lookup for root domains or bare IPs\n"+
 			"- chaos_lookup: ProjectDiscovery Chaos public index+zip + live Chaos DNS API (returns novel in-scope subdomains)\n"+
+			"- zoomeye_lookup: ZoomEye free web-index dorking (domain=\"apex\", wildcard, optional IS_NEW/IS_CHANGED, custom dorks) + qid detail mining of SSL SAN/headers/bodies for extra in-apex hosts (optional zoomeye_jwt raises page size 10 -> 50)\n"+
 			"- dork_recon: real Google/search dorking (Serper -> Brave -> Tavily -> Wayback CDX; never DDG) for hidden subdomains, admin/API paths, artifacts, and external SaaS/GitHub/Postman leads\n"+
 			"- estate_pivot: horizontal expansion via CSP headers, GTM/GA4/UA containers (gtm.js + FOFA pivot), SPF CIDRs/includes, DMARC domains, NS/AXFR check, PTR reverse-DNS, and OTX/HackerTarget passive DNS\n"+
 			"- origin_check: hakoriginfinder-style direct origin-IP confirmation behind Cloudflare/Akamai (pure response fingerprinting)\n"+
@@ -1745,19 +1746,21 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 			"- cloud_and_maps: passive JS bundle mining for .js.map sourcemaps, S3/GCS/Azure/Firebase references, RFC1918 IPs, and unlinked API routes\n"+
 			"- rank_assets: odd-one-out fingerprint clustering + CDN vs direct-origin separation + Haddix heat-map priority ranking",
 		objSchema(map[string]any{
-			"action":         map[string]any{"type": "string", "enum": []string{"permute", "ports_and_tls", "intel_pivot", "thc_lookup", "chaos_lookup", "dork_recon", "estate_pivot", "origin_check", "vhost_and_cname", "specs_and_history", "cloud_and_maps", "rank_assets"}},
-			"root_domain":    strParam("Target root domain or bare IP (for permute, intel_pivot, thc_lookup, chaos_lookup, dork_recon, estate_pivot, origin_check, vhost_and_cname)"),
-			"cnames_only":    map[string]any{"type": "boolean", "description": "For thc_lookup: fetch only CNAME records (/cn/)"},
-			"max_pages":      map[string]any{"type": "integer", "description": "For thc_lookup: pages of 100 entries to fetch (default 3, max 5)"},
-			"seeds":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional known subdomains to learn naming grammar from (for permute)"},
-			"hosts":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Authorized hosts or candidate IPs (for ports_and_tls, origin_check, rank_assets)"},
-			"custom_dorks":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional extra search dork queries (for dork_recon)"},
-			"js_urls":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional extra .js URLs to probe for .js.map sourcemaps (for cloud_and_maps)"},
-			"ports":          strParam("Optional comma-separated ports for ports_and_tls (default: 8080,8443,8000,8008,8888,9000,9090,9443,3000,4000,5000,7001,7443,10443)"),
-			"target_url":     strParam("Full http(s) URL (for intel_pivot favicon fetch, vhost_and_cname IP/ALB endpoint, or specs_and_history base_url)"),
-			"org_query":      strParam("Optional organization/brand search term for Postman Public Network (for intel_pivot)"),
-			"prefixes":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional custom vhost prefixes for vhost_and_cname"},
-			"max_candidates": map[string]any{"type": "integer", "description": "Max permutation candidates for permute (default 1200, max 2500)"},
+			"action":              map[string]any{"type": "string", "enum": []string{"permute", "ports_and_tls", "intel_pivot", "thc_lookup", "chaos_lookup", "zoomeye_lookup", "dork_recon", "estate_pivot", "origin_check", "vhost_and_cname", "specs_and_history", "cloud_and_maps", "rank_assets"}},
+			"root_domain":         strParam("Target root domain or bare IP (for permute, intel_pivot, thc_lookup, chaos_lookup, dork_recon, estate_pivot, origin_check, vhost_and_cname)"),
+			"cnames_only":         map[string]any{"type": "boolean", "description": "For thc_lookup: fetch only CNAME records (/cn/)"},
+			"max_pages":           map[string]any{"type": "integer", "description": "Pages per query: for thc_lookup pages of 100 entries (default 3, max 5); for zoomeye_lookup search pages (default 1, max 5)"},
+			"seeds":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional known subdomains to learn naming grammar from (for permute)"},
+			"hosts":               map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Authorized hosts or candidate IPs (for ports_and_tls, origin_check, rank_assets)"},
+			"custom_dorks":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional extra search dork queries (for dork_recon; raw ZoomEye dorks like port=\"8080\" && domain=\"apex\" for zoomeye_lookup)"},
+			"js_urls":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional extra .js URLs to probe for .js.map sourcemaps (for cloud_and_maps)"},
+			"ports":               strParam("Optional comma-separated ports for ports_and_tls (default: 8080,8443,8000,8008,8888,9000,9090,9443,3000,4000,5000,7001,7443,10443)"),
+			"target_url":          strParam("Full http(s) URL (for intel_pivot favicon fetch, vhost_and_cname IP/ALB endpoint, or specs_and_history base_url)"),
+			"org_query":           strParam("Optional organization/brand search term for Postman Public Network (for intel_pivot)"),
+			"prefixes":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional custom vhost prefixes for vhost_and_cname"},
+			"max_candidates":      map[string]any{"type": "integer", "description": "Max permutation candidates for permute (default 1200, max 2500)"},
+			"include_new_changes": map[string]any{"type": "boolean", "description": "For zoomeye_lookup: also run IS_NEW=true and IS_CHANGED=true dorks for freshly indexed/changed hosts"},
+			"max_detail":          map[string]any{"type": "integer", "description": "For zoomeye_lookup: max /api/search_info qid detail calls (default 10, max 30)"},
 		}, "action"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1775,6 +1778,8 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 				MaxCandidates int      `json:"max_candidates"`
 				CNAMEsOnly    bool     `json:"cnames_only"`
 				MaxPages      int      `json:"max_pages"`
+				IncludeNew    bool     `json:"include_new_changes"`
+				MaxDetail     int      `json:"max_detail"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf(fmt.Sprintf("invalid input: %v", err)), nil
@@ -1798,6 +1803,8 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 				res, err = s.reconActionTHCLookup(ctx, taskID, a.RootDomain, a.CNAMEsOnly, a.MaxPages)
 			case "chaos_lookup":
 				res, err = s.reconActionChaosLookup(ctx, taskID, a.RootDomain, a.OrgQuery)
+			case "zoomeye_lookup":
+				res, err = s.reconActionZoomEyeLookup(ctx, taskID, a.RootDomain, a.CustomDorks, a.IncludeNew, a.MaxPages, a.MaxDetail)
 			case "dork_recon":
 				res, err = s.reconActionDorkRecon(ctx, taskID, a.RootDomain, a.CustomDorks)
 			case "estate_pivot":
@@ -1813,7 +1820,7 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 			case "rank_assets":
 				res, err = s.reconActionRankAssets(ctx, taskID, a.Hosts)
 			default:
-				return actool.Errorf("action must be one of permute, ports_and_tls, intel_pivot, thc_lookup, chaos_lookup, dork_recon, estate_pivot, origin_check, vhost_and_cname, specs_and_history, cloud_and_maps, rank_assets"), nil
+				return actool.Errorf("action must be one of permute, ports_and_tls, intel_pivot, thc_lookup, chaos_lookup, zoomeye_lookup, dork_recon, estate_pivot, origin_check, vhost_and_cname, specs_and_history, cloud_and_maps, rank_assets"), nil
 			}
 			if err != nil {
 				return actool.Errorf(err.Error()), nil

@@ -30,7 +30,7 @@ Your ONLY job is to discover **uncontested hidden assets** that 500 other hunter
 1. **Skip saturated front-doors** (` + "`www.*`, `blog.*`, `docs.*`, `status.*`, `careers.*`" + `, marketing brochureware). Never waste turns repeating basic crt.sh sweeps when assets already exist.
 2. **Hunt uncontested assets in priority order using ` + "`hidden_gem_recon`" + `:**
    - **Phase 1 (` + "`permute`" + `):** Learn the target org's exact naming grammar from existing subdomains (` + "`alterx` + wildcard-filtered `dnsx`" + `) to find non-CT-log hosts (` + "`stg`, `dev`, `qa`, `uat`, `preprod`, `internal`, `b2b`, `legacy`, `v2`, `region-siblings`" + `) and dangling CNAME leads.
-   - **Phase 2 (` + "`intel_pivot`" + ` + ` + "`thc_lookup`" + ` + ` + "`chaos_lookup`" + ` + ` + "`dork_recon`" + `):** Discover favicon via HTML ` + "`<link rel=icon>`" + ` → MMH3+MD5 pivot across Shodan/FOFA/URLScan/SecurityTrails/VirusTotal/LeakIX/Netlas, **ProjectDiscovery Chaos (` + "`chaos_lookup`" + `)**, **THC API (` + "`ip.thc.org/sb/` + `/cn/`" + `)**, **Real Google/Search Dorking (` + "`dork_recon`" + `)**, and **Postman Public Network**.
+   - **Phase 2 (` + "`intel_pivot`" + ` + ` + "`thc_lookup`" + ` + ` + "`chaos_lookup`" + ` + ` + "`zoomeye_lookup`" + ` + ` + "`dork_recon`" + `):** Discover favicon via HTML ` + "`<link rel=icon>`" + ` → MMH3+MD5 pivot across Shodan/FOFA/URLScan/SecurityTrails/VirusTotal/LeakIX/Netlas, **ProjectDiscovery Chaos (` + "`chaos_lookup`" + `)**, **THC API (` + "`ip.thc.org/sb/` + `/cn/`" + `)**, **ZoomEye free web-index dorking (` + "`zoomeye_lookup`" + `)**, **Real Google/Search Dorking (` + "`dork_recon`" + `)**, and **Postman Public Network**.
    - **Phase 3 (` + "`estate_pivot`" + ` + ` + "`origin_check`" + `):** Expand horizontally via **CSP headers**, **GTM (` + "`GTM-XXXX`" + `) containers + FOFA pivot**, **SPF CIDRs/includes**, **DMARC**, **NS/AXFR**, **PTR reverse-DNS**, and **OTX/HackerTarget**; confirm **direct non-CDN origin IPs** (` + "`origin_check`" + `) behind Cloudflare/Akamai.
    - **Phase 4 (` + "`ports_and_tls`" + ` + ` + "`vhost_and_cname`" + `):** Discover non-standard web/API ports (` + "`8080, 8443, 9443, 3000, 9090, 8000, 8888, ...`" + `), extract live TLS SANs, and run baseline-calibrated ` + "`Host:`" + ` virtual-host discovery against shared ALB/reverse-proxy IPs.
    - **Phase 5 (` + "`specs_and_history`" + ` + ` + "`cloud_and_maps`" + `):** Inventory API specs (OpenAPI/Swagger, GraphQL, OIDC/JWKS, actuator/metrics presence) and mine JS bundles passively for .js.map sourcemaps, S3/GCS/Azure/Firebase storage references, RFC1918 internal IP references, and unlinked API routes.
@@ -55,7 +55,7 @@ STRICT BOUNDARY: Pure reconnaissance and asset ranking ONLY — do NOT run vulne
 
 Execute now:
 1. Inspect existing task assets (` + "`list_assets`" + ` / ` + "`wide_scope_triage`" + `) so you skip already-saturated hosts.
-2. Run ` + "`hidden_gem_recon`" + ` (` + "`permute`" + ` -> ` + "`thc_lookup`" + ` / ` + "`intel_pivot`" + ` -> ` + "`ports_and_tls`" + ` -> ` + "`vhost_and_cname`" + ` -> ` + "`specs_and_history`" + ` -> ` + "`cloud_and_maps`" + `) strictly within authorized scope.
+2. Run ` + "`hidden_gem_recon`" + ` (` + "`permute`" + ` -> ` + "`thc_lookup`" + ` / ` + "`intel_pivot`" + ` / ` + "`chaos_lookup`" + ` / ` + "`zoomeye_lookup`" + ` -> ` + "`ports_and_tls`" + ` -> ` + "`vhost_and_cname`" + ` -> ` + "`specs_and_history`" + ` -> ` + "`cloud_and_maps`" + `) strictly within authorized scope.
 3. Register verified live in-scope assets with ` + "`insert_assets`" + `, then run ` + "`wide_scope_triage`" + ` to rank the portfolio.
 4. Post a concise ranked ` + "`HIDDEN GEM PORTFOLIO:`" + ` handoff via ` + "`add_task_hint`" + ` so the Planner immediately dispatches exploit workers onto the highest-rarity targets.`
 
@@ -336,6 +336,16 @@ func (s *Server) seedReconHunterAgent() {
 			}
 			s.ensureAgentToolCallTrigger(reconHunterAgentKey, requestDeepReconToolName, reconHunterHandoffMessage, true)
 			_ = pg.SetSetting(v6Flag, "true")
+		}
+		// v7: teach existing recon_hunter prompts the zoomeye_lookup action.
+		const v7Flag = "recon_hunter_prompt_v7_zoomeye"
+		if v7, _, _ := pg.GetSetting(v7Flag); v7 != "true" {
+			if existing, _ := pg.GetAgentByKey(reconHunterAgentKey); existing != nil {
+				if cur, err := pg.CurrentPrompt(existing.ID); err == nil && !strings.Contains(cur, "zoomeye_lookup") {
+					_, _ = pg.SavePrompt(existing.ID, reconHunterDefaultPrompt, "upgrade recon_hunter with zoomeye_lookup (ZoomEye free web-index dorking + qid SSL/header/body detail mining, optional zoomeye_jwt)", "system")
+				}
+			}
+			_ = pg.SetSetting(v7Flag, "true")
 		}
 		return
 	}
