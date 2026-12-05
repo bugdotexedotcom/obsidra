@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/pprof"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -129,8 +130,15 @@ type Server struct {
 	// Explicit task chains use one task-scoped dynamic provider shared by goals,
 	// planner, workers, and the main agent. Bundles are stable; their runtime reads
 	// the persisted current profile at every new LLM call.
-	taskAgentMu  sync.Mutex
-	taskAgents   map[string]*taskAgentBundle
+	taskAgentMu sync.Mutex
+	taskAgents  map[string]*taskAgentBundle
+	// taskAgentBuilds holds one mutex per task id so concurrent callers of
+	// agentsForTask for the same task build it once, while different tasks build
+	// in parallel (the cache mutex is not held during a build).
+	taskAgentBuilds map[string]*sync.Mutex
+	// taskAgentGen invalidates in-flight builds: a bundle started before the cache
+	// was flushed is discarded, because it was built from replaced settings.
+	taskAgentGen uint64
 	archiveStore *archivestore.Store
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
@@ -1143,6 +1151,17 @@ func (s *Server) Handler() http.Handler {
 	// OOB callbacks come from third-party systems that will never hold a session, and the
 	// API mux is mounted under /api/, so the public callback lives on the root mux.
 	root.Handle(oobCallbackPrefix, s.oobCallbackHandler())
+	// Loopback-only goroutine profiling. The console only publishes to 127.X
+	// and this handler refuses any other source, so an operator debugging a
+	// hung request can capture a live stack instead of inferring from logs.
+	root.Handle("/debug/pprof/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
+			http.Error(w, "loopback only", http.StatusForbidden)
+			return
+		}
+		pprof.Index(w, r)
+	}))
 	root.Handle("/", s.webuiHandler())
 	return gzipMiddleware(slowRequestMiddleware(root))
 }

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"obsidra-sdk/llm"
@@ -602,22 +603,81 @@ func (s *Server) taskRuntimeAvailable(t *Task, agentKeys ...string) bool {
 	return true
 }
 
+// taskAgentBuildHook is a test seam: it runs inside a bundle build so a test can
+// hold the build open and assert that the cache mutex is not held meanwhile. It is
+// nil in production.
+var taskAgentBuildHook func()
+
 func (s *Server) invalidateTaskAgents() {
 	s.taskAgentMu.Lock()
 	s.taskAgents = map[string]*taskAgentBundle{}
+	// Bump the generation so a build that is already running outside the lock
+	// cannot publish a bundle derived from the settings this call just replaced.
+	s.taskAgentGen++
 	s.taskAgentMu.Unlock()
 }
 
+// agentsForTask returns the cached agent bundle for a task, building it on first
+// use. The build is expensive (it dials the jump host, resolves the egress pool,
+// reads settings and wires MCP tools), so it must not run under a lock shared by
+// every task: the console's task list calls resolvedTaskStatus → Engine.ReadyFor →
+// this function for each task, and holding one process-wide mutex across a slow
+// dial blocked the task list (and the whole page) for as long as the dial took.
+//
+// Concurrent callers for the same task are still serialized by a per-task lock, and
+// a build that raced an invalidation is discarded instead of cached.
 func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	s.taskAgentMu.Lock()
-	defer s.taskAgentMu.Unlock()
-	// The cache is normally initialized by invalidateTaskAgents; a partially constructed
-	// Server (tests, and any future embedding) must not panic on the assignment below.
 	if s.taskAgents == nil {
 		s.taskAgents = map[string]*taskAgentBundle{}
 	}
 	if bundle := s.taskAgents[t.ID]; bundle != nil {
+		s.taskAgentMu.Unlock()
 		return bundle
+	}
+	if s.taskAgentBuilds == nil {
+		s.taskAgentBuilds = map[string]*sync.Mutex{}
+	}
+	buildMu := s.taskAgentBuilds[t.ID]
+	if buildMu == nil {
+		buildMu = &sync.Mutex{}
+		s.taskAgentBuilds[t.ID] = buildMu
+	}
+	gen := s.taskAgentGen
+	s.taskAgentMu.Unlock()
+
+	buildMu.Lock()
+	defer buildMu.Unlock()
+	// Another goroutine may have finished the build while this one waited.
+	s.taskAgentMu.Lock()
+	if bundle := s.taskAgents[t.ID]; bundle != nil {
+		s.taskAgentMu.Unlock()
+		return bundle
+	}
+	if gen != s.taskAgentGen {
+		// Settings changed while this goroutine queued: rebuild from the current
+		// state instead of publishing a bundle built from the replaced settings.
+		gen = s.taskAgentGen
+	}
+	s.taskAgentMu.Unlock()
+	bundle := s.buildTaskAgentBundle(t)
+	s.taskAgentMu.Lock()
+	if gen == s.taskAgentGen {
+		if s.taskAgents == nil {
+			s.taskAgents = map[string]*taskAgentBundle{}
+		}
+		s.taskAgents[t.ID] = bundle
+	}
+	s.taskAgentMu.Unlock()
+	return bundle
+}
+
+// buildTaskAgentBundle constructs one task's planner/worker/main agents. It runs
+// WITHOUT taskAgentMu held: every call it makes (jump-host dial, egress pool, MCP
+// wiring, settings reads) can block, and none of them need the cache lock.
+func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
+	if taskAgentBuildHook != nil {
+		taskAgentBuildHook()
 	}
 	s.ensureTaskJump(t)
 	s.ensureTaskEgressPool(t)
@@ -708,12 +768,10 @@ func (s *Server) agentsForTask(t *Task) *taskAgentBundle {
 	main.SetEgressProxies(t.EgressProxies)
 	main.SetWebSearch(s.webSearchFor("mainagent"))
 	main.SetSteerWork(s.engine.SteerWork) // steer_work: a human steering running work in real time
-	bundle := &taskAgentBundle{
+	return &taskAgentBundle{
 		runtime: goalRuntime, plannerRuntime: plannerRuntime, workerRuntime: workerRuntime,
 		mainRuntime: mainRuntime, pl: pl, wk: wk, main: main,
 	}
-	s.taskAgents[t.ID] = bundle
-	return bundle
 }
 
 func (s *Server) syncTaskLLMState(pt *db.Task) {

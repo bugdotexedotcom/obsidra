@@ -716,3 +716,54 @@ func TestProfileDeleteRestoresQuotaBlockedIntentWhenFallbackAvailable(t *testing
 		t.Fatalf("task did not return to fallback state: %+v", state)
 	}
 }
+
+// TestAgentsForTaskBuildsWithoutHoldingCacheLock pins the fix for the console
+// stall: resolvedTaskStatus -> Engine.ReadyFor -> agentsForTask runs the whole
+// bundle build (jump-host dial, egress pool, MCP wiring) and used to hold the
+// process-wide taskAgentMu for the duration, so one slow build blocked
+// /api/tasks for every task. The hook parks the build while the test proves the
+// cache mutex can still be acquired.
+func TestAgentsForTaskBuildsWithoutHoldingCacheLock(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg}}
+	task := &Task{ID: "lock-probe", ExpID: 1, Description: "probe", Goal: "probe"}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	done := make(chan struct{})
+	taskAgentBuildHook = func() {
+		select {
+		case <-entered:
+		default:
+			close(entered)
+		}
+		<-release
+	}
+	t.Cleanup(func() { taskAgentBuildHook = nil })
+
+	go func() {
+		defer close(done)
+		_ = s.agentsForTask(task)
+	}()
+
+	<-entered
+	cacheFree := make(chan struct{})
+	go func() {
+		s.taskAgentMu.Lock()
+		s.taskAgentMu.Unlock()
+		close(cacheFree)
+	}()
+	select {
+	case <-cacheFree:
+	case <-time.After(2 * time.Second):
+		close(release)
+		t.Fatal("taskAgentMu was held during the agent bundle build")
+	}
+
+	close(release)
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("bundle build did not finish")
+	}
+}
