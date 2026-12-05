@@ -347,14 +347,18 @@ func chownTreeAll(root string, uid, gid int) {
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
-		_ = os.Chown(path, uid, gid)
+		fi, statErr := d.Info()
+		if statErr != nil {
+			return nil
+		}
+		mode := os.FileMode(0o600)
 		if d.IsDir() {
-			_ = os.Chmod(path, 0o700)
-		} else if fi, statErr := d.Info(); statErr == nil {
-			mode := os.FileMode(0o600)
-			if fi.Mode()&0o111 != 0 {
-				mode = 0o700
-			}
+			mode = 0o700
+		} else if fi.Mode()&0o111 != 0 {
+			mode = 0o700
+		}
+		if ownershipDiffers(fi, uid, gid, mode) {
+			_ = os.Chown(path, uid, gid)
 			_ = os.Chmod(path, mode)
 		}
 		return nil

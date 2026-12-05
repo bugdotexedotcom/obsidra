@@ -1144,7 +1144,7 @@ func (s *Server) Handler() http.Handler {
 	// API mux is mounted under /api/, so the public callback lives on the root mux.
 	root.Handle(oobCallbackPrefix, s.oobCallbackHandler())
 	root.Handle("/", s.webuiHandler())
-	return gzipMiddleware(root)
+	return gzipMiddleware(slowRequestMiddleware(root))
 }
 
 // --- handlers ---
@@ -1255,15 +1255,42 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		wg              sync.WaitGroup
 	)
 	pg := s.m.PG()
+	started := time.Now()
 	wg.Add(5)
-	go func() { defer wg.Done(); metrics, _ = pg.TaskListMetricsAll() }()
-	go func() { defer wg.Done(); archiveBlockers, _ = pg.TaskArchiveBlockers() }()
+	go func() {
+		defer wg.Done()
+		t0 := time.Now()
+		metrics, _ = pg.TaskListMetricsAll()
+		logPhase("listTasks", "metrics", t0)
+	}()
+	go func() {
+		defer wg.Done()
+		t0 := time.Now()
+		archiveBlockers, _ = pg.TaskArchiveBlockers()
+		logPhase("listTasks", "archive-blockers", t0)
+	}()
 	// paused_at freezes the run-duration display: a task that has been paused since
 	// yesterday must not read as "ran 18h".
-	go func() { defer wg.Done(); pausedAt, _ = pg.PausedAtByExploration() }()
-	go func() { defer wg.Done(); costByTask, _ = pg.CostByTask() }()
-	go func() { defer wg.Done(); activeTime, _ = pg.ActiveSecondsByExploration() }()
+	go func() {
+		defer wg.Done()
+		t0 := time.Now()
+		pausedAt, _ = pg.PausedAtByExploration()
+		logPhase("listTasks", "paused-at", t0)
+	}()
+	go func() {
+		defer wg.Done()
+		t0 := time.Now()
+		costByTask, _ = pg.CostByTask()
+		logPhase("listTasks", "cost", t0)
+	}()
+	go func() {
+		defer wg.Done()
+		t0 := time.Now()
+		activeTime, _ = pg.ActiveSecondsByExploration()
+		logPhase("listTasks", "active-time", t0)
+	}()
 	wg.Wait()
+	logPhase("listTasks", "total", started)
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))
@@ -2084,7 +2111,9 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	// taskDTO carries only lifecycle fields. Hydrate the same aggregates as the
 	// list endpoint; otherwise detail views see zero tokens/goals/findings even
 	// though the list has already computed the real values.
+	t0 := time.Now()
 	metrics, _ := s.m.PG().TaskListMetricsAll()
+	logPhase("getTask", "metrics", t0)
 	metric := metrics[t.ExpID]
 	dto.Tokens = tokenTotalDTO(metric.Tokens)
 	if cost, err := s.m.PG().TaskCostFor(t.ID); err == nil {
@@ -2104,7 +2133,9 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 		Medium:   metric.Findings.Medium,
 		Low:      metric.Findings.Low,
 	}
+	t1 := time.Now()
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
+	logPhase("getTask", "archive-blockers", t1)
 	applyTaskArchiveBlocker(&dto, archiveBlockers)
 	writeJSON(w, 200, dto)
 }
