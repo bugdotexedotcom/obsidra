@@ -1143,7 +1143,7 @@ func (s *Server) Handler() http.Handler {
 	// API mux is mounted under /api/, so the public callback lives on the root mux.
 	root.Handle(oobCallbackPrefix, s.oobCallbackHandler())
 	root.Handle("/", s.webuiHandler())
-	return root
+	return gzipMiddleware(root)
 }
 
 // --- handlers ---
@@ -1245,13 +1245,24 @@ func (s *Server) listTasks(w http.ResponseWriter, r *http.Request) {
 		active = t.ID
 	}
 	list := s.m.List()
-	metrics, _ := s.m.PG().TaskListMetricsAll()
-	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
+	var (
+		metrics         map[int64]db.TaskListMetrics
+		archiveBlockers map[int64]int64
+		pausedAt        map[int64]int64
+		costByTask      map[string]db.TaskCost
+		activeTime      map[int64]db.ActiveTime
+		wg              sync.WaitGroup
+	)
+	pg := s.m.PG()
+	wg.Add(5)
+	go func() { defer wg.Done(); metrics, _ = pg.TaskListMetricsAll() }()
+	go func() { defer wg.Done(); archiveBlockers, _ = pg.TaskArchiveBlockers() }()
 	// paused_at freezes the run-duration display: a task that has been paused since
 	// yesterday must not read as "ran 18h".
-	pausedAt, _ := s.m.PG().PausedAtByExploration()
-	costByTask, _ := s.m.PG().CostByTask()
-	activeTime, _ := s.m.PG().ActiveSecondsByExploration()
+	go func() { defer wg.Done(); pausedAt, _ = pg.PausedAtByExploration() }()
+	go func() { defer wg.Done(); costByTask, _ = pg.CostByTask() }()
+	go func() { defer wg.Done(); activeTime, _ = pg.ActiveSecondsByExploration() }()
+	wg.Wait()
 	dtos := make([]TaskDTO, 0, len(list))
 	for _, t := range list {
 		dto := taskDTO(t, s.resolvedTaskStatus(t))

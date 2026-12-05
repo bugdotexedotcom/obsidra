@@ -1,10 +1,12 @@
 package server
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"obsidra/db"
@@ -179,7 +181,10 @@ func (s *Server) taskCanonicalSurface(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	_, _ = s.m.pg.SyncReconObservationsToCanonical(r.Context(), taskID)
+	// Refresh recon_observations -> canonical surface asynchronously at most once
+	// every 60s per task so GET /api/tasks/{id}/canonical-surface never blocks for
+	// 7-11s re-syncing tens of thousands of rows on every UI read.
+	s.triggerAsyncCanonicalSync(taskID)
 	routes, inputs, hypotheses, err := s.m.pg.ListTaskCanonicalSurface(r.Context(), taskID, 300)
 	if err != nil {
 		writeErr(w, 500, err.Error())
@@ -234,4 +239,33 @@ func (s *Server) taskCanonicalSurface(w http.ResponseWriter, r *http.Request) {
 			"by_method":          byMethod,
 		},
 	})
+}
+
+var (
+	canonicalSyncMu   sync.Mutex
+	canonicalSyncLast = map[int64]time.Time{}
+)
+
+func (s *Server) triggerAsyncCanonicalSync(taskID int64) {
+	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 {
+		return
+	}
+	canonicalSyncMu.Lock()
+	if time.Since(canonicalSyncLast[taskID]) < 60*time.Second {
+		canonicalSyncMu.Unlock()
+		return
+	}
+	canonicalSyncLast[taskID] = time.Now()
+	canonicalSyncMu.Unlock()
+
+	pg := s.m.pg
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(baseCtx, 30*time.Second)
+		defer cancel()
+		_, _ = pg.SyncReconObservationsToCanonical(ctx, taskID)
+	}()
 }
