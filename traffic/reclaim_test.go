@@ -258,3 +258,54 @@ func TestDeleteAllConvertsLegacyIndex(t *testing.T) {
 		t.Fatalf("an ordinary delete still reclaimed nothing after conversion: %d bytes (index was %d before deletion)", after, grown)
 	}
 }
+
+// TestFTSIntegrityCheckSkippedAfterCleanShutdown pins the startup cost fix: the
+// full FTS integrity check is a whole-index scan, so it must run only when the
+// previous shutdown was unclean. The marker is written on Close, consumed on the
+// next Open, and absent after a crash (simulated by deleting it).
+func TestFTSIntegrityCheckSkippedAfterCleanShutdown(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("OBSIDRA_FTS_INTEGRITY_CHECK", "")
+
+	first, err := Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("first open: %v", err)
+	}
+	if first.cleanShutdown {
+		t.Fatal("a fresh directory has no clean-shutdown marker; the check must run")
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	second, err := Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("second open: %v", err)
+	}
+	if !second.cleanShutdown {
+		t.Fatal("a marker written by Close must be detected at the next open")
+	}
+	// While a process holds the index the marker is gone, so a crash leaves the
+	// next start checking again.
+	if _, err := os.Stat(filepath.Join(dir, "_index", cleanShutdownMarkerName)); !os.IsNotExist(err) {
+		t.Fatalf("marker must be consumed on open, stat err = %v", err)
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+
+	// Simulate an unclean shutdown: the marker from the previous close is not
+	// enough once a process has started, which the consumed marker above proves.
+	// Clearing it models the crash path directly.
+	if err := os.Remove(filepath.Join(dir, "_index", cleanShutdownMarkerName)); err != nil {
+		t.Fatalf("remove marker: %v", err)
+	}
+	third, err := Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("third open: %v", err)
+	}
+	defer third.Close()
+	if third.cleanShutdown {
+		t.Fatal("without a marker the integrity check must run (crash recovery)")
+	}
+}

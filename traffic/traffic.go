@@ -139,11 +139,14 @@ const TrafficSearchDescription = "Query the target traffic the recording proxy h
 
 // Traffic runs the recording proxy and owns the file tree + index.
 type Traffic struct {
-	dir   string
-	addr  string
-	db    *sql.DB
-	wmu   sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	proxy *mproxy.Proxy
+	// cleanShutdown reports that the previous process closed the index cleanly,
+	// which is what allows the whole-index FTS integrity scan to be skipped.
+	cleanShutdown bool
+	dir           string
+	addr          string
+	db            *sql.DB
+	wmu           sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
+	proxy         *mproxy.Proxy
 	// Capture integrity observability. Recording must never fail silently: the
 	// health endpoint surfaces these and agents can warn before trusting empty
 	// traffic, instead of only finding a log line after the evidence is gone.
@@ -256,6 +259,12 @@ func Open(dir, addr string) (*Traffic, error) {
 	if t.hostBurst < 1 {
 		t.hostBurst = 1
 	}
+	// A clean shutdown marker is written by Close and removed here: while the
+	// process runs the marker is absent, so a crash or SIGKILL leaves it missing
+	// and the next start still performs the FTS integrity check. Routine
+	// restarts and deploys (the common case) skip a scan that reads the whole
+	// multi-GB index and delayed startup by ~20 minutes on a 12 GB install.
+	t.cleanShutdown = takeCleanShutdownMarker(t.dir)
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
@@ -303,6 +312,32 @@ func Open(dir, addr string) (*Traffic, error) {
 	t.logIndexHealth("startup")
 	go t.healthLoop()
 	return t, nil
+}
+
+// cleanShutdownMarkerName lives in _index beside the database. It is written by
+// Close and consumed by the next Open, so its presence means "the previous run
+// shut down cleanly" and its absence means "assume a crash and verify the FTS
+// index". Using a file keeps the state correct even when Postgres is elsewhere.
+const cleanShutdownMarkerName = "clean-shutdown"
+
+func takeCleanShutdownMarker(dir string) bool {
+	path := filepath.Join(dir, "_index", cleanShutdownMarkerName)
+	if _, err := os.Stat(path); err != nil {
+		return false
+	}
+	// Consumed immediately: while this process runs the marker is absent, so a
+	// crash during the run still triggers the integrity check on the next start.
+	if err := os.Remove(path); err != nil {
+		return false
+	}
+	return true
+}
+
+func writeCleanShutdownMarker(dir string) {
+	if err := os.MkdirAll(filepath.Join(dir, "_index"), 0o755); err != nil {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(dir, "_index", cleanShutdownMarkerName), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
 }
 
 // logIndexHealth records the storage state that matters for the SQLite SIGBUS class:
@@ -423,7 +458,7 @@ func (t *Traffic) initIndex() error {
 		log.Printf("[traffic] full-text pending queue table unavailable: %v", err)
 		return nil
 	}
-	t.fts = ensureFTSHealthy(ctx, conn)
+	t.fts = ensureFTSHealthy(ctx, conn, t.cleanShutdown)
 	if !t.fts {
 		log.Printf("[traffic] full-text search disabled; metadata search remains available")
 	}
@@ -434,7 +469,19 @@ func (t *Traffic) initIndex() error {
 // searches. An unclean shutdown during an FTS merge can leave corrupted shadow
 // pages ("fts5: corruption ..."/"database disk image is malformed"); the index is
 // derived data, so the safe recovery is to rebuild it from exchange_bodies.
-func ensureFTSHealthy(ctx context.Context, conn *sql.Conn) bool {
+func ensureFTSHealthy(ctx context.Context, conn *sql.Conn, cleanShutdown bool) bool {
+	// The check is a full b-tree scan of the FTS index: on a multi-GB capture it
+	// dominates startup I/O, and it exists for the unclean-shutdown case only.
+	// A clean previous shutdown therefore skips it. OBSIDRA_FTS_INTEGRITY_CHECK=always
+	// restores the unconditional behavior for operators who want it.
+	if cleanShutdown && !strings.EqualFold(strings.TrimSpace(os.Getenv("OBSIDRA_FTS_INTEGRITY_CHECK")), "always") {
+		log.Printf("[traffic] skipping full-text integrity check: previous shutdown was clean")
+		return true
+	}
+	started := time.Now()
+	defer func() {
+		log.Printf("[traffic] full-text integrity check finished in %s", time.Since(started).Round(time.Millisecond))
+	}()
 	if _, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(ex_fts) VALUES('integrity-check')`); err == nil {
 		return true
 	} else if !strings.Contains(strings.ToLower(err.Error()), "corrupt") &&
@@ -683,7 +730,11 @@ func (t *Traffic) Close() error {
 		t.ftsq.close()
 	}
 	t.reaping.Wait()
-	return t.db.Close()
+	err := t.db.Close()
+	if err == nil {
+		writeCleanShutdownMarker(t.dir)
+	}
+	return err
 }
 
 // stopping reports whether Close has been called. A nil channel (the zero value)
