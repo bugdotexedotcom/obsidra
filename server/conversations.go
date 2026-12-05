@@ -865,6 +865,19 @@ func (s *Server) runTriggeredRun(item triggeredRun) {
 	s.chatBusy[busyKey] = true
 	s.chatMu.Unlock()
 	s.runConversationSyncWithTask(c, msg, busyKey, item.taskID)
+	if item.agentKey == reconHunterAgentKey && s.reconConversationNeedsContinuation(c.ID) {
+		// A recon lane that stops after planning (no hidden_gem_recon call, or
+		// no add_task_hint handoff) is retried once with an explicit continuation.
+		// Interrupted runs are excluded by reconConversationNeedsContinuation, and
+		// a task paused meanwhile must not be worked on.
+		taskID := strconv.FormatInt(item.taskID, 10)
+		if item.taskID > 0 && s.engine != nil && (s.engine.IsPaused(taskID) || s.engine.IsDeleting(taskID)) {
+			return
+		}
+		cont := "Your recon pass ended before completing the mandatory steps. Continue it now: run hidden_gem_recon on the authorized root domains, then post a concise HIDDEN GEM PORTFOLIO handoff via add_task_hint. Do not stop after planning or listing assets."
+		_, _ = pg.AppendConvActivity(c.ID, db.Activity{Worker: item.agentKey, Kind: "user", Summary: firstLine(cont, 200), Detail: cont})
+		s.runConversationSyncWithTask(c, cont, busyKey, item.taskID)
+	}
 }
 
 // firstLine returns a single-line, length-capped preview (shared with summaries).

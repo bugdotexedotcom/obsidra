@@ -151,6 +151,12 @@ func (s *Server) applyTaskControlWithOptions(t *Task, action string, pauseCause 
 		}
 		out.Queued = queued
 		out.Status = map[bool]string{true: "queued", false: "running"}[queued]
+		if !queued {
+			// A pause cancels the recon_hunter conversation with the task, and the
+			// one-shot auto-dispatch marker would otherwise leave the lane dead
+			// until someone notices. Re-arm it if its handoff never landed.
+			go s.maybeRearmReconAfterResume(t)
+		}
 	default:
 		return out, fmt.Errorf("action must be pause|resume")
 	}

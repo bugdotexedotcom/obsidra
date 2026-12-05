@@ -72,3 +72,78 @@ func TestSeedReconHunterAgentIdempotent(t *testing.T) {
 		}
 	}
 }
+
+func TestReconConversationCompletionContract(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg}}
+	s.seedReconHunterAgent()
+	conv, err := f.pg.CreateConversation(reconHunterAgentKey, "contract test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendAct := func(a db.Activity) {
+		t.Helper()
+		if _, err := f.pg.AppendConvActivity(conv.ID, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A normal end with no recon work and no handoff needs a continuation.
+	appendAct(db.Activity{Worker: reconHunterAgentKey, Kind: "result", Summary: "stopped after planning"})
+	if !s.reconConversationNeedsContinuation(conv.ID) {
+		t.Fatal("a normal run with no hidden_gem_recon/add_task_hint must need continuation")
+	}
+	// Recon work alone still owes the handoff.
+	appendAct(db.Activity{Worker: reconHunterAgentKey, Kind: "tool_use", Tool: "hidden_gem_recon"})
+	if s.reconConversationCompleted(conv.ID) {
+		t.Fatal("recon call without add_task_hint is not complete")
+	}
+	if !s.reconConversationNeedsContinuation(conv.ID) {
+		t.Fatal("missing handoff must still need continuation")
+	}
+	appendAct(db.Activity{Worker: reconHunterAgentKey, Kind: "tool_use", Tool: "ExecuteExtraTool", Summary: `ExecuteExtraTool {"tool_name":"add_task_hint","params":{}}`})
+	if !s.reconConversationCompleted(conv.ID) {
+		t.Fatal("hidden_gem_recon + add_task_hint must count as complete")
+	}
+	if s.reconConversationNeedsContinuation(conv.ID) {
+		t.Fatal("completed run must not need continuation")
+	}
+}
+
+func TestReconConversationInterruptedDoesNotContinue(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg}}
+	s.seedReconHunterAgent()
+	conv, err := f.pg.CreateConversation(reconHunterAgentKey, "interrupted", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.pg.AppendConvActivity(conv.ID, db.Activity{Worker: reconHunterAgentKey, Kind: "tool_use", Tool: "hidden_gem_recon"})
+	_, _ = f.pg.AppendConvActivity(conv.ID, db.Activity{Worker: reconHunterAgentKey, Kind: "result", IsError: true, Summary: "(run interrupted: Task pause aborted the conversation)"})
+	if s.reconConversationNeedsContinuation(conv.ID) {
+		t.Fatal("an interrupted run is re-armed by the resume/startup path, not nudged in the cancelled context")
+	}
+}
+
+func TestReconAutoDispatchIncomplete(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg}}
+	s.seedReconHunterAgent()
+	const taskID = "987654"
+	// No auto conversation at all: the marker was written but the trigger never
+	// produced a conversation. The lane must be considered incomplete.
+	if !s.reconAutoDispatchIncomplete(taskID) {
+		t.Fatal("a missing auto-dispatch conversation must be incomplete")
+	}
+	conv, err := f.pg.CreateConversation(reconHunterAgentKey, "auto recon dispatch · task#"+taskID, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.pg.AppendConvActivity(conv.ID, db.Activity{Worker: reconHunterAgentKey, Kind: "tool_use", Tool: "hidden_gem_recon"})
+	if !s.reconAutoDispatchIncomplete(taskID) {
+		t.Fatal("auto conversation without a handoff must be incomplete")
+	}
+	_, _ = f.pg.AppendConvActivity(conv.ID, db.Activity{Worker: reconHunterAgentKey, Kind: "tool_use", Tool: "add_task_hint"})
+	if s.reconAutoDispatchIncomplete(taskID) {
+		t.Fatal("auto conversation with recon + handoff must be complete")
+	}
+}

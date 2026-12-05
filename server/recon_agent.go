@@ -2,11 +2,13 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
 	"strconv"
 	"strings"
+	"time"
 
 	actool "obsidra-sdk/tool"
 	"obsidra/db"
@@ -293,6 +295,143 @@ func (s *Server) maybeAutoDispatchRecon(t *Task) {
 		}
 	}
 	log.Printf("[recon-hunter] auto-dispatched recon_hunter for task #%s (roots: %s)", t.ID, strings.Join(roots, ", "))
+}
+
+// reconConversationCompleted reports whether a recon_hunter conversation did
+// the two things the lane exists for: ran hidden_gem_recon at least once and
+// posted a HIDDEN GEM handoff with add_task_hint. Tool calls made through
+// ExecuteExtraTool count too, because deferred tools are still real calls.
+func (s *Server) reconConversationCompleted(convID int64) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || convID <= 0 {
+		return false
+	}
+	var usedRecon, handedOff bool
+	if err := s.m.pg.QueryRow(`
+SELECT EXISTS(
+  SELECT 1 FROM conversation_activities
+  WHERE conversation_id=$1 AND kind='tool_use'
+    AND (tool='hidden_gem_recon' OR (tool='ExecuteExtraTool' AND summary LIKE '%hidden_gem_recon%'))
+)`, convID).Scan(&usedRecon); err != nil {
+		return false
+	}
+	if err := s.m.pg.QueryRow(`
+SELECT EXISTS(
+  SELECT 1 FROM conversation_activities
+  WHERE conversation_id=$1 AND kind='tool_use'
+    AND (tool='add_task_hint' OR (tool='ExecuteExtraTool' AND summary LIKE '%add_task_hint%'))
+)`, convID).Scan(&handedOff); err != nil {
+		return false
+	}
+	return usedRecon && handedOff
+}
+
+// reconConversationNeedsContinuation reports a normal (non-error) run that ended
+// without completing the recon contract. Interrupted runs (pause, shutdown,
+// delete) record an error result and are left to the resume/startup re-arm path,
+// because continuing a cancelled conversation would fight the operator.
+func (s *Server) reconConversationNeedsContinuation(convID int64) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || convID <= 0 {
+		return false
+	}
+	if s.reconConversationCompleted(convID) {
+		return false
+	}
+	var isError bool
+	if err := s.m.pg.QueryRow(`
+SELECT is_error FROM conversation_activities
+WHERE conversation_id=$1 AND kind='result'
+ORDER BY id DESC LIMIT 1`, convID).Scan(&isError); err != nil {
+		return false
+	}
+	return !isError
+}
+
+// latestAutoReconConversation returns the newest auto-dispatch conversation for
+// a task, or 0 when none exists (the trigger may have failed before creating it).
+func (s *Server) latestAutoReconConversation(taskID string) int64 {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return 0
+	}
+	var convID int64
+	err := s.m.pg.QueryRow(`
+SELECT id FROM conversations
+WHERE agent_key=$1 AND title LIKE $2
+ORDER BY id DESC LIMIT 1`, reconHunterAgentKey, "auto recon dispatch · task#"+taskID+"%").Scan(&convID)
+	if err != nil && err != sql.ErrNoRows {
+		return 0
+	}
+	return convID
+}
+
+// reconAutoDispatchIncomplete reports whether the task's auto-dispatched recon
+// lane never delivered its handoff. A missing conversation counts as incomplete:
+// the marker was written before the trigger fired, so a crash in between must
+// not leave the lane permanently disabled.
+func (s *Server) reconAutoDispatchIncomplete(taskID string) bool {
+	convID := s.latestAutoReconConversation(taskID)
+	if convID == 0 {
+		return true
+	}
+	return !s.reconConversationCompleted(convID)
+}
+
+// maybeRearmReconAfterResume re-arms the one-shot auto-dispatch when a task
+// resumes after its recon conversation was interrupted before delivering a
+// handoff. Without this a pause permanently disables the lane (the marker is
+// only cleared here), and the Planner silently falls back to spending exploit
+// worker turns on subdomain sweeps.
+func (s *Server) maybeRearmReconAfterResume(t *Task) {
+	if s == nil || s.m == nil || s.m.pg == nil || t == nil {
+		return
+	}
+	marker := "recon_auto_dispatch_task_" + t.ID
+	if v, _, _ := s.m.pg.GetSetting(marker); v != "true" {
+		return
+	}
+	if !s.reconAutoDispatchIncomplete(t.ID) {
+		return
+	}
+	_ = s.m.pg.SetSetting(marker, "")
+	s.maybeAutoDispatchRecon(t)
+}
+
+// reconcileReconAfterStartup restores recon lanes that were interrupted by a
+// backend restart or update. Paused tasks are left to the resume hook above.
+func (s *Server) reconcileReconAfterStartup() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	select {
+	case <-time.After(20 * time.Second):
+	case <-s.ctx.Done():
+		return
+	}
+	rows, err := s.m.pg.Query(`SELECT key FROM settings WHERE key LIKE 'recon\_auto\_dispatch\_task\_%' AND value='true'`)
+	if err != nil {
+		return
+	}
+	var ids []string
+	for rows.Next() {
+		var key string
+		if rows.Scan(&key) == nil {
+			ids = append(ids, strings.TrimPrefix(key, "recon_auto_dispatch_task_"))
+		}
+	}
+	rows.Close()
+	for _, id := range ids {
+		t, ok := s.m.Task(id)
+		if !ok || t == nil {
+			continue
+		}
+		lifecycle := t.lifecycleSnapshot()
+		if isTerminalStatus(lifecycle.Status) || lifecycle.Paused {
+			continue
+		}
+		if s.engine != nil && s.engine.IsPaused(t.ID) {
+			continue
+		}
+		s.maybeRearmReconAfterResume(t)
+	}
 }
 
 // seedReconHunterAgent seeds the hidden_gem_recon & request_deep_recon tools plus

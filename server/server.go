@@ -359,6 +359,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	go s.startPriceFeedRefresh(s.ctx)
 	s.restoreTaskRuntimes()
+	go s.reconcileReconAfterStartup()
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM fallback approval: commands that miss the intercept rules are judged by the model
