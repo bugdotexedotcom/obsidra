@@ -106,3 +106,40 @@ func TestMethodologyContractsIncludeBidirectionalABAndSacrificialTail(t *testing
 		t.Errorf("business-logic contract missing downstream trust consumer gate:\n%s", blContract)
 	}
 }
+
+func TestResolveIntentTierClassAgnosticWorkShapesAndSubprobeLimits(t *testing.T) {
+	// Grounded high-priority intent promotes to chain_lead without class or magic summary strings.
+	highGrounded, _ := json.Marshal(map[string]any{"summary": "test checkout coupon state transition", "grounded": true})
+	if got := ResolveIntentTier(&db.Node{Priority: 8, Payload: highGrounded}); got != TierChainLead {
+		t.Fatalf("grounded priority-8 intent = %q, want chain_lead", got)
+	}
+	// Multi-step cost_units >= 2 promotes to chain_lead.
+	multiStep, _ := json.Marshal(map[string]any{"summary": "verify billing quota replay", "cost_units": 2.0})
+	if got := ResolveIntentTier(&db.Node{Priority: 5, Payload: multiStep}); got != TierChainLead {
+		t.Fatalf("cost_units=2 intent = %q, want chain_lead", got)
+	}
+	// Cheap profiling cost_units <= 0.5 routes to scout.
+	cheap, _ := json.Marshal(map[string]any{"summary": "check response headers on new host", "cost_units": 0.5})
+	if got := ResolveIntentTier(&db.Node{Priority: 5, Payload: cheap}); got != TierScout {
+		t.Fatalf("cost_units=0.5 intent = %q, want scout", got)
+	}
+	// Candidate prereq gets extended 25m / 96k budget.
+	dur, win, _ := TierBudget(TierCandidatePrereq, 20*time.Minute, 200_000)
+	if dur < 25*time.Minute || win < 96_000 {
+		t.Fatalf("candidate_prereq budget = (%v, %d), want >=25m and >=96k", dur, win)
+	}
+	// Standard workers now get bounded sub-probe offload too (1 concurrent, 3 total),
+	// while chain_lead and candidate_prereq get (2, 6), and scout gets (0, 0).
+	if c, tot := TierSubprobeLimits(TierStandard); c != 1 || tot != 3 {
+		t.Fatalf("standard subprobe limits = (%d,%d), want (1,3)", c, tot)
+	}
+	if c, tot := TierSubprobeLimits(TierChainLead); c != 2 || tot != 6 {
+		t.Fatalf("chain_lead subprobe limits = (%d,%d), want (2,6)", c, tot)
+	}
+	if c, tot := TierSubprobeLimits(TierCandidatePrereq); c != 2 || tot != 6 {
+		t.Fatalf("candidate_prereq subprobe limits = (%d,%d), want (2,6)", c, tot)
+	}
+	if c, tot := TierSubprobeLimits(TierScout); c != 0 || tot != 0 {
+		t.Fatalf("scout subprobe limits = (%d,%d), want (0,0)", c, tot)
+	}
+}

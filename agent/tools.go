@@ -1058,6 +1058,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				"note":  "Confirmed primitives/footholds ready for cross-root env-pair transfer, shared-stack transfer, sibling-host variant transfer, or 4-minute authenticated foothold delta-scout re-enumeration.",
 			}
 		}
+		if unresumed := collectUnresumedChainCheckpoints(factNodes, all, 10); len(unresumed) > 0 {
+			out["unresumed_chain_checkpoints"] = map[string]any{
+				"total": len(unresumed),
+				"items": unresumed,
+				"note":  "Active Rung 1–3 chain checkpoints not yet resumed by any continuation intent. Dispatch add_intent with continuation_checkpoint_id=<checkpoint_node_id> (auto-promotes to chain_lead with _handoff/ artifact hydration).",
+			}
+		}
 	}
 	return out
 }

@@ -596,7 +596,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetTargetLearningStore(w.learningStore, w.exchangeVerifier)
 	// This intent's dedicated working directory <workDir>/tasks/<taskID>/i<intentID>, created by the engine beforehand.
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)
-	tier := ResolveIntentTier(intent)
+	tier := ResolveIntentTierWithStore(ts, intent)
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
@@ -604,8 +604,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// The worker deliberately does not get MultiEdit/Glob/Grep: use Edit for precise file edits and Bash (grep/find) for searches,
 	// narrowing the tool surface and cutting low-value calls. The other SDK default tools (Read/Write/Edit/LS/Bash/Sleep) stay as usual.
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
-	if tier == TierChainLead {
-		base = append(base, NewSubprobeTool(w.buildSubprobeRunner(taskID, runDir, hooks, base)))
+	if maxConc, maxTot := TierSubprobeLimits(tier); maxConc > 0 && maxTot > 0 {
+		base = append(base, NewSubprobeToolWithLimits(w.buildSubprobeRunner(taskID, runDir, hooks, base), maxConc, maxTot))
 	}
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: explorationID(ts), IntentID: intent.ID})
 	// The guide names a skill and write-backs stay blocked until the Skill tool loads
@@ -648,7 +648,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	sysBody += routeWorkerSkillsBlock(intent)
 	sysBody += tierGuidanceBlock(tier)
 	if ts != nil {
-		if cpBlock := renderContinuationCheckpointBlock(ts, intent); cpBlock != "" {
+		if cpBlock := renderContinuationCheckpointBlockWithHandoff(ts, intent, w.workDir, taskID, runDir); cpBlock != "" {
 			sysBody += cpBlock
 		}
 	}

@@ -40,17 +40,28 @@ func NormalizeIntentTier(raw string) IntentTier {
 }
 
 // ResolveIntentTier determines the execution tier for an intent from its explicit
-// payload tier field, falling back to structural cues (escalation finding,
-// continuation checkpoint, scout profiling, or doubtful-negative re-check).
+// payload tier field and class-agnostic structural work-shape cues (escalation
+// finding, continuation checkpoint, priority/grounded/cost_units, scout profiling,
+// prerequisite closure, or doubtful-negative re-check).
 func ResolveIntentTier(intent *db.Node) IntentTier {
+	return ResolveIntentTierWithStore(nil, intent)
+}
+
+// ResolveIntentTierWithStore extends ResolveIntentTier with graph-parent signals
+// (auto-promoting to chain_lead when the intent derives directly from a chain
+// checkpoint, a verified capability, or an existing vulnerability node).
+func ResolveIntentTierWithStore(ts *db.ExplorationStore, intent *db.Node) IntentTier {
 	if intent == nil || len(intent.Payload) == 0 {
 		return TierStandard
 	}
 	var p struct {
-		Tier                     string `json:"tier"`
-		Summary                  string `json:"summary"`
-		EscalationFindingID      int64  `json:"escalation_finding_id"`
-		ContinuationCheckpointID int64  `json:"continuation_checkpoint_id"`
+		Tier                     string  `json:"tier"`
+		Summary                  string  `json:"summary"`
+		EscalationFindingID      int64   `json:"escalation_finding_id"`
+		ContinuationCheckpointID int64   `json:"continuation_checkpoint_id"`
+		HypothesisID             int64   `json:"hypothesis_id"`
+		Grounded                 bool    `json:"grounded"`
+		CostUnits                float64 `json:"cost_units"`
 	}
 	if json.Unmarshal(intent.Payload, &p) != nil {
 		return TierStandard
@@ -58,7 +69,12 @@ func ResolveIntentTier(intent *db.Node) IntentTier {
 	if t := NormalizeIntentTier(p.Tier); t != "" {
 		return t
 	}
+	// Strong structural chain signals (class-agnostic): continuation checkpoint,
+	// escalation finding, high-priority grounded lead, or declared multi-step cost.
 	if p.EscalationFindingID > 0 || p.ContinuationCheckpointID > 0 {
+		return TierChainLead
+	}
+	if p.CostUnits >= 2.0 || (p.Grounded && intent.Priority >= 8) {
 		return TierChainLead
 	}
 	low := strings.ToLower(p.Summary)
@@ -79,7 +95,60 @@ func ResolveIntentTier(intent *db.Node) IntentTier {
 		strings.Contains(low, "chain into") || strings.Contains(low, "escalate ") {
 		return TierChainLead
 	}
+	// Graph-parent auto-promotion: if this intent derives from a chain checkpoint,
+	// a verified capability, or an existing finding, promote to chain_lead automatically
+	// without requiring the planner to remember magic phrases or tier="chain_lead".
+	if ts != nil && intent.ID > 0 {
+		if edges, err := ts.Edges(2000); err == nil {
+			hasNonOriginParent := false
+			for _, e := range edges {
+				if e.To != intent.ID || e.Rel != db.RelDerivedFrom {
+					continue
+				}
+				n, gerr := ts.GetNode(e.From)
+				if gerr != nil || n == nil {
+					continue
+				}
+				if n.Kind == db.KindFinding {
+					return TierChainLead
+				}
+				if n.Kind == db.KindFact {
+					if _, isCP := ParseChainCheckpointNode(n); isCP {
+						return TierChainLead
+					}
+					if capNode, isCap := isCapabilityNode(n); isCap && capNode.Verified {
+						return TierChainLead
+					}
+					if n.State != "origin" {
+						hasNonOriginParent = true
+					}
+				}
+			}
+			// Cold, ungrounded low-effort exploration (cost_units <= 0.5 or low priority
+			// with no parent/hypothesis) automatically runs as a fast bounded scout.
+			if (p.CostUnits > 0 && p.CostUnits <= 0.5) ||
+				(intent.Priority > 0 && intent.Priority <= 4 && !p.Grounded && p.HypothesisID == 0 && !hasNonOriginParent) {
+				return TierScout
+			}
+		}
+	} else if p.CostUnits > 0 && p.CostUnits <= 0.5 {
+		return TierScout
+	}
 	return TierStandard
+}
+
+// TierSubprobeLimits returns (maxConcurrent, maxTotal) for spawn_subprobe by
+// execution tier. All active testing tiers except fast read-only scout and
+// alt_vendor get bounded sub-probe offload so noisy chores never blow main context.
+func TierSubprobeLimits(tier IntentTier) (maxConcurrent int, maxTotal int) {
+	switch tier {
+	case TierChainLead, TierCandidatePrereq:
+		return subprobeMaxConcurrent, subprobeMaxTotal
+	case TierStandard:
+		return 1, 3
+	default:
+		return 0, 0
+	}
 }
 
 // buildCanonicalIntentPayloadFields extracts canonical coordinate links, execution
@@ -122,6 +191,19 @@ func TierBudget(tier IntentTier, defaultRunTimeout time.Duration, modelWindow in
 			dur = 35 * time.Minute
 		}
 		win := 128_000
+		if modelWindow > 0 && modelWindow < win {
+			win = modelWindow
+		}
+		if baseWin > win {
+			win = baseWin
+		}
+		return dur, win, llmpool.PreferenceDefault
+	case TierCandidatePrereq:
+		dur := defaultRunTimeout
+		if dur > 0 && dur < 25*time.Minute {
+			dur = 25 * time.Minute
+		}
+		win := 96_000
 		if modelWindow > 0 && modelWindow < win {
 			win = modelWindow
 		}

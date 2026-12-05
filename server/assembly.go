@@ -256,6 +256,26 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 			log.Printf("[tools] seed %s failed: %v", s.Key, err)
 		}
 	}
+	// Idempotent schema/binding migrations for existing deployments whose tools
+	// table was seeded before worker capability recording or structured rung fields:
+	// 1. Ensure record_capability is bound to "worker" (as well as "planner") so
+	//    workers can persist Rung-1/2 primitives directly into the capability ledger.
+	// 2. Refresh record_chain_checkpoint schema/description so workers see
+	//    current_rung (1..4) and artifact_paths.
+	if row, err := pg.GetTool("record_capability"); err == nil && row != nil && !contains(row.Agents, "worker") {
+		updatedAgents, _ := json.Marshal(append(append([]string(nil), row.Agents...), "worker"))
+		_ = pg.UpdateTool(row.Key, row.Description, row.Schema, updatedAgents, row.Enabled)
+	}
+	for _, s := range agent.BuiltinToolSeeds() {
+		if s.Key != "record_chain_checkpoint" {
+			continue
+		}
+		if row, err := pg.GetTool(s.Key); err == nil && row != nil && !strings.Contains(string(row.Schema), `"current_rung"`) {
+			schema, _ := json.Marshal(s.Schema)
+			agents, _ := json.Marshal(row.Agents)
+			_ = pg.UpdateTool(row.Key, s.Desc, schema, agents, row.Enabled)
+		}
+	}
 	// Seed the traffic host tools so they're bindable per-agent like built-ins.
 	// Default binding = worker (preserves prior behavior). Their runtime availability
 	// is still gated by the global capture switch (hostTools() returns them only when

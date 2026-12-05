@@ -30,10 +30,23 @@ const (
 // SubprobeRunner executes one bounded fast-tier sub-chore and returns compact text.
 type SubprobeRunner func(ctx context.Context, task string, maxDur time.Duration) (string, error)
 
-// NewSubprobeTool constructs the bounded spawn_subprobe tool offered exclusively
-// to chain_lead workers so noisy Bash/JS/fuzzing chores stay out of the main
-// chain reasoning context.
+// NewSubprobeTool constructs the bounded spawn_subprobe tool with default
+// chain_lead limits (max 2 concurrent, max 6 total).
 func NewSubprobeTool(runner SubprobeRunner) actool.CoreTool {
+	return NewSubprobeToolWithLimits(runner, subprobeMaxConcurrent, subprobeMaxTotal)
+}
+
+// NewSubprobeToolWithLimits constructs the bounded spawn_subprobe tool with
+// per-tier concurrency and total caps so both standard workers (1 concurrent,
+// 3 total) and chain_lead/candidate_prereq workers (2 concurrent, 6 total) can
+// offload noisy chores without polluting their main reasoning context.
+func NewSubprobeToolWithLimits(runner SubprobeRunner, maxConcurrent, maxTotal int) actool.CoreTool {
+	if maxConcurrent <= 0 {
+		maxConcurrent = subprobeMaxConcurrent
+	}
+	if maxTotal <= 0 {
+		maxTotal = subprobeMaxTotal
+	}
 	var (
 		mu     sync.Mutex
 		active int
@@ -41,7 +54,7 @@ func NewSubprobeTool(runner SubprobeRunner) actool.CoreTool {
 	)
 	return readTool(
 		"spawn_subprobe",
-		"Offload a noisy, bounded sub-chore (JS bundle mining, endpoint/param fuzzing, WAF bypass matrix, or single-endpoint check) to a fast 1–4 minute sub-probe so raw command dumps do not pollute your main chain context. Hard caps: max 2 concurrent, max 6 total per chain_lead run. Returns a concise summary (<=2500 chars).",
+		fmt.Sprintf("Offload a noisy, bounded sub-chore (bundle mining, endpoint/param fuzzing, bypass matrix, or single-endpoint check) to a fast 1–4 minute sub-probe so raw command dumps do not pollute your main reasoning context. Hard caps: max %d concurrent, max %d total for this run. Returns a concise summary (<=2500 chars).", maxConcurrent, maxTotal),
 		obj(map[string]any{
 			"task":    str("concrete, self-contained sub-chore description (target URL/file + exact question to answer + expected compact output)"),
 			"minutes": map[string]any{"type": "integer", "description": "timebox in minutes (1-4, default 3)"},
@@ -68,13 +81,13 @@ func NewSubprobeTool(runner SubprobeRunner) actool.CoreTool {
 			maxDur := time.Duration(mins) * time.Minute
 
 			mu.Lock()
-			if total >= subprobeMaxTotal {
+			if total >= maxTotal {
 				mu.Unlock()
-				return actool.Errorf(fmt.Sprintf("subprobe total limit (%d) reached for this chain_lead run; finish with existing evidence", subprobeMaxTotal)), nil
+				return actool.Errorf(fmt.Sprintf("subprobe total limit (%d) reached for this run; finish with existing evidence", maxTotal)), nil
 			}
-			if active >= subprobeMaxConcurrent {
+			if active >= maxConcurrent {
 				mu.Unlock()
-				return actool.Errorf(fmt.Sprintf("subprobe concurrent limit (%d) reached; wait for an in-flight subprobe to finish", subprobeMaxConcurrent)), nil
+				return actool.Errorf(fmt.Sprintf("subprobe concurrent limit (%d) reached; wait for an in-flight subprobe to finish", maxConcurrent)), nil
 			}
 			active++
 			total++

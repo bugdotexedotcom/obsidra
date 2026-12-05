@@ -1,12 +1,14 @@
 package server
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"regexp"
 	"strconv"
 	"strings"
 
+	actool "obsidra-sdk/tool"
 	"obsidra/agent"
 	"obsidra/db"
 )
@@ -292,6 +294,14 @@ func (s *Server) maybeAutoDispatchMobile(t *Task) {
 func (s *Server) seedMobileDeviceTools() {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return
+	}
+	// Always refresh schemas when task_id is still marked required in legacy DB rows.
+	for _, mt := range []actool.CoreTool{s.toolMobileEnsureDevice(), s.toolMobileShutdownDevice()} {
+		if row, err := s.m.pg.GetTool(mt.Name()); err == nil && row != nil && strings.Contains(string(row.Schema), `"required"`) && strings.Contains(string(row.Schema), `"task_id"`) {
+			schema, _ := json.Marshal(mt.InputSchema())
+			agents, _ := json.Marshal(row.Agents)
+			_ = s.m.pg.UpdateTool(row.Key, mt.Description(), schema, agents, row.Enabled)
+		}
 	}
 	const flag = "mobile_device_tools_v1"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
