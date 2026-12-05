@@ -246,7 +246,7 @@ class TestDeviceAgentCloud(unittest.TestCase):
 
         with patch.object(p, "_vsphone_api_call", side_effect=fake_vs), \
              patch.object(device_agent.time, "sleep", return_value=None):
-            p._refresh_cloud_device_locked("PAD_ADB_OFF")
+            p._refresh_vsphone_pad_adb_locked("PAD_ADB_OFF")
 
         self.assertIn(("userEquipment/openOnlineAdb", {"padCodes": ["PAD_ADB_OFF"], "openStatus": 1}), calls)
         self.assertEqual(pad_adb_count["n"], 2)
